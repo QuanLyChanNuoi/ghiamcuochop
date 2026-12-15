@@ -6,6 +6,11 @@ dist/
 .venv/
 venv/
 ban_ghi_am_hop/
+BienBanHop/
 *.wav
 *.mp3
 *.m4a
+*.flac
+*.ogg
+settings.json
+.env

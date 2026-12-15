@@ -1,0 +1,1667 @@
+"""Giao diện Trợ lý Biên bản Họp VIP Pro (CustomTkinter).
+
+Bố cục 3 cột phục vụ đúng luồng họp thật:
+- Trái: thư viện cuộc họp + thông tin biên bản (thành phần, chương trình).
+- Giữa: ghi âm, sóng âm, người đang nói và transcript hiện trực tiếp.
+- Phải: biên bản trực tiếp tự cập nhật song song (quyết định, việc cần
+  làm, tóm tắt, thống kê) ngay trong lúc cuộc họp đang diễn ra.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from datetime import datetime
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+from . import ai_summary, exporter, updater
+from .audio import LevelMeter, Player, Recorder, list_input_devices
+from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
+from .models import Meeting, Segment, format_clock
+from .settings import Settings, load_settings, save_settings
+from .storage import MeetingStore
+from .transcriber import MODELS, ModelManager, StreamingTranscriber, transcribe_file
+
+try:
+    from app_version import APP_VERSION
+except Exception:  # chạy thử ngoài thư mục gốc repo
+    APP_VERSION = "1.0.0"
+
+ACCENT = "#2563EB"
+RECORD_RED = "#E5484D"
+GREEN = "#138A64"
+SPEAKER_COLORS = [
+    "#2563EB", "#D97706", "#138A64", "#9333EA", "#DB2777",
+    "#0891B2", "#65A30D", "#DC2626", "#4F46E5", "#B45309",
+]
+QUALITY_LABELS = {"fast": "Nhanh", "balanced": "Cân bằng", "accurate": "Chính xác"}
+DEVICE_LABELS = {"cpu": "CPU", "cuda": "GPU (CUDA)"}
+
+
+def _font(size=13, bold=False):
+    return ctk.CTkFont(family="Segoe UI", size=size,
+                       weight="bold" if bold else "normal")
+
+
+class MeetingApp:
+    def __init__(self, root: ctk.CTk) -> None:
+        self.root = root
+        self.settings: Settings = load_settings()
+        ctk.set_appearance_mode(self.settings.theme)
+        ctk.set_default_color_theme("blue")
+        self.root.title("Trợ lý Biên bản Họp VIP Pro")
+        self.root.geometry("1520x920")
+        self.root.minsize(1220, 740)
+
+        self.store = MeetingStore()
+        self.models = ModelManager()
+        self.level_meter = LevelMeter()
+        self.events: queue.Queue = queue.Queue()
+        self.recorder = Recorder(
+            on_utterance=self._on_utterance,
+            on_level=self.level_meter.push,
+        )
+        self.transcriber = StreamingTranscriber(
+            models=self.models,
+            on_segment=lambda seg: self.events.put(("segment", seg)),
+            on_status=lambda text: self.events.put(("status", text)),
+            on_error=lambda text: self.events.put(("error", text)),
+            speaker_provider=lambda: self.current_speaker,
+        )
+        self.player = Player()
+        self.meeting = Meeting(
+            template=self.settings.template,
+            chair=self.settings.default_chair,
+            secretary=self.settings.default_secretary,
+        )
+        self.current_speaker = "Chưa xác định"
+        self.levels: deque[float] = deque([0.0] * 72, maxlen=72)
+        self.current_level = 0.0
+        self.current_peak = 0.0
+        self.stopping = False
+        self.busy_file = False
+        self._search_after = None
+        self._segment_rows: dict[str, ctk.CTkFrame] = {}
+        self._speaker_buttons: dict[str, ctk.CTkButton] = {}
+
+        self._build_layout()
+        self._load_initial_meeting()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._bind_shortcuts()
+        self.root.after(120, self._poll)
+        if self.settings.auto_check_update:
+            self.root.after(1800, lambda: self.check_updates(manual=False))
+
+    # ------------------------------------------------------------------
+    # Bố cục
+    # ------------------------------------------------------------------
+    def _build_layout(self) -> None:
+        self.root.grid_rowconfigure(1, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+        self._build_header()
+
+        main = ctk.CTkFrame(self.root, fg_color="transparent")
+        main.grid(row=1, column=0, sticky="nsew", padx=14, pady=(4, 8))
+        main.grid_rowconfigure(0, weight=1)
+        main.grid_columnconfigure(0, minsize=310)
+        main.grid_columnconfigure(1, weight=3, minsize=560)
+        main.grid_columnconfigure(2, weight=2, minsize=400)
+
+        self._build_left(main)
+        self._build_center(main)
+        self._build_right(main)
+        self._build_status_bar()
+
+    def _build_header(self) -> None:
+        header = ctk.CTkFrame(self.root, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 2))
+        ctk.CTkLabel(
+            header, text="🎙  Trợ lý Biên bản Họp VIP Pro",
+            font=_font(20, bold=True),
+        ).pack(side="left")
+        ctk.CTkLabel(
+            header,
+            text="  Ghi âm · Chuyển lời trực tiếp · Biên bản tự động song song",
+            font=_font(12), text_color=("gray40", "gray65"),
+        ).pack(side="left", pady=(6, 0))
+        ctk.CTkLabel(
+            header, text="● XỬ LÝ CỤC BỘ - KHÔNG GỬI DỮ LIỆU LÊN MẠNG",
+            font=_font(11, bold=True), text_color=GREEN,
+        ).pack(side="right", padx=(12, 0), pady=(6, 0))
+        self.theme_button = ctk.CTkButton(
+            header, text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
+            width=76, fg_color=("gray85", "gray25"),
+            text_color=("gray15", "gray90"), command=self._toggle_theme,
+        )
+        self.theme_button.pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            header, text="⚙ Cài đặt", width=92,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=self.open_settings,
+        ).pack(side="right", padx=(8, 0))
+        self.update_button = ctk.CTkButton(
+            header, text=f"Kiểm tra cập nhật · v{APP_VERSION}", width=196,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=lambda: self.check_updates(manual=True),
+        )
+        self.update_button.pack(side="right")
+
+    def _build_left(self, main) -> None:
+        left = ctk.CTkFrame(main, corner_radius=14)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        left.grid_rowconfigure(3, weight=1)
+        left.grid_columnconfigure(0, weight=1)
+
+        actions = ctk.CTkFrame(left, fg_color="transparent")
+        actions.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
+        ctk.CTkButton(
+            actions, text="＋ Cuộc họp mới", font=_font(13, bold=True),
+            command=self.new_meeting,
+        ).pack(side="left", expand=True, fill="x", padx=(0, 6))
+        ctk.CTkButton(
+            actions, text="Nhập file ghi âm", fg_color=("gray85", "gray25"),
+            text_color=("gray15", "gray90"), command=self.import_audio,
+        ).pack(side="left", expand=True, fill="x")
+
+        self.search_entry = ctk.CTkEntry(
+            left, placeholder_text="🔎 Tìm cuộc họp, nội dung, người nói..."
+        )
+        self.search_entry.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.search_entry.bind("<KeyRelease>", self._on_search_typed)
+
+        ctk.CTkLabel(left, text="THƯ VIỆN CUỘC HỌP", font=_font(11, bold=True),
+                     text_color=("gray40", "gray65")).grid(
+            row=2, column=0, sticky="w", padx=14)
+        self.library_frame = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.library_frame.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        self.library_frame.grid_columnconfigure(0, weight=1)
+
+        info = ctk.CTkFrame(left, fg_color="transparent")
+        info.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 12))
+        info.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(info, text="THÔNG TIN BIÊN BẢN", font=_font(11, bold=True),
+                     text_color=("gray40", "gray65")).grid(
+            row=0, column=0, sticky="w", pady=(0, 6))
+
+        self.title_entry = self._form_entry(info, 1, "Tên cuộc họp")
+        template_labels = [TEMPLATES[k]["label"] for k in TEMPLATES]
+        self.template_menu = ctk.CTkOptionMenu(
+            info, values=template_labels, command=self._on_template_changed)
+        self.template_menu.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self.location_entry = self._form_entry(info, 3, "Địa điểm họp")
+        self.chair_entry = self._form_entry(info, 4, "Chủ trì (họ tên, chức vụ)")
+        self.secretary_entry = self._form_entry(info, 5, "Thư ký (họ tên)")
+
+        ctk.CTkLabel(info, text="Thành phần tham dự", font=_font(12, bold=True)).grid(
+            row=6, column=0, sticky="w", pady=(6, 4))
+        add_row = ctk.CTkFrame(info, fg_color="transparent")
+        add_row.grid(row=7, column=0, sticky="ew")
+        add_row.grid_columnconfigure(0, weight=1)
+        self.participant_entry = ctk.CTkEntry(
+            add_row, placeholder_text="Họ tên / đơn vị, Enter để thêm")
+        self.participant_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.participant_entry.bind("<Return>", lambda _e: self.add_participant())
+        ctk.CTkButton(add_row, text="Thêm", width=58,
+                      command=self.add_participant).grid(row=0, column=1)
+        self.participants_frame = ctk.CTkFrame(info, fg_color="transparent")
+        self.participants_frame.grid(row=8, column=0, sticky="ew", pady=(6, 0))
+
+        ctk.CTkLabel(info, text="Chương trình / nội dung họp",
+                     font=_font(12, bold=True)).grid(
+            row=9, column=0, sticky="w", pady=(8, 4))
+        agenda_row = ctk.CTkFrame(info, fg_color="transparent")
+        agenda_row.grid(row=10, column=0, sticky="ew")
+        agenda_row.grid_columnconfigure(0, weight=1)
+        self.agenda_entry = ctk.CTkEntry(
+            agenda_row, placeholder_text="Nội dung chương trình, Enter để thêm")
+        self.agenda_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.agenda_entry.bind("<Return>", lambda _e: self.add_agenda())
+        ctk.CTkButton(agenda_row, text="Thêm", width=58,
+                      command=self.add_agenda).grid(row=0, column=1)
+        self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
+        self.agenda_frame.grid(row=11, column=0, sticky="ew", pady=(6, 0))
+
+    def _form_entry(self, parent, row, placeholder):
+        entry = ctk.CTkEntry(parent, placeholder_text=placeholder)
+        entry.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        entry.bind("<FocusOut>", lambda _e: self.sync_form())
+        entry.bind("<Return>", lambda _e: self.sync_form())
+        return entry
+
+    def _build_center(self, main) -> None:
+        center = ctk.CTkFrame(main, fg_color="transparent")
+        center.grid(row=0, column=1, sticky="nsew", padx=(0, 10))
+        center.grid_rowconfigure(2, weight=1)
+        center.grid_columnconfigure(0, weight=1)
+
+        record_card = ctk.CTkFrame(center, corner_radius=14)
+        record_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        record_card.grid_columnconfigure(1, weight=1)
+
+        self.record_button = ctk.CTkButton(
+            record_card, text="●\nBắt đầu\nghi âm", width=118, height=104,
+            corner_radius=52, fg_color=RECORD_RED, hover_color="#C9363B",
+            font=_font(14, bold=True), command=self.toggle_recording,
+        )
+        self.record_button.grid(row=0, column=0, rowspan=2, padx=16, pady=14)
+
+        top_row = ctk.CTkFrame(record_card, fg_color="transparent")
+        top_row.grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=(12, 0))
+        self.record_status = ctk.CTkLabel(
+            top_row, text="Sẵn sàng ghi âm", font=_font(14, bold=True),
+            text_color=ACCENT)
+        self.record_status.pack(side="left")
+        self.timer_label = ctk.CTkLabel(
+            top_row, text="00:00", font=_font(26, bold=True))
+        self.timer_label.pack(side="right")
+
+        self.waveform = tk.Canvas(
+            record_card, height=74, highlightthickness=0, bd=0,
+            bg="#EEF3FD" if self.settings.theme != "dark" else "#1F2733")
+        self.waveform.grid(row=1, column=1, sticky="ew", padx=(0, 14))
+        self.waveform.bind("<Configure>", lambda _e: self._draw_waveform())
+
+        controls = ctk.CTkFrame(record_card, fg_color="transparent")
+        controls.grid(row=2, column=0, columnspan=2, sticky="ew",
+                      padx=14, pady=(10, 6))
+        self.pause_button = ctk.CTkButton(
+            controls, text="⏸ Tạm dừng", width=108, state="disabled",
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=self.toggle_pause)
+        self.pause_button.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            controls, text="★ Đánh dấu mốc (Ctrl+M)", width=172,
+            fg_color="#D97706", hover_color="#B45309",
+            command=self.add_bookmark,
+        ).pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(controls, text="Mô hình", font=_font(11)).pack(side="left")
+        self.model_menu = ctk.CTkOptionMenu(
+            controls, values=MODELS, width=118, command=self._on_model_changed)
+        self.model_menu.pack(side="left", padx=(4, 8))
+        self.model_menu.set(self.settings.model)
+        self.device_menu = ctk.CTkOptionMenu(
+            controls, values=list(DEVICE_LABELS.values()), width=104,
+            command=self._on_device_changed)
+        self.device_menu.pack(side="left", padx=(0, 8))
+        self.device_menu.set(DEVICE_LABELS[self.settings.device])
+        self.quality_menu = ctk.CTkOptionMenu(
+            controls, values=list(QUALITY_LABELS.values()), width=104,
+            command=self._on_quality_changed)
+        self.quality_menu.pack(side="left", padx=(0, 8))
+        self.quality_menu.set(QUALITY_LABELS[self.settings.quality])
+
+        mic_row = ctk.CTkFrame(record_card, fg_color="transparent")
+        mic_row.grid(row=3, column=0, columnspan=2, sticky="ew",
+                     padx=14, pady=(0, 12))
+        ctk.CTkLabel(mic_row, text="🎤 Micro", font=_font(11)).pack(side="left")
+        self.microphones = list_input_devices()
+        mic_names = ["Micro mặc định"] + [d["name"] for d in self.microphones]
+        self.mic_menu = ctk.CTkOptionMenu(
+            mic_row, values=mic_names, width=320, command=self._on_mic_changed)
+        self.mic_menu.pack(side="left", padx=(6, 10))
+        if self.settings.microphone in mic_names:
+            self.mic_menu.set(self.settings.microphone)
+        self.level_warning = ctk.CTkLabel(
+            mic_row, text="", font=_font(11, bold=True), text_color="#D97706")
+        self.level_warning.pack(side="left")
+
+        speaker_card = ctk.CTkFrame(center, corner_radius=14)
+        speaker_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        ctk.CTkLabel(
+            speaker_card,
+            text="NGƯỜI ĐANG NÓI  (bấm tên hoặc phím 1-9 khi đổi người phát biểu)",
+            font=_font(11, bold=True), text_color=("gray40", "gray65"),
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+        self.speaker_frame = ctk.CTkFrame(speaker_card, fg_color="transparent")
+        self.speaker_frame.pack(fill="x", padx=12, pady=(0, 12))
+
+        transcript_card = ctk.CTkFrame(center, corner_radius=14)
+        transcript_card.grid(row=2, column=0, sticky="nsew")
+        transcript_card.grid_rowconfigure(1, weight=1)
+        transcript_card.grid_columnconfigure(0, weight=1)
+        head = ctk.CTkFrame(transcript_card, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        ctk.CTkLabel(head, text="Bản chép lời trực tiếp",
+                     font=_font(15, bold=True)).pack(side="left")
+        self.live_status = ctk.CTkLabel(
+            head, text="", font=_font(11), text_color=("gray40", "gray65"))
+        self.live_status.pack(side="left", padx=(10, 0))
+        ctk.CTkButton(
+            head, text="▶ Phát lại", width=86,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=lambda: self.play_from(0),
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            head, text="■ Dừng phát", width=92,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=self.player.stop,
+        ).pack(side="right")
+        self.transcript_frame = ctk.CTkScrollableFrame(
+            transcript_card, fg_color="transparent")
+        self.transcript_frame.grid(row=1, column=0, sticky="nsew",
+                                   padx=10, pady=(0, 8))
+        self.transcript_frame.grid_columnconfigure(0, weight=1)
+
+        note_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
+        note_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
+        note_row.grid_columnconfigure(0, weight=1)
+        self.note_entry = ctk.CTkEntry(
+            note_row, placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
+        self.note_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.note_entry.bind("<Return>", lambda _e: self.add_note())
+        ctk.CTkButton(note_row, text="Chèn ghi chú", width=104,
+                      command=self.add_note).grid(row=0, column=1)
+
+        export_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
+        export_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
+        ctk.CTkButton(
+            export_row, text="📄 Xuất Word", font=_font(12, bold=True),
+            command=lambda: self.export("docx"),
+        ).pack(side="left", padx=(0, 6))
+        for label, kind in [("TXT", "txt"), ("Markdown", "md"),
+                            ("Phụ đề SRT", "srt"), ("JSON", "json"),
+                            ("CSV việc cần làm", "csv")]:
+            ctk.CTkButton(
+                export_row, text=label, width=104 if len(label) > 5 else 58,
+                fg_color=("gray85", "gray25"),
+                text_color=("gray15", "gray90"),
+                command=lambda k=kind: self.export(k),
+            ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            export_row, text="Chuyển lại toàn bộ (chính xác nhất)", width=224,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=self.retranscribe_all,
+        ).pack(side="right")
+
+    def _build_right(self, main) -> None:
+        right = ctk.CTkFrame(main, corner_radius=14)
+        right.grid(row=0, column=2, sticky="nsew")
+        right.grid_rowconfigure(0, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+        self.tabs = ctk.CTkTabview(right)
+        self.tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+
+        minutes_tab = self.tabs.add("Biên bản trực tiếp")
+        minutes_tab.grid_rowconfigure(1, weight=1)
+        minutes_tab.grid_columnconfigure(0, weight=1)
+        tools = ctk.CTkFrame(minutes_tab, fg_color="transparent")
+        tools.grid(row=0, column=0, sticky="ew", pady=(4, 8))
+        self.auto_minutes_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            tools, text="Tự cập nhật khi đang họp",
+            variable=self.auto_minutes_var, font=_font(11),
+        ).pack(side="left")
+        ctk.CTkButton(
+            tools, text="Lưu bản đã sửa", width=112,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=self.save_minutes_override,
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            tools, text="✨ Viết lại bằng AI", width=132,
+            command=self.rewrite_with_ai,
+        ).pack(side="right")
+        self.minutes_text = ctk.CTkTextbox(
+            minutes_tab, wrap="word", font=_font(12))
+        self.minutes_text.grid(row=1, column=0, sticky="nsew")
+
+        actions_tab = self.tabs.add("Quyết định & Việc cần làm")
+        actions_tab.grid_rowconfigure(0, weight=1)
+        actions_tab.grid_columnconfigure(0, weight=1)
+        self.actions_frame = ctk.CTkScrollableFrame(
+            actions_tab, fg_color="transparent")
+        self.actions_frame.grid(row=0, column=0, sticky="nsew")
+        self.actions_frame.grid_columnconfigure(0, weight=1)
+
+        stats_tab = self.tabs.add("Tóm tắt & Thống kê")
+        stats_tab.grid_rowconfigure(0, weight=1)
+        stats_tab.grid_columnconfigure(0, weight=1)
+        self.stats_frame = ctk.CTkScrollableFrame(
+            stats_tab, fg_color="transparent")
+        self.stats_frame.grid(row=0, column=0, sticky="nsew")
+        self.stats_frame.grid_columnconfigure(0, weight=1)
+
+    def _build_status_bar(self) -> None:
+        bar = ctk.CTkFrame(self.root, fg_color="transparent")
+        bar.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 10))
+        self.status_label = ctk.CTkLabel(
+            bar, text="Sẵn sàng", font=_font(11),
+            text_color=("gray35", "gray70"))
+        self.status_label.pack(side="left")
+        ctk.CTkLabel(
+            bar,
+            text="Phím tắt: Ctrl+R ghi/dừng · Ctrl+P tạm dừng · Ctrl+M đánh dấu · "
+                 "Ctrl+S lưu · 1-9 đổi người nói",
+            font=_font(11), text_color=("gray45", "gray60"),
+        ).pack(side="right")
+
+    # ------------------------------------------------------------------
+    # Trạng thái / thông báo
+    # ------------------------------------------------------------------
+    def set_status(self, text: str) -> None:
+        self.status_label.configure(text=text)
+
+    def _toggle_theme(self) -> None:
+        self.settings.theme = "light" if self.settings.theme == "dark" else "dark"
+        ctk.set_appearance_mode(self.settings.theme)
+        self.theme_button.configure(
+            text="☀ Sáng" if self.settings.theme == "dark" else "🌙 Tối")
+        self.waveform.configure(
+            bg="#1F2733" if self.settings.theme == "dark" else "#EEF3FD")
+        save_settings(self.settings)
+
+    # ------------------------------------------------------------------
+    # Thư viện và thông tin cuộc họp
+    # ------------------------------------------------------------------
+    def _load_initial_meeting(self) -> None:
+        interrupted = self.store.mark_interrupted()
+        meetings = self.store.list_meetings()
+        if meetings:
+            loaded = self.store.load_meeting(meetings[0]["id"])
+            if loaded:
+                self.meeting = loaded
+        else:
+            self.store.save_meeting(self.meeting)
+        self._show_meeting()
+        self.refresh_library()
+        if interrupted:
+            names = ", ".join(item["title"] for item in interrupted)
+            self.set_status(
+                f"Đã khôi phục cuộc họp ghi dở từ phiên trước: {names}")
+            messagebox.showinfo(
+                "Khôi phục cuộc họp",
+                "Phát hiện cuộc họp ghi dở từ phiên trước (có thể do mất điện "
+                f"hoặc đóng app): {names}.\n\nBản ghi âm và nội dung đã chuyển "
+                "vẫn còn nguyên trong thư viện.")
+
+    def refresh_library(self) -> None:
+        for child in self.library_frame.winfo_children():
+            child.destroy()
+        query = self.search_entry.get().strip()
+        meetings = self.store.list_meetings(query)
+        if not meetings:
+            ctk.CTkLabel(
+                self.library_frame, text="Chưa có cuộc họp nào.",
+                font=_font(11), text_color=("gray45", "gray60"),
+            ).grid(row=0, column=0, sticky="w", padx=6, pady=6)
+            return
+        status_labels = {
+            "draft": "Bản nháp", "recording": "Đang ghi",
+            "interrupted": "Ghi dở - đã khôi phục", "done": "Hoàn tất",
+        }
+        for row, item in enumerate(meetings):
+            frame = ctk.CTkFrame(self.library_frame, fg_color="transparent")
+            frame.grid(row=row, column=0, sticky="ew", pady=2)
+            frame.grid_columnconfigure(0, weight=1)
+            when = datetime.fromtimestamp(item["created_at"]).strftime(
+                "%d/%m/%Y %H:%M")
+            duration = format_clock(item["duration_sec"]) if item["duration_sec"] else "--:--"
+            active = item["id"] == self.meeting.id
+            button = ctk.CTkButton(
+                frame,
+                text=f"{'▶ ' if active else ''}{item['title']}\n"
+                     f"{when} · {duration} · {status_labels.get(item['status'], item['status'])}",
+                anchor="w", height=46, font=_font(11, bold=active),
+                fg_color=ACCENT if active else ("gray88", "gray24"),
+                text_color="white" if active else ("gray15", "gray90"),
+                command=lambda mid=item["id"]: self.open_meeting(mid),
+            )
+            button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            ctk.CTkButton(
+                frame, text="✕", width=30, height=46,
+                fg_color="transparent", text_color=RECORD_RED,
+                hover_color=("gray85", "gray28"),
+                command=lambda mid=item["id"], title=item["title"]:
+                    self.delete_meeting(mid, title),
+            ).grid(row=0, column=1)
+
+    def _on_search_typed(self, _event=None) -> None:
+        if self._search_after:
+            self.root.after_cancel(self._search_after)
+        self._search_after = self.root.after(350, self.refresh_library)
+
+    def open_meeting(self, meeting_id: str) -> None:
+        if self.recorder.recording:
+            messagebox.showwarning(
+                "Đang ghi âm", "Hãy dừng ghi âm trước khi mở cuộc họp khác.")
+            return
+        self.sync_form()
+        loaded = self.store.load_meeting(meeting_id)
+        if loaded is None:
+            return
+        self.player.stop()
+        self.meeting = loaded
+        self.current_speaker = "Chưa xác định"
+        self._show_meeting()
+        self.refresh_library()
+        self.set_status(f"Đã mở cuộc họp: {loaded.title}")
+
+    def delete_meeting(self, meeting_id: str, title: str) -> None:
+        if self.recorder.recording and meeting_id == self.meeting.id:
+            messagebox.showwarning(
+                "Đang ghi âm", "Không thể xóa cuộc họp đang ghi âm.")
+            return
+        if not messagebox.askyesno(
+                "Xóa cuộc họp",
+                f"Xóa cuộc họp “{title}” khỏi thư viện?\n"
+                "Biên bản và bản chép lời sẽ bị xóa vĩnh viễn."):
+            return
+        delete_audio = messagebox.askyesno(
+            "Xóa file ghi âm",
+            "Xóa luôn file ghi âm của cuộc họp này khỏi máy?")
+        self.store.delete_meeting(meeting_id, delete_audio=delete_audio)
+        if meeting_id == self.meeting.id:
+            self.meeting = Meeting(
+                template=self.settings.template,
+                chair=self.settings.default_chair,
+                secretary=self.settings.default_secretary,
+            )
+            self.store.save_meeting(self.meeting)
+            self._show_meeting()
+        self.refresh_library()
+        self.set_status(f"Đã xóa cuộc họp: {title}")
+
+    def new_meeting(self, copy_from_current: bool = False) -> None:
+        if self.recorder.recording:
+            messagebox.showwarning(
+                "Đang ghi âm", "Hãy dừng ghi âm trước khi tạo cuộc họp mới.")
+            return
+        self.sync_form()
+        previous = self.meeting
+        self.meeting = Meeting(
+            template=previous.template if copy_from_current else self.settings.template,
+            title=previous.title if copy_from_current else "Cuộc họp mới",
+            location=previous.location if copy_from_current else "",
+            chair=previous.chair if copy_from_current else self.settings.default_chair,
+            secretary=(previous.secretary if copy_from_current
+                       else self.settings.default_secretary),
+            participants=list(previous.participants) if copy_from_current else [],
+            agenda=list(previous.agenda) if copy_from_current else [],
+        )
+        self.current_speaker = "Chưa xác định"
+        self.store.save_meeting(self.meeting)
+        self._show_meeting()
+        self.refresh_library()
+        self.title_entry.focus_set()
+        self.title_entry.select_range(0, "end")
+        self.set_status("Đã tạo cuộc họp mới")
+
+    def _show_meeting(self) -> None:
+        meeting = self.meeting
+        for entry, value in [
+            (self.title_entry, meeting.title),
+            (self.location_entry, meeting.location),
+            (self.chair_entry, meeting.chair),
+            (self.secretary_entry, meeting.secretary),
+        ]:
+            entry.delete(0, "end")
+            if value:
+                entry.insert(0, value)
+        template = TEMPLATES.get(meeting.template, TEMPLATES["giao_ban"])
+        self.template_menu.set(template["label"])
+        self.timer_label.configure(text=format_clock(meeting.duration_sec))
+        self.record_status.configure(
+            text="Sẵn sàng ghi âm" if not meeting.segments else "Đã có nội dung họp",
+            text_color=ACCENT)
+        self._rebuild_participants()
+        self._rebuild_agenda()
+        self._rebuild_speaker_chips()
+        self._rebuild_transcript()
+        self.refresh_minutes_panels(force=True)
+
+    def sync_form(self) -> None:
+        meeting = self.meeting
+        meeting.title = self.title_entry.get().strip() or "Cuộc họp mới"
+        meeting.location = self.location_entry.get().strip()
+        meeting.chair = self.chair_entry.get().strip()
+        meeting.secretary = self.secretary_entry.get().strip()
+        self.store.save_meeting(meeting)
+        self.refresh_minutes_panels()
+        self.refresh_library()
+
+    def _on_template_changed(self, label: str) -> None:
+        for key, template in TEMPLATES.items():
+            if template["label"] == label:
+                self.meeting.template = key
+                self.settings.template = key
+                save_settings(self.settings)
+                break
+        self.store.save_meeting(self.meeting)
+        self.refresh_minutes_panels(force=True)
+
+    def add_participant(self) -> None:
+        name = self.participant_entry.get().strip()
+        if not name:
+            return
+        if name not in self.meeting.participants:
+            self.meeting.participants.append(name)
+            self.store.save_meeting(self.meeting)
+        self.participant_entry.delete(0, "end")
+        self._rebuild_participants()
+        self._rebuild_speaker_chips()
+        self.refresh_minutes_panels()
+
+    def _remove_participant(self, name: str) -> None:
+        self.meeting.participants = [
+            p for p in self.meeting.participants if p != name]
+        if self.current_speaker == name:
+            self.current_speaker = "Chưa xác định"
+        self.store.save_meeting(self.meeting)
+        self._rebuild_participants()
+        self._rebuild_speaker_chips()
+
+    def _rebuild_participants(self) -> None:
+        for child in self.participants_frame.winfo_children():
+            child.destroy()
+        for row, name in enumerate(self.meeting.participants):
+            frame = ctk.CTkFrame(self.participants_frame, fg_color="transparent")
+            frame.grid(row=row, column=0, sticky="ew", pady=1)
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(frame, text=f"• {name}", font=_font(11),
+                         anchor="w").grid(row=0, column=0, sticky="ew")
+            ctk.CTkButton(
+                frame, text="✕", width=24, height=22, fg_color="transparent",
+                text_color=RECORD_RED, hover_color=("gray85", "gray28"),
+                command=lambda n=name: self._remove_participant(n),
+            ).grid(row=0, column=1)
+
+    def add_agenda(self) -> None:
+        item = self.agenda_entry.get().strip()
+        if not item:
+            return
+        self.meeting.agenda.append(item)
+        self.agenda_entry.delete(0, "end")
+        self.store.save_meeting(self.meeting)
+        self._rebuild_agenda()
+        self.refresh_minutes_panels()
+
+    def _remove_agenda(self, index: int) -> None:
+        if 0 <= index < len(self.meeting.agenda):
+            self.meeting.agenda.pop(index)
+            self.store.save_meeting(self.meeting)
+            self._rebuild_agenda()
+            self.refresh_minutes_panels()
+
+    def _rebuild_agenda(self) -> None:
+        for child in self.agenda_frame.winfo_children():
+            child.destroy()
+        for row, item in enumerate(self.meeting.agenda):
+            frame = ctk.CTkFrame(self.agenda_frame, fg_color="transparent")
+            frame.grid(row=row, column=0, sticky="ew", pady=1)
+            frame.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(frame, text=f"{row + 1}. {item}", font=_font(11),
+                         anchor="w", wraplength=250, justify="left").grid(
+                row=0, column=0, sticky="ew")
+            ctk.CTkButton(
+                frame, text="✕", width=24, height=22, fg_color="transparent",
+                text_color=RECORD_RED, hover_color=("gray85", "gray28"),
+                command=lambda i=row: self._remove_agenda(i),
+            ).grid(row=0, column=1)
+
+    def _speaker_color(self, speaker: str) -> str:
+        names = ["Chưa xác định"] + self.meeting.participants
+        if speaker in names:
+            return SPEAKER_COLORS[names.index(speaker) % len(SPEAKER_COLORS)]
+        return SPEAKER_COLORS[abs(hash(speaker)) % len(SPEAKER_COLORS)]
+
+    def _rebuild_speaker_chips(self) -> None:
+        for child in self.speaker_frame.winfo_children():
+            child.destroy()
+        self._speaker_buttons = {}
+        names = self.meeting.participants + ["Chưa xác định"]
+        for index, name in enumerate(names):
+            active = name == self.current_speaker
+            button = ctk.CTkButton(
+                self.speaker_frame,
+                text=f"{index + 1}. {name}" if index < 9 else name,
+                height=32, font=_font(12, bold=active),
+                fg_color=self._speaker_color(name) if active else ("gray88", "gray24"),
+                text_color="white" if active else ("gray15", "gray90"),
+                command=lambda n=name: self.set_speaker(n),
+            )
+            button.grid(row=index // 4, column=index % 4, sticky="ew",
+                        padx=3, pady=3)
+            self.speaker_frame.grid_columnconfigure(index % 4, weight=1)
+            self._speaker_buttons[name] = button
+
+    def set_speaker(self, name: str) -> None:
+        self.current_speaker = name
+        self._rebuild_speaker_chips()
+        if self.recorder.recording and not self.recorder.paused:
+            self.record_status.configure(text=f"Đang ghi âm · {name}")
+
+    # ------------------------------------------------------------------
+    # Ghi âm và chuyển lời trực tiếp
+    # ------------------------------------------------------------------
+    def _on_model_changed(self, value: str) -> None:
+        self.settings.model = value
+        save_settings(self.settings)
+        self.set_status(
+            f"Đã chọn mô hình {value} (small cân bằng tốc độ/độ chính xác, "
+            "medium và large-v3-turbo chính xác hơn nhưng chậm hơn)")
+
+    def _on_device_changed(self, label: str) -> None:
+        self.settings.device = next(
+            k for k, v in DEVICE_LABELS.items() if v == label)
+        save_settings(self.settings)
+
+    def _on_quality_changed(self, label: str) -> None:
+        self.settings.quality = next(
+            k for k, v in QUALITY_LABELS.items() if v == label)
+        save_settings(self.settings)
+
+    def _on_mic_changed(self, name: str) -> None:
+        self.settings.microphone = "" if name == "Micro mặc định" else name
+        save_settings(self.settings)
+
+    def _mic_index(self) -> int | None:
+        for device in self.microphones:
+            if device["name"] == self.settings.microphone:
+                return device["index"]
+        return None
+
+    def toggle_recording(self) -> None:
+        if self.recorder.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self) -> None:
+        if self.busy_file:
+            messagebox.showwarning(
+                "Đang xử lý file", "Hãy chờ chuyển file ghi âm xong.")
+            return
+        self.sync_form()
+        if self.meeting.segments or self.meeting.audio_path:
+            answer = messagebox.askyesnocancel(
+                "Cuộc họp đã có bản ghi",
+                "Cuộc họp này đã có nội dung/bản ghi âm.\n\n"
+                "Chọn Yes để tạo cuộc họp mới (giữ nguyên thành phần và "
+                "chương trình) rồi ghi âm.\n"
+                "Chọn No để ghi đè cuộc họp hiện tại (nội dung cũ bị xóa).\n"
+                "Chọn Cancel để hủy.")
+            if answer is None:
+                return
+            if answer:
+                self.new_meeting(copy_from_current=True)
+            else:
+                self.meeting.segments = []
+                self.meeting.summary_override = ""
+                self.store.replace_segments(self.meeting)
+                self._rebuild_transcript()
+        self.player.stop()
+        audio_path = os.path.join(
+            self.store.audio_dir(), f"{self.meeting.id}.wav")
+        self.transcriber.configure(
+            self.settings.model, self.settings.device,
+            self.settings.beam_size, self.settings.glossary)
+        try:
+            self.recorder.start(audio_path, self._mic_index())
+        except Exception as exc:
+            messagebox.showerror(
+                "Không mở được micro",
+                f"{exc}\n\nHãy kiểm tra micro và quyền truy cập micro của "
+                "Windows (Cài đặt > Quyền riêng tư > Micro).")
+            return
+        self.transcriber.start()
+        self.meeting.audio_path = audio_path
+        self.meeting.started_at = time.time()
+        self.meeting.ended_at = None
+        self.meeting.duration_sec = 0.0
+        self.meeting.status = "recording"
+        self.store.save_meeting(self.meeting)
+        self.stopping = False
+        self.record_button.configure(text="■\nDừng &\nhoàn tất")
+        self.pause_button.configure(state="normal", text="⏸ Tạm dừng")
+        self.record_status.configure(
+            text=f"Đang ghi âm · {self.current_speaker}", text_color=RECORD_RED)
+        self.live_status.configure(
+            text="Chữ và biên bản sẽ hiện dần trong lúc họp...")
+        self.set_status("Đang ghi âm và chuyển lời trực tiếp")
+        self.refresh_library()
+
+    def toggle_pause(self) -> None:
+        if not self.recorder.recording:
+            return
+        if self.recorder.paused:
+            self.recorder.resume()
+            self.pause_button.configure(text="⏸ Tạm dừng")
+            self.record_status.configure(
+                text=f"Đang ghi âm · {self.current_speaker}",
+                text_color=RECORD_RED)
+        else:
+            self.recorder.pause()
+            self.pause_button.configure(text="▶ Tiếp tục ghi")
+            self.record_status.configure(
+                text="Đã tạm dừng ghi âm", text_color="#D97706")
+
+    def stop_recording(self) -> None:
+        duration = self.recorder.stop()
+        self.meeting.duration_sec = duration
+        self.meeting.ended_at = time.time()
+        self.stopping = True
+        self.record_button.configure(text="●\nBắt đầu\nghi âm")
+        self.pause_button.configure(state="disabled", text="⏸ Tạm dừng")
+        self.record_status.configure(
+            text="Đang hoàn tất chuyển lời...", text_color="#D97706")
+        self.store.save_meeting(self.meeting)
+        self._maybe_finalize()
+
+    def _maybe_finalize(self) -> None:
+        if not self.stopping or self.transcriber.pending > 0:
+            return
+        self.stopping = False
+        self.meeting.status = "done"
+        self.store.save_meeting(self.meeting)
+        self.record_status.configure(text="Đã hoàn tất cuộc họp", text_color=GREEN)
+        self.live_status.configure(text="")
+        self.set_status(
+            f"Hoàn tất: {format_clock(self.meeting.duration_sec)} ghi âm, "
+            f"{len(self.meeting.speech_segments)} câu phát biểu, "
+            f"{self.meeting.word_count} từ. Biên bản sẵn sàng để xuất Word.")
+        self.refresh_minutes_panels(force=True)
+        self.refresh_library()
+
+    def _on_utterance(self, utterance) -> None:
+        self.transcriber.submit(utterance)
+
+    def add_bookmark(self) -> None:
+        if not self.recorder.recording:
+            self.set_status("Chỉ đánh dấu mốc được khi đang ghi âm.")
+            return
+        segment = Segment(
+            start=self.recorder.elapsed, end=self.recorder.elapsed,
+            speaker=self.current_speaker, text="Mốc quan trọng", kind="bookmark")
+        self._insert_segment(segment)
+
+    def add_note(self) -> None:
+        text = self.note_entry.get().strip()
+        if not text:
+            return
+        at = self.recorder.elapsed if self.recorder.recording else (
+            self.meeting.duration_sec or 0.0)
+        segment = Segment(
+            start=at, end=at, speaker=self.current_speaker,
+            text=text, kind="note")
+        self.note_entry.delete(0, "end")
+        self._insert_segment(segment)
+
+    def _insert_segment(self, segment: Segment) -> None:
+        self.meeting.segments.append(segment)
+        self.meeting.segments.sort(key=lambda s: (s.start, s.created_at))
+        self.store.save_segment(
+            self.meeting.id, segment, int(segment.start * 100))
+        # Nếu câu đến không đúng thứ tự thời gian thì dựng lại danh sách,
+        # còn bình thường chỉ thêm một hàng cho nhẹ máy.
+        if self.meeting.segments[-1] is segment:
+            self._add_segment_row(segment)
+            self._scroll_transcript_to_end()
+        else:
+            self._rebuild_transcript()
+        self.refresh_minutes_panels()
+        self.set_status(
+            f"Đã tự lưu lúc {datetime.now().strftime('%H:%M:%S')} · "
+            f"{len(self.meeting.speech_segments)} câu · "
+            f"{self.meeting.word_count} từ")
+
+    # ------------------------------------------------------------------
+    # Transcript
+    # ------------------------------------------------------------------
+    def _rebuild_transcript(self) -> None:
+        for child in self.transcript_frame.winfo_children():
+            child.destroy()
+        self._segment_rows = {}
+        if not self.meeting.segments:
+            ctk.CTkLabel(
+                self.transcript_frame,
+                text="Chưa có nội dung. Bấm “Bắt đầu ghi âm”, chọn người đang "
+                     "nói rồi phát biểu - chữ sẽ hiện tại đây trong lúc họp, "
+                     "biên bản bên phải tự cập nhật song song.",
+                font=_font(12), text_color=("gray45", "gray60"),
+                wraplength=520, justify="left",
+            ).grid(row=0, column=0, sticky="w", padx=8, pady=10)
+            return
+        for segment in self.meeting.segments:
+            self._add_segment_row(segment)
+
+    def _add_segment_row(self, segment: Segment) -> None:
+        # Xóa dòng hướng dẫn trống nếu còn.
+        if not self._segment_rows:
+            for child in self.transcript_frame.winfo_children():
+                child.destroy()
+        row = len(self._segment_rows)
+        frame = ctk.CTkFrame(
+            self.transcript_frame,
+            fg_color=("#FFF7E6", "#3A2E14") if segment.kind == "bookmark"
+            else ("#EFF6FF", "#17263B") if segment.kind == "note"
+            else "transparent",
+            corner_radius=8,
+        )
+        frame.grid(row=row, column=0, sticky="ew", padx=4, pady=2)
+        frame.grid_columnconfigure(2, weight=1)
+        ctk.CTkButton(
+            frame, text=format_clock(segment.start), width=58, height=24,
+            font=_font(10), fg_color="transparent",
+            text_color=ACCENT, hover_color=("gray88", "gray28"),
+            command=lambda s=segment: self.play_from(s.start),
+        ).grid(row=0, column=0, sticky="n", padx=(2, 0), pady=4)
+        speaker_label = (
+            "★ MỐC" if segment.kind == "bookmark"
+            else "✎ Ghi chú" if segment.kind == "note"
+            else segment.speaker
+        )
+        ctk.CTkLabel(
+            frame, text=speaker_label, font=_font(11, bold=True),
+            text_color=self._speaker_color(segment.speaker), width=118,
+            anchor="nw", wraplength=112, justify="left",
+        ).grid(row=0, column=1, sticky="nw", padx=(2, 6), pady=6)
+        confidence = ""
+        if segment.confidence is not None and segment.confidence < 0.55:
+            confidence = "  ⚠ nghe chưa rõ, nên rà soát"
+        ctk.CTkLabel(
+            frame, text=segment.text + confidence, font=_font(12),
+            anchor="nw", wraplength=500, justify="left",
+        ).grid(row=0, column=2, sticky="nw", pady=6)
+        ctk.CTkButton(
+            frame, text="✎", width=28, height=24, fg_color="transparent",
+            text_color=("gray40", "gray65"),
+            hover_color=("gray88", "gray28"),
+            command=lambda s=segment: self.edit_segment(s),
+        ).grid(row=0, column=3, sticky="n", pady=4)
+        ctk.CTkButton(
+            frame, text="✕", width=28, height=24, fg_color="transparent",
+            text_color=RECORD_RED, hover_color=("gray88", "gray28"),
+            command=lambda s=segment: self.delete_segment(s),
+        ).grid(row=0, column=4, sticky="n", pady=4)
+        self._segment_rows[segment.id] = frame
+
+    def _scroll_transcript_to_end(self) -> None:
+        try:
+            canvas = self.transcript_frame._parent_canvas
+            self.root.after(60, lambda: canvas.yview_moveto(1.0))
+        except Exception:
+            pass
+
+    def edit_segment(self, segment: Segment) -> None:
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("Sửa nội dung phát biểu")
+        dialog.geometry("620x360")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ctk.CTkLabel(dialog, text="Người nói", font=_font(12, bold=True)).pack(
+            anchor="w", padx=16, pady=(14, 4))
+        speaker_entry = ctk.CTkEntry(dialog)
+        speaker_entry.pack(fill="x", padx=16)
+        speaker_entry.insert(0, segment.speaker)
+        ctk.CTkLabel(dialog, text="Nội dung", font=_font(12, bold=True)).pack(
+            anchor="w", padx=16, pady=(12, 4))
+        text_box = ctk.CTkTextbox(dialog, wrap="word", font=_font(13), height=130)
+        text_box.pack(fill="both", expand=True, padx=16)
+        text_box.insert("1.0", segment.text)
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=16, pady=14)
+
+        def save() -> None:
+            segment.speaker = speaker_entry.get().strip() or "Chưa xác định"
+            segment.text = text_box.get("1.0", "end").strip()
+            if segment.speaker not in self.meeting.participants and \
+                    segment.speaker != "Chưa xác định":
+                self.meeting.participants.append(segment.speaker)
+                self.store.save_meeting(self.meeting)
+                self._rebuild_participants()
+                self._rebuild_speaker_chips()
+            self.store.save_segment(
+                self.meeting.id, segment, int(segment.start * 100))
+            dialog.destroy()
+            self._rebuild_transcript()
+            self.refresh_minutes_panels(force=True)
+            self.set_status("Đã sửa nội dung phát biểu, biên bản đã cập nhật")
+
+        ctk.CTkButton(buttons, text="Lưu", command=save).pack(side="right")
+        ctk.CTkButton(
+            buttons, text="Hủy", fg_color=("gray85", "gray25"),
+            text_color=("gray15", "gray90"), command=dialog.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+    def delete_segment(self, segment: Segment) -> None:
+        if not messagebox.askyesno(
+                "Xóa đoạn phát biểu",
+                f"Xóa đoạn lúc {format_clock(segment.start)} của "
+                f"{segment.speaker}?"):
+            return
+        self.meeting.segments = [
+            s for s in self.meeting.segments if s.id != segment.id]
+        self.store.delete_segment(segment.id)
+        self._rebuild_transcript()
+        self.refresh_minutes_panels(force=True)
+
+    def play_from(self, seconds: float) -> None:
+        if self.recorder.recording:
+            self.set_status("Đang ghi âm, không phát lại cùng lúc.")
+            return
+        path = self.meeting.audio_path
+        if not path or not os.path.exists(path):
+            messagebox.showinfo(
+                "Chưa có bản ghi", "Cuộc họp này chưa có file ghi âm.")
+            return
+        if not path.lower().endswith(".wav"):
+            messagebox.showinfo(
+                "Phát lại",
+                "Phát lại trong app chỉ hỗ trợ file WAV do app ghi. "
+                f"File gốc tại: {path}")
+            return
+        try:
+            self.player.load(path)
+            self.player.play_from(seconds)
+            self.set_status(f"Đang phát lại từ {format_clock(seconds)}")
+        except Exception as exc:
+            messagebox.showerror("Không phát lại được", str(exc))
+
+    # ------------------------------------------------------------------
+    # Biên bản trực tiếp / quyết định / thống kê
+    # ------------------------------------------------------------------
+    def refresh_minutes_panels(self, force: bool = False) -> None:
+        if force or self.auto_minutes_var.get():
+            content = render_minutes_text(
+                self.meeting, self.settings.organization, self.settings.place)
+            self.minutes_text.delete("1.0", "end")
+            self.minutes_text.insert("1.0", content)
+        self._refresh_actions_panel()
+        self._refresh_stats_panel()
+
+    def _refresh_actions_panel(self) -> None:
+        for child in self.actions_frame.winfo_children():
+            child.destroy()
+        live = build_live_minutes(self.meeting)
+        done_map = self.store.action_done_map(self.meeting.id)
+        row = 0
+
+        def heading(text: str) -> None:
+            nonlocal row
+            ctk.CTkLabel(
+                self.actions_frame, text=text, font=_font(13, bold=True),
+                text_color=ACCENT,
+            ).grid(row=row, column=0, sticky="w", padx=8, pady=(12, 6))
+            row += 1
+
+        def bullet(text: str) -> None:
+            nonlocal row
+            ctk.CTkLabel(
+                self.actions_frame, text=f"• {text}", font=_font(12),
+                wraplength=360, justify="left", anchor="w",
+            ).grid(row=row, column=0, sticky="ew", padx=10, pady=2)
+            row += 1
+
+        heading("✅ Nội dung đã thống nhất / quyết định")
+        if live.decisions:
+            for decision in live.decisions:
+                bullet(decision.text)
+        else:
+            bullet("Chưa ghi nhận. Khi cuộc họp nói “thống nhất…”, "
+                   "“quyết định…”, nội dung sẽ tự xuất hiện tại đây.")
+
+        heading("📌 Việc cần làm (tự bóc tách)")
+        if live.actions:
+            for action in live.actions:
+                action.done = done_map.get(action.key, False)
+                detail = action.text
+                if action.assignee:
+                    detail += f"\n   👤 {action.assignee}"
+                if action.deadline:
+                    detail += f"   ⏰ {action.deadline}"
+                var = ctk.BooleanVar(value=action.done)
+                check = ctk.CTkCheckBox(
+                    self.actions_frame, text=detail, variable=var,
+                    font=_font(12),
+                    command=lambda a=action, v=var: self._toggle_action(a, v),
+                )
+                check.grid(row=row, column=0, sticky="ew", padx=10, pady=4)
+                row += 1
+        else:
+            bullet("Chưa ghi nhận. Khi có câu “giao cho…”, “đề nghị… thực "
+                   "hiện trước ngày…”, việc sẽ tự vào danh sách kèm người "
+                   "phụ trách và thời hạn.")
+
+        if live.issues:
+            heading("⚠ Khó khăn, vướng mắc, kiến nghị")
+            for item in live.issues:
+                bullet(item)
+        if live.questions:
+            heading("❓ Nội dung cần làm rõ")
+            for item in live.questions:
+                bullet(item)
+        if live.highlights:
+            heading("★ Mốc quan trọng đã đánh dấu")
+            for item in live.highlights:
+                bullet(item)
+
+    def _toggle_action(self, action, var) -> None:
+        self.store.set_action_done(self.meeting.id, action.key, bool(var.get()))
+        self.set_status("Đã cập nhật trạng thái việc cần làm")
+
+    def _refresh_stats_panel(self) -> None:
+        for child in self.stats_frame.winfo_children():
+            child.destroy()
+        meeting = self.meeting
+        row = 0
+
+        def heading(text: str) -> None:
+            nonlocal row
+            ctk.CTkLabel(
+                self.stats_frame, text=text, font=_font(13, bold=True),
+                text_color=ACCENT,
+            ).grid(row=row, column=0, sticky="w", padx=8, pady=(12, 6))
+            row += 1
+
+        def line(text: str) -> None:
+            nonlocal row
+            ctk.CTkLabel(
+                self.stats_frame, text=text, font=_font(12),
+                wraplength=360, justify="left", anchor="w",
+            ).grid(row=row, column=0, sticky="ew", padx=10, pady=2)
+            row += 1
+
+        heading("📝 Tóm tắt tự động")
+        summary = extractive_summary(meeting)
+        if summary:
+            for item in summary:
+                line(f"• {item}")
+        else:
+            line("Tóm tắt sẽ hiện dần khi cuộc họp có nội dung phát biểu.")
+
+        heading("📊 Thống kê cuộc họp")
+        duration = (self.recorder.elapsed if self.recorder.recording
+                    else meeting.duration_sec)
+        line(f"Thời lượng ghi âm: {format_clock(duration)}")
+        line(f"Số câu phát biểu: {len(meeting.speech_segments)}")
+        line(f"Tổng số từ: {meeting.word_count}")
+        live = build_live_minutes(meeting)
+        line(f"Quyết định đã ghi nhận: {len(live.decisions)}")
+        line(f"Việc cần làm: {len(live.actions)}")
+        speaking = meeting.speaking_time()
+        if speaking:
+            heading("🗣 Thời gian phát biểu theo người")
+            total = sum(speaking.values()) or 1.0
+            for name, seconds in speaking.items():
+                bar = "█" * max(1, int(seconds / total * 18))
+                line(f"{name}: {format_clock(seconds)} "
+                     f"({seconds / total * 100:.0f}%) {bar}")
+
+    def save_minutes_override(self) -> None:
+        content = self.minutes_text.get("1.0", "end").strip()
+        if not content:
+            return
+        self.meeting.summary_override = content
+        self.auto_minutes_var.set(False)
+        self.store.save_meeting(self.meeting)
+        self.set_status(
+            "Đã lưu bản biên bản bạn sửa; tắt “Tự cập nhật” để không bị ghi đè. "
+            "Xuất Word sẽ dùng bản này.")
+
+    def rewrite_with_ai(self) -> None:
+        if self.recorder.recording:
+            messagebox.showinfo(
+                "Đang ghi âm",
+                "Hãy dừng ghi âm rồi mới viết lại biên bản bằng AI để lấy "
+                "toàn bộ nội dung cuộc họp.")
+            return
+        if not self.settings.ai_enabled or not self.settings.gemini_api_key:
+            messagebox.showinfo(
+                "Chưa bật AI",
+                "Tính năng viết lại bằng AI đang tắt. Vào Cài đặt, bật AI và "
+                "nhập khóa API Gemini của bạn. Mọi tính năng còn lại vẫn "
+                "chạy hoàn toàn trên máy, không cần mạng.")
+            self.open_settings()
+            return
+        if not self.meeting.speech_segments:
+            messagebox.showwarning(
+                "Chưa có nội dung", "Cuộc họp chưa có nội dung phát biểu.")
+            return
+        if not messagebox.askyesno(
+                "Gửi nội dung cho AI",
+                "Toàn bộ bản chép lời sẽ được gửi tới Google Gemini để viết "
+                "lại thành biên bản chuẩn hành chính.\n\n"
+                "Chỉ tiếp tục nếu nội dung cuộc họp được phép gửi ra ngoài. "
+                "Tiếp tục?"):
+            return
+        self.sync_form()
+        self.set_status("Đang viết lại biên bản bằng AI...")
+        meeting = self.meeting
+        settings = self.settings
+
+        def worker() -> None:
+            try:
+                text = ai_summary.rewrite_minutes_with_gemini(
+                    meeting, settings.organization,
+                    settings.gemini_api_key, settings.gemini_model)
+                self.events.put(("ai_done", text))
+            except Exception as exc:
+                self.events.put(("error", f"Viết lại bằng AI thất bại: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Nhập file / chuyển lại / xuất bản
+    # ------------------------------------------------------------------
+    def import_audio(self) -> None:
+        if self.recorder.recording or self.busy_file:
+            messagebox.showwarning(
+                "Đang bận", "Hãy chờ tác vụ hiện tại hoàn tất.")
+            return
+        path = filedialog.askopenfilename(
+            title="Chọn file ghi âm cuộc họp",
+            filetypes=[
+                ("File ghi âm", "*.wav *.mp3 *.m4a *.flac *.ogg *.opus *.webm"),
+                ("Tất cả", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.sync_form()
+        previous = self.meeting
+        meeting = Meeting(
+            title=os.path.splitext(os.path.basename(path))[0],
+            template=self.settings.template,
+            chair=self.settings.default_chair,
+            secretary=self.settings.default_secretary,
+            participants=list(previous.participants),
+        )
+        extension = os.path.splitext(path)[1].lower() or ".wav"
+        stored_path = os.path.join(
+            self.store.audio_dir(), f"{meeting.id}{extension}")
+        try:
+            shutil.copyfile(path, stored_path)
+        except OSError as exc:
+            messagebox.showerror("Không sao chép được file", str(exc))
+            return
+        meeting.audio_path = stored_path
+        meeting.status = "recording"
+        meeting.started_at = time.time()
+        self.meeting = meeting
+        self.store.save_meeting(meeting)
+        self._show_meeting()
+        self.refresh_library()
+        self._transcribe_file_async(meeting, stored_path, replace=False)
+
+    def retranscribe_all(self) -> None:
+        if self.recorder.recording or self.busy_file:
+            messagebox.showwarning(
+                "Đang bận", "Hãy chờ tác vụ hiện tại hoàn tất.")
+            return
+        path = self.meeting.audio_path
+        if not path or not os.path.exists(path):
+            messagebox.showinfo(
+                "Chưa có bản ghi", "Cuộc họp này chưa có file ghi âm.")
+            return
+        if not messagebox.askyesno(
+                "Chuyển lại toàn bộ",
+                "App sẽ chuyển lại toàn bộ file ghi âm bằng chế độ chính xác "
+                "nhất và thay bản chép lời hiện tại (ghi chú, mốc quan trọng "
+                "và tên người nói theo mốc thời gian được giữ lại).\n\n"
+                "Quá trình này có thể mất vài phút với cuộc họp dài. Tiếp tục?"):
+            return
+        self._transcribe_file_async(self.meeting, path, replace=True)
+
+    def _transcribe_file_async(self, meeting: Meeting, path: str,
+                               replace: bool) -> None:
+        self.busy_file = True
+        self.record_status.configure(
+            text="Đang chuyển file ghi âm...", text_color="#D97706")
+        old_speech = list(meeting.speech_segments)
+        collected: list[Segment] = []
+
+        def worker() -> None:
+            try:
+                duration = transcribe_file(
+                    self.models, path, self.settings.model,
+                    self.settings.device, 5, self.settings.glossary,
+                    on_segment=collected.append,
+                    on_status=lambda text: self.events.put(("status", text)),
+                )
+                if replace and old_speech:
+                    for segment in collected:
+                        best, best_overlap = None, 0.0
+                        for old in old_speech:
+                            overlap = min(segment.end, old.end) - max(
+                                segment.start, old.start)
+                            if overlap > best_overlap:
+                                best, best_overlap = old, overlap
+                        if best is not None:
+                            segment.speaker = best.speaker
+                self.events.put(("file_done", (meeting.id, collected, duration)))
+            except Exception as exc:
+                self.events.put(("file_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def export(self, kind: str) -> None:
+        self.sync_form()
+        if not self.meeting.segments and kind != "csv":
+            messagebox.showwarning(
+                "Chưa có nội dung",
+                "Cuộc họp chưa có nội dung để xuất bản.")
+            return
+        try:
+            path = exporter.export_meeting(
+                self.meeting, kind, self.store.export_dir(),
+                self.settings.organization, self.settings.place)
+        except Exception as exc:
+            messagebox.showerror("Xuất bản thất bại", str(exc))
+            return
+        self.set_status(f"Đã xuất: {path}")
+        if messagebox.askyesno(
+                "Xuất bản thành công",
+                f"Đã tạo file:\n{path}\n\nMở thư mục chứa file?"):
+            self._open_folder(os.path.dirname(path))
+
+    @staticmethod
+    def _open_folder(path: str) -> None:
+        try:
+            if os.name == "nt":
+                os.startfile(path)  # noqa: S606 - mở thư mục xuất bản của app
+            else:
+                import subprocess
+
+                subprocess.Popen(["xdg-open", path])
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Cài đặt
+    # ------------------------------------------------------------------
+    def open_settings(self) -> None:
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("Cài đặt")
+        dialog.geometry("640x720")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        body.grid_columnconfigure(0, weight=1)
+
+        def label(row, text):
+            ctk.CTkLabel(body, text=text, font=_font(12, bold=True)).grid(
+                row=row, column=0, sticky="w", pady=(10, 4))
+
+        def entry(row, value, placeholder="", show=None):
+            widget = ctk.CTkEntry(body, placeholder_text=placeholder, show=show)
+            widget.grid(row=row, column=0, sticky="ew")
+            if value:
+                widget.insert(0, value)
+            return widget
+
+        label(0, "Tên cơ quan (hiện trên biên bản Word)")
+        org_entry = entry(1, self.settings.organization)
+        label(2, "Địa danh ký biên bản")
+        place_entry = entry(3, self.settings.place)
+        label(4, "Chủ trì mặc định")
+        chair_entry = entry(5, self.settings.default_chair)
+        label(6, "Thư ký mặc định")
+        secretary_entry = entry(7, self.settings.default_secretary)
+        label(8, "Từ điển thuật ngữ (giúp nhận diện đúng tên riêng, viết tắt)")
+        glossary_box = ctk.CTkTextbox(body, wrap="word", font=_font(12), height=90)
+        glossary_box.grid(row=9, column=0, sticky="ew")
+        glossary_box.insert("1.0", self.settings.glossary)
+
+        ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
+        ctk.CTkSwitch(
+            body, text="Bật viết lại biên bản bằng AI (Gemini) - tùy chọn",
+            variable=ai_var, font=_font(12, bold=True),
+        ).grid(row=10, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body,
+            text="Mặc định tắt. Khi bật và bấm nút AI, bản chép lời mới được "
+                 "gửi tới Google. Khóa API chỉ lưu trên máy này.",
+            font=_font(11), text_color=("gray40", "gray65"),
+            wraplength=560, justify="left",
+        ).grid(row=11, column=0, sticky="w")
+        label(12, "Khóa API Gemini")
+        key_entry = entry(13, self.settings.gemini_api_key,
+                          "Dán khóa API của bạn", show="•")
+        label(14, "Mô hình Gemini")
+        model_entry = entry(15, self.settings.gemini_model)
+
+        update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
+        ctk.CTkSwitch(
+            body, text="Tự kiểm tra bản cập nhật khi mở app",
+            variable=update_var, font=_font(12),
+        ).grid(row=16, column=0, sticky="w", pady=(16, 4))
+
+        def save() -> None:
+            self.settings.organization = org_entry.get().strip()
+            self.settings.place = place_entry.get().strip() or "TP. Hồ Chí Minh"
+            self.settings.default_chair = chair_entry.get().strip()
+            self.settings.default_secretary = secretary_entry.get().strip()
+            self.settings.glossary = glossary_box.get("1.0", "end").strip()
+            self.settings.ai_enabled = bool(ai_var.get())
+            self.settings.gemini_api_key = key_entry.get().strip()
+            self.settings.gemini_model = (
+                model_entry.get().strip() or "gemini-2.5-flash")
+            self.settings.auto_check_update = bool(update_var.get())
+            save_settings(self.settings)
+            dialog.destroy()
+            self.refresh_minutes_panels(force=True)
+            self.set_status("Đã lưu cài đặt")
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(buttons, text="Lưu cài đặt", command=save).pack(side="right")
+        ctk.CTkButton(
+            buttons, text="Hủy", fg_color=("gray85", "gray25"),
+            text_color=("gray15", "gray90"), command=dialog.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+    # ------------------------------------------------------------------
+    # Cập nhật tự động
+    # ------------------------------------------------------------------
+    def check_updates(self, manual: bool) -> None:
+        self.update_button.configure(state="disabled")
+        if manual:
+            self.set_status("Đang kiểm tra bản cập nhật...")
+
+        def worker() -> None:
+            try:
+                release = updater.fetch_latest_release()
+                self.events.put(("update_checked", (release, manual, None)))
+            except Exception as exc:
+                self.events.put(("update_checked", (None, manual, str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_update_checked(self, release, manual, error) -> None:
+        self.update_button.configure(state="normal")
+        if error:
+            self.set_status("Không kiểm tra được bản cập nhật")
+            if manual:
+                messagebox.showerror(
+                    "Không thể kiểm tra cập nhật",
+                    f"Không lấy được thông tin phiên bản từ GitHub.\n{error}")
+            return
+        current = updater.parse_version(APP_VERSION) or (0, 0, 0)
+        if release.version > current:
+            self.set_status(f"Có phiên bản mới v{release.label}")
+            if messagebox.askyesno(
+                    "Có phiên bản mới",
+                    f"Đã có phiên bản v{release.label} "
+                    f"(hiện tại v{APP_VERSION}).\n\n"
+                    "Tải và cài đặt tự động? Dữ liệu cuộc họp được giữ nguyên."):
+                self._download_update(release)
+        else:
+            self.set_status(f"Đang dùng phiên bản mới nhất v{APP_VERSION}")
+            if manual:
+                messagebox.showinfo(
+                    "Đã cập nhật",
+                    f"Bạn đang dùng phiên bản mới nhất (v{APP_VERSION}).")
+
+    def _download_update(self, release) -> None:
+        self.update_button.configure(state="disabled")
+        self.set_status("Đang tải bản cập nhật...")
+
+        def worker() -> None:
+            try:
+                path = updater.download_installer(
+                    release,
+                    on_progress=lambda ratio: self.events.put(
+                        ("status", f"Đang tải bản cập nhật... {ratio * 100:.0f}%")),
+                )
+                self.events.put(("update_downloaded", path))
+            except Exception as exc:
+                self.events.put(("update_failed", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Vòng lặp giao diện
+    # ------------------------------------------------------------------
+    def _poll(self) -> None:
+        for level, peak in self.level_meter.drain():
+            self.current_level = level
+            self.current_peak = peak
+        if self.recorder.recording and not self.recorder.paused:
+            self.levels.append(self.current_level)
+            self.timer_label.configure(
+                text=format_clock(self.recorder.elapsed))
+            if self.current_peak > 0.98:
+                self.level_warning.configure(
+                    text="⚠ Âm quá lớn, dễ rè - đưa micro ra xa hơn")
+            elif self.current_level < 0.008:
+                self.level_warning.configure(
+                    text="⚠ Âm rất nhỏ - kiểm tra micro / nói gần hơn")
+            else:
+                self.level_warning.configure(text="")
+            pending = self.transcriber.pending
+            self.live_status.configure(
+                text=(f"Đang chuyển {pending} câu..." if pending
+                      else "Đang nghe - chữ và biên bản hiện trực tiếp"))
+        else:
+            self.levels.append(0.0)
+        self._draw_waveform()
+
+        while True:
+            try:
+                kind, payload = self.events.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_event(kind, payload)
+        self._maybe_finalize()
+        self.root.after(120, self._poll)
+
+    def _handle_event(self, kind: str, payload) -> None:
+        if kind == "segment":
+            self._insert_segment(payload)
+        elif kind == "status":
+            self.set_status(payload)
+        elif kind == "error":
+            self.set_status(payload)
+            messagebox.showerror("Có lỗi xảy ra", payload)
+        elif kind == "file_done":
+            meeting_id, segments, duration = payload
+            self.busy_file = False
+            if meeting_id == self.meeting.id:
+                kept = [s for s in self.meeting.segments if s.kind != "speech"]
+                self.meeting.segments = sorted(
+                    kept + segments, key=lambda s: (s.start, s.created_at))
+                self.meeting.duration_sec = duration
+                self.meeting.status = "done"
+                self.meeting.ended_at = time.time()
+                self.store.save_meeting(self.meeting)
+                self.store.replace_segments(self.meeting)
+                self._show_meeting()
+                self.refresh_library()
+                self.set_status(
+                    f"Đã chuyển xong file ghi âm: {len(segments)} câu, "
+                    f"{self.meeting.word_count} từ. Hãy gán tên người nói "
+                    "bằng nút sửa ở từng câu nếu cần.")
+        elif kind == "file_error":
+            self.busy_file = False
+            self.meeting.status = "interrupted"
+            self.store.save_meeting(self.meeting)
+            self.record_status.configure(
+                text="Chuyển file thất bại", text_color=RECORD_RED)
+            messagebox.showerror("Không chuyển được file ghi âm", payload)
+        elif kind == "ai_done":
+            self.meeting.summary_override = payload
+            self.auto_minutes_var.set(False)
+            self.store.save_meeting(self.meeting)
+            self.refresh_minutes_panels(force=True)
+            self.tabs.set("Biên bản trực tiếp")
+            self.set_status(
+                "AI đã viết lại biên bản. Hãy rà soát số liệu trước khi xuất Word.")
+        elif kind == "update_checked":
+            self._handle_update_checked(*payload)
+        elif kind == "update_downloaded":
+            self.set_status("Đang khởi động trình cài đặt cập nhật...")
+            try:
+                updater.launch_installer(payload)
+            except Exception as exc:
+                self.update_button.configure(state="normal")
+                messagebox.showerror("Không cài được cập nhật", str(exc))
+                return
+            self.root.after(600, self.root.destroy)
+        elif kind == "update_failed":
+            self.update_button.configure(state="normal")
+            messagebox.showerror("Không tải được cập nhật", payload)
+
+    def _draw_waveform(self) -> None:
+        canvas = self.waveform
+        width = max(canvas.winfo_width(), 2)
+        height = max(canvas.winfo_height(), 2)
+        canvas.delete("all")
+        center = height / 2
+        canvas.create_line(10, center, width - 10, center, fill="#C7D6F2")
+        count = len(self.levels)
+        slot = (width - 24) / count
+        bar_width = max(2, min(5, slot * 0.55))
+        for index, level in enumerate(self.levels):
+            x = 12 + index * slot + slot / 2
+            amplitude = min(center - 6, max(2, level * height * 3.4))
+            color = RECORD_RED if level > 0.45 else ACCENT if level > 0.02 else "#9DB8E8"
+            canvas.create_line(
+                x, center - amplitude, x, center + amplitude,
+                fill=color, width=bar_width, capstyle=tk.ROUND)
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind_all("<Control-r>", lambda _e: self.toggle_recording())
+        self.root.bind_all("<Control-p>", lambda _e: self.toggle_pause())
+        self.root.bind_all("<Control-m>", lambda _e: self.add_bookmark())
+        self.root.bind_all(
+            "<Control-s>", lambda _e: (self.sync_form(),
+                                       self.set_status("Đã lưu cuộc họp")))
+        self.root.bind_all("<Control-e>", lambda _e: self.export("docx"))
+        self.root.bind_all("<KeyPress>", self._on_key_press)
+
+    def _on_key_press(self, event) -> None:
+        if not self.recorder.recording:
+            return
+        focus = self.root.focus_get()
+        if focus is not None and focus.winfo_class() in (
+                "Entry", "Text", "TEntry", "TCombobox"):
+            return
+        if event.char and event.char.isdigit():
+            index = int(event.char) - 1
+            names = self.meeting.participants + ["Chưa xác định"]
+            if 0 <= index < len(names):
+                self.set_speaker(names[index])
+
+    def _on_close(self) -> None:
+        if self.recorder.recording:
+            if not messagebox.askyesno(
+                    "Đang ghi âm",
+                    "Cuộc họp đang ghi âm. Dừng ghi, lưu lại và thoát?"):
+                return
+            self.stop_recording()
+        self.sync_form()
+        self.player.stop()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = ctk.CTk()
+    MeetingApp(root)
+    root.mainloop()

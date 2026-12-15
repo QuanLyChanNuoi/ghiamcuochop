@@ -1,0 +1,65 @@
+"""Cài đặt người dùng, lưu cục bộ tại ~/BienBanHop/settings.json."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+
+APP_HOME = os.path.join(os.path.expanduser("~"), "BienBanHop")
+
+DEFAULT_GLOSSARY = (
+    "Chi cục Chăn nuôi và Thú y, tổng đàn, cơ sở chăn nuôi, hộ chăn nuôi, "
+    "trạm khu vực, kiểm dịch động vật, giết mổ, dịch tả lợn châu Phi, "
+    "lở mồm long móng, cúm gia cầm, viêm da nổi cục, tai xanh, "
+    "heo, trâu bò, dê cừu, gia cầm, chim yến, chó mèo, "
+    "CS1, CS2, CS3, KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9"
+)
+
+
+@dataclass
+class Settings:
+    model: str = "small"
+    device: str = "cpu"  # cpu | cuda
+    quality: str = "balanced"  # fast | balanced | accurate
+    microphone: str = ""  # tên thiết bị, rỗng = mặc định hệ thống
+    theme: str = "light"  # light | dark | system
+    template: str = "co_quan_doanh_nghiep"
+    organization: str = "CHI CỤC CHĂN NUÔI VÀ THÚ Y TP.HCM"
+    place: str = "TP. Hồ Chí Minh"
+    default_chair: str = ""
+    default_secretary: str = ""
+    glossary: str = DEFAULT_GLOSSARY
+    auto_check_update: bool = True
+    # AI tóm tắt nâng cao (tùy chọn, mặc định tắt). Khóa chỉ lưu trên máy này
+    # và chỉ được dùng khi người dùng chủ động bấm nút viết lại bằng AI.
+    ai_enabled: bool = False
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+
+    @property
+    def beam_size(self) -> int:
+        return {"fast": 1, "balanced": 3, "accurate": 5}.get(self.quality, 3)
+
+
+def settings_path() -> str:
+    return os.path.join(APP_HOME, "settings.json")
+
+
+def load_settings() -> Settings:
+    path = settings_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        known = {f.name for f in Settings.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+        return Settings(**{k: v for k, v in data.items() if k in known})
+    except (OSError, ValueError, TypeError):
+        return Settings()
+
+
+def save_settings(settings: Settings) -> None:
+    os.makedirs(APP_HOME, exist_ok=True)
+    path = settings_path()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(asdict(settings), handle, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)

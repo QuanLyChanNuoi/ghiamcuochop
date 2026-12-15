@@ -1,0 +1,188 @@
+"""Kiểm thử phần lõi (không cần micro, mô hình Whisper hay giao diện)."""
+import os
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from bienbanhop.audio import UtteranceSegmenter, prepare_audio
+from bienbanhop.exporter import (
+    export_actions_csv,
+    export_docx,
+    export_json,
+    export_srt,
+    safe_filename,
+)
+from bienbanhop.minutes import (
+    build_live_minutes,
+    classify,
+    extract_assignee,
+    extract_deadline,
+    render_minutes_text,
+)
+from bienbanhop.models import Meeting, Segment, format_clock
+from bienbanhop.storage import MeetingStore
+from bienbanhop.transcriber import clean_transcript
+from bienbanhop.updater import parse_version
+
+
+def sample_meeting() -> Meeting:
+    meeting = Meeting(
+        title="Họp giao ban chăn nuôi",
+        template="giao_ban",
+        location="Phòng họp Chi cục",
+        chair="Nguyễn Văn A - Chi cục trưởng",
+        secretary="Trần Thị B",
+        participants=["Nguyễn Văn A", "Trần Thị B", "Lê Văn C"],
+        agenda=["Báo cáo tổng đàn", "Công tác phòng chống dịch"],
+        duration_sec=1800,
+    )
+    meeting.segments = [
+        Segment(0, 8, "Nguyễn Văn A",
+                "Cuộc họp thống nhất triển khai rà soát tổng đàn toàn thành phố"),
+        Segment(10, 20, "Trần Thị B",
+                "Giao cho Lê Văn C thực hiện báo cáo tổng đàn trước ngày 20/12"),
+        Segment(22, 30, "Lê Văn C",
+                "Hiện còn khó khăn do thiếu nhân lực tại các trạm khu vực"),
+        Segment(32, 40, "Nguyễn Văn A",
+                "Đề nghị các trạm báo cáo số liệu trong vòng 3 ngày"),
+    ]
+    return meeting
+
+
+class TestMinutesEngine(unittest.TestCase):
+    def test_classify(self):
+        self.assertIn("decision", classify("Cuộc họp thống nhất phương án này"))
+        self.assertIn("action", classify("Giao cho phòng kỹ thuật thực hiện"))
+        self.assertIn("issue", classify("Còn nhiều khó khăn, vướng mắc"))
+        self.assertIn("question", classify("Đề nghị làm rõ số liệu này"))
+
+    def test_deadline_and_assignee(self):
+        text = "Giao cho Lê Văn C thực hiện báo cáo trước ngày 20/12"
+        self.assertEqual(extract_assignee(text, ["Lê Văn C"]), "Lê Văn C")
+        self.assertIn("20/12", extract_deadline(text))
+        self.assertIn("3 ngày", extract_deadline("báo cáo trong vòng 3 ngày"))
+        self.assertIn("cuối tháng", extract_deadline("hoàn thành trước cuối tháng"))
+
+    def test_live_minutes(self):
+        live = build_live_minutes(sample_meeting())
+        self.assertEqual(len(live.decisions), 1)
+        self.assertGreaterEqual(len(live.actions), 2)
+        self.assertEqual(live.actions[0].assignee, "Lê Văn C")
+        self.assertTrue(live.issues)
+
+    def test_render_minutes(self):
+        text = render_minutes_text(sample_meeting(), "CHI CỤC CHĂN NUÔI")
+        self.assertIn("BIÊN BẢN HỌP GIAO BAN", text)
+        self.assertIn("KẾT LUẬN VÀ PHÂN CÔNG", text)
+        self.assertIn("Lê Văn C", text)
+        self.assertIn("THƯ KÝ", text)
+
+
+class TestAudioSegmenter(unittest.TestCase):
+    def test_cuts_utterance_on_silence(self):
+        segmenter = UtteranceSegmenter(silence_sec=0.6)
+        sr = 16000
+        speech = (0.2 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(
+            np.float32)
+        silence = np.zeros(sr, dtype=np.float32)
+        utterances = []
+        utterances += segmenter.feed(speech)
+        utterances += segmenter.feed(silence)
+        self.assertEqual(len(utterances), 1)
+        self.assertLess(utterances[0].start, 0.5)
+        self.assertGreater(utterances[0].end, 0.8)
+
+    def test_flush_and_prepare(self):
+        segmenter = UtteranceSegmenter()
+        sr = 16000
+        speech = (0.05 * np.ones(sr, dtype=np.float32))
+        segmenter.feed(speech)
+        utterance = segmenter.flush()
+        self.assertIsNotNone(utterance)
+        prepared = prepare_audio(np.array([0.01, -0.01, 0.02], dtype=np.float32))
+        self.assertLessEqual(float(np.max(np.abs(prepared))), 1.0)
+
+    def test_silence_produces_nothing(self):
+        segmenter = UtteranceSegmenter()
+        self.assertEqual(segmenter.feed(np.zeros(16000, dtype=np.float32)), [])
+        self.assertIsNone(segmenter.flush())
+
+
+class TestStorageAndExport(unittest.TestCase):
+    def test_storage_roundtrip_and_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MeetingStore(os.path.join(tmp, "test.db"))
+            meeting = sample_meeting()
+            store.save_meeting(meeting)
+            for segment in meeting.segments:
+                store.save_segment(meeting.id, segment, int(segment.start * 100))
+            loaded = store.load_meeting(meeting.id)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(len(loaded.segments), 4)
+            self.assertEqual(loaded.participants[0], "Nguyễn Văn A")
+            self.assertEqual(len(store.list_meetings("tổng đàn")), 1)
+            store.set_action_done(meeting.id, "k", True)
+            self.assertTrue(store.action_done_map(meeting.id)["k"])
+            store.delete_meeting(meeting.id)
+            self.assertIsNone(store.load_meeting(meeting.id))
+
+    def test_exports(self):
+        meeting = sample_meeting()
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = export_srt(meeting, os.path.join(tmp, "a.srt"))
+            with open(srt, encoding="utf-8") as handle:
+                self.assertIn("-->", handle.read())
+            js = export_json(meeting, os.path.join(tmp, "a.json"))
+            with open(js, encoding="utf-8") as handle:
+                self.assertIn("decisions", handle.read())
+            csv_path = export_actions_csv(meeting, os.path.join(tmp, "a.csv"))
+            with open(csv_path, encoding="utf-8-sig") as handle:
+                self.assertIn("Lê Văn C", handle.read())
+
+    def test_export_docx(self):
+        try:
+            import docx  # noqa: F401
+        except ImportError:
+            self.skipTest("python-docx chưa được cài")
+        meeting = sample_meeting()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = export_docx(
+                meeting, os.path.join(tmp, "bien-ban.docx"),
+                "CHI CỤC CHĂN NUÔI VÀ THÚ Y TP.HCM", "TP. Hồ Chí Minh")
+            self.assertGreater(os.path.getsize(path), 5000)
+            from docx import Document
+
+            document = Document(path)
+            full_text = "\n".join(p.text for p in document.paragraphs)
+            self.assertIn("BIÊN BẢN HỌP GIAO BAN", full_text)
+            self.assertIn("KẾT LUẬN VÀ PHÂN CÔNG", full_text)
+            # Bảng phân công + bảng chữ ký + bảng đầu văn bản.
+            self.assertGreaterEqual(len(document.tables), 3)
+
+    def test_safe_filename(self):
+        self.assertEqual(safe_filename('Họp: A/B "C"'), "Họp- A-B -C")
+        self.assertEqual(safe_filename(""), "bien-ban-hop")
+
+
+class TestMisc(unittest.TestCase):
+    def test_format_clock(self):
+        self.assertEqual(format_clock(65), "01:05")
+        self.assertEqual(format_clock(3661), "01:01:01")
+
+    def test_clean_transcript_filters_hallucination(self):
+        self.assertEqual(
+            clean_transcript("Cảm ơn các bạn đã theo dõi video"), "")
+        self.assertEqual(
+            clean_transcript("  Tổng   đàn heo tăng  "), "Tổng đàn heo tăng")
+
+    def test_parse_version(self):
+        self.assertEqual(parse_version("v1.0.26"), (1, 0, 26))
+        self.assertIsNone(parse_version("ban-moi"))
+
+
+if __name__ == "__main__":
+    unittest.main()

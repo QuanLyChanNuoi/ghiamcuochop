@@ -1,42 +1,98 @@
-# Trợ lý Ghi âm & Biên bản Họp
+# Trợ lý Biên bản Họp VIP Pro
 
-Ứng dụng desktop Windows ghi âm từ micro, chuyển giọng nói thành văn bản bằng
-`faster-whisper`, lưu biên bản và tạo prompt thảo luận nội dung họp.
+Ứng dụng desktop Windows **ghi âm, chuyển lời trực tiếp và lập biên bản tự
+động song song trong lúc họp**. Toàn bộ xử lý chạy cục bộ bằng
+`faster-whisper` — không gửi dữ liệu cuộc họp lên mạng (trừ tính năng viết
+lại bằng AI tùy chọn, mặc định tắt).
 
-Giao diện hiển thị sóng âm thanh trực tiếp, thời lượng ghi âm và tên cuộc họp.
-Tên người nói hiện được chọn hoặc nhập thủ công; ứng dụng chưa tự nhận diện
-danh tính người nói.
+## Tính năng chính
 
-## Chạy trên máy Windows
+### Trong lúc họp
+- **Transcript trực tiếp**: chữ hiện dần từng câu ngay khi người nói ngừng
+  một nhịp, kèm mốc thời gian và tên người phát biểu.
+- **Biên bản trực tiếp song song**: quyết định, việc cần làm (kèm người phụ
+  trách + thời hạn tự bóc tách), khó khăn/vướng mắc, tóm tắt và thống kê
+  tự cập nhật ở cột phải ngay trong lúc ghi âm.
+- Tạm dừng/tiếp tục ghi, đánh dấu mốc quan trọng (Ctrl+M), chèn ghi chú
+  nhanh, đổi người đang nói bằng phím 1–9.
+- Sóng âm trực tiếp, cảnh báo âm quá nhỏ/quá lớn, chọn micro, chọn mô hình
+  Whisper (tiny → large-v3-turbo), CPU/GPU, mức chất lượng.
+- Từ điển thuật ngữ chăn nuôi thú y giúp nhận diện đúng tên riêng, viết tắt.
+- Âm thanh ghi thẳng xuống file WAV và mỗi câu tự lưu ngay vào thư viện:
+  mất điện hoặc đóng app đột ngột vẫn khôi phục được cuộc họp ghi dở.
 
-1. Cài Python 3.11 và chạy:
-   ```bat
-   python -m pip install -r requirements.txt
-   python app_micro_bien_ban.py
-   ```
-2. Chọn chất lượng mô hình Whisper, nhấn **Bắt đầu ghi âm**, rồi
-   **Dừng & chuyển văn bản**.
+### Sau cuộc họp
+- Thư viện cuộc họp tìm kiếm toàn văn (theo tên, nội dung, người nói).
+- Sửa từng câu, đổi người nói; biên bản tự cập nhật theo.
+- Phát lại bản ghi, bấm mốc thời gian của câu để nghe lại đúng đoạn đó.
+- Chuyển lại toàn bộ file bằng chế độ chính xác nhất (giữ tên người nói
+  theo mốc thời gian), hoặc nhập file ghi âm có sẵn (WAV/MP3/M4A/FLAC/OGG).
+- 5 mẫu biên bản: làm việc cơ quan–doanh nghiệp, giao ban, chuyên môn,
+  triển khai kế hoạch, tổng kết.
+- **Xuất Word đúng thể thức hành chính** (quốc hiệu, tiêu ngữ, bảng phân
+  công, chữ ký thư ký/chủ trì), TXT, Markdown, phụ đề SRT, JSON, CSV việc
+  cần làm.
+- Tùy chọn **viết lại biên bản bằng AI (Gemini)** bằng khóa API của người
+  dùng; chỉ gửi dữ liệu khi chủ động bấm nút và xác nhận.
+- Giao diện sáng/tối, phím tắt, tự kiểm tra và cài đặt cập nhật từ GitHub
+  Releases (bắt buộc đối chiếu SHA-256 trước khi cài).
+
+## Cách dùng nhanh
+
+1. Tạo cuộc họp mới, nhập tên họp, chọn mẫu biên bản, thêm thành phần tham
+   dự, chủ trì, thư ký và chương trình họp.
+2. Bấm **Bắt đầu ghi âm**. Khi đổi người phát biểu, bấm tên người đó (hoặc
+   phím 1–9). Chữ và biên bản hiện dần ở cột giữa và cột phải.
+3. Dừng ghi âm, rà soát các câu có dấu ⚠, sửa nếu cần.
+4. Bấm **Xuất Word** để lấy biên bản hoàn chỉnh.
+
+> Lần đầu dùng mỗi mô hình, app cần Internet để tải mô hình Whisper về máy
+> (small khoảng 500 MB). Các lần sau chạy hoàn toàn offline. Máy yếu nên
+> dùng `base`/`small`; cần chính xác cao dùng `medium` hoặc
+> `large-v3-turbo` (nên có GPU).
+
+## Dữ liệu lưu ở đâu
+
+- Thư viện, bản ghi âm, file xuất bản và cài đặt nằm tại
+  `C:\Users\<tên người dùng>\BienBanHop\`.
+- Khóa API Gemini (nếu nhập) chỉ lưu trong `settings.json` trên máy này.
+  Không chia sẻ file này.
 
 ## Tải bản cài đặt
 
-Khi mã nguồn được đẩy lên nhánh `main`, GitHub Actions tự động tạo phiên bản
-mới (dạng `1.0.x`) và phát hành trên **GitHub Releases**, gồm:
+Khi mã nguồn được đẩy lên nhánh `main`, GitHub Actions tự kiểm thử, đóng
+gói và phát hành phiên bản mới (dạng `1.0.x`) trên **GitHub Releases**:
 
-- `TroLyBienBanHop-Setup.exe` - bản cài đặt Windows
-- `TroLyBienBanHop-windows.zip` - bản chạy trực tiếp, không cần cài
+- `TroLyBienBanHop-Setup.exe` — bản cài đặt Windows
+- `TroLyBienBanHop-windows.zip` — bản chạy trực tiếp, không cần cài
 
-Ứng dụng tự kiểm tra phiên bản khi khởi động. Khi có bản mới, chọn **Tải và
-cài đặt bản cập nhật tự động** để ứng dụng tải gói `TroLyBienBanHop-Setup.exe`
-từ GitHub Releases và khởi chạy trình cài đặt trong chế độ im lặng. Bạn cũng có
-thể bấm **Kiểm tra cập nhật** trong ứng dụng. Cần kết nối Internet để kiểm tra
-và tải bản cập nhật.
+Ứng dụng tự kiểm tra phiên bản khi khởi động và cài đặt cập nhật sau khi
+đối chiếu mã SHA-256.
 
-## Tự xây bản cài đặt
-
-Trên Windows, cài Inno Setup rồi chạy:
+## Chạy từ mã nguồn (Windows)
 
 ```bat
 python -m pip install -r requirements.txt
+python app_micro_bien_ban.py
+```
+
+## Kiểm thử và tự đóng gói
+
+```bat
+python -m unittest discover -s tests -v
 pyinstaller --noconfirm bien_ban_hop.spec
 iscc troly_bien_ban_hop.iss
 ```
+
+## Cấu trúc mã nguồn
+
+| Module | Vai trò |
+|---|---|
+| `bienbanhop/audio.py` | Ghi âm tăng dần xuống WAV, cắt câu theo khoảng lặng (VAD), phát lại |
+| `bienbanhop/transcriber.py` | faster-whisper dùng chung một mô hình, chuyển lời trực tiếp theo câu |
+| `bienbanhop/minutes.py` | Máy biên bản: phân loại quyết định/việc/vấn đề, bóc tách người + hạn, kết xuất biên bản |
+| `bienbanhop/storage.py` | Thư viện SQLite, tự lưu từng câu, khôi phục phiên ghi dở |
+| `bienbanhop/exporter.py` | Xuất Word hành chính, TXT/Markdown/SRT/JSON/CSV |
+| `bienbanhop/ai_summary.py` | Viết lại biên bản bằng Gemini (tùy chọn) |
+| `bienbanhop/updater.py` | Cập nhật tự động có kiểm tra SHA-256 |
+| `bienbanhop/ui.py` | Giao diện 3 cột CustomTkinter |

@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
-datas = collect_data_files("faster_whisper")
+datas = collect_data_files("faster_whisper") + collect_data_files("customtkinter")
 binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("av")
 
 a = Analysis(
@@ -15,6 +15,19 @@ a = Analysis(
         "av",
         "sounddevice",
         "numpy",
+        "customtkinter",
+        "docx",
+        "bienbanhop",
+        "bienbanhop.ui",
+        "bienbanhop.audio",
+        "bienbanhop.transcriber",
+        "bienbanhop.minutes",
+        "bienbanhop.storage",
+        "bienbanhop.exporter",
+        "bienbanhop.updater",
+        "bienbanhop.ai_summary",
+        "bienbanhop.settings",
+        "bienbanhop.models",
     ],
     hookspath=[],
     hooksconfig={},
