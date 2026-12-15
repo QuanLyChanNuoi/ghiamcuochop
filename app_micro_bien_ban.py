@@ -1,4 +1,4 @@
-"""Điểm khởi chạy Trợ lý Biên bản Họp VIP Pro.
+"""Điểm khởi chạy Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi.
 
 Giữ nguyên tên file cũ để bộ cài đặt Windows, quy trình đóng gói
 PyInstaller và tính năng tự cập nhật hoạt động như trước.

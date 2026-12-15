@@ -1,4 +1,4 @@
-"""Giao diện Trợ lý Biên bản Họp VIP Pro (CustomTkinter).
+"""Giao diện Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi (CustomTkinter).
 
 Bố cục 3 cột phục vụ đúng luồng họp thật:
 - Trái: thư viện cuộc họp + thông tin biên bản (thành phần, chương trình).
@@ -25,7 +25,15 @@ from . import ai_summary, exporter, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
-from .settings import APP_HOME, Settings, load_settings, save_settings
+from .settings import (
+    APP_HOME,
+    APP_NAME,
+    AUTHOR_LINE,
+    COPYRIGHT_LINE,
+    Settings,
+    load_settings,
+    save_settings,
+)
 from .storage import MeetingStore
 from .transcriber import MODELS, ModelManager, StreamingTranscriber, transcribe_file
 
@@ -56,7 +64,7 @@ class MeetingApp:
         self.settings: Settings = load_settings()
         ctk.set_appearance_mode(self.settings.theme)
         ctk.set_default_color_theme("blue")
-        self.root.title("Trợ lý Biên bản Họp VIP Pro")
+        self.root.title(APP_NAME)
         self._set_window_icon()
         self.root.geometry("1520x920")
         self.root.minsize(1220, 740)
@@ -152,17 +160,19 @@ class MeetingApp:
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self.root, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 2))
+        title_block = ctk.CTkFrame(header, fg_color="transparent")
+        title_block.pack(side="left")
         ctk.CTkLabel(
-            header, text="🎙  Trợ lý Biên bản Họp VIP Pro",
-            font=_font(20, bold=True),
-        ).pack(side="left")
+            title_block, text=f"🎙  {APP_NAME}",
+            font=_font(19, bold=True),
+        ).pack(anchor="w")
         ctk.CTkLabel(
-            header,
-            text="  Ghi âm · Chuyển lời trực tiếp · Biên bản tự động song song",
-            font=_font(12), text_color=("gray40", "gray65"),
-        ).pack(side="left", pady=(6, 0))
+            title_block,
+            text=f"{COPYRIGHT_LINE}  ·  {AUTHOR_LINE}",
+            font=_font(11), text_color=("gray40", "gray65"),
+        ).pack(anchor="w", pady=(1, 0))
         ctk.CTkLabel(
-            header, text="● XỬ LÝ CỤC BỘ - KHÔNG GỬI DỮ LIỆU LÊN MẠNG",
+            header, text="● XỬ LÝ CỤC BỘ",
             font=_font(11, bold=True), text_color=GREEN,
         ).pack(side="right", padx=(12, 0), pady=(6, 0))
         self.theme_button = ctk.CTkButton(
@@ -177,7 +187,7 @@ class MeetingApp:
             command=self.open_settings,
         ).pack(side="right", padx=(8, 0))
         self.update_button = ctk.CTkButton(
-            header, text=f"Kiểm tra cập nhật · v{APP_VERSION}", width=196,
+            header, text=f"Cập nhật · v{APP_VERSION}", width=150,
             fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
             command=lambda: self.check_updates(manual=True),
         )
@@ -1463,6 +1473,11 @@ class MeetingApp:
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
         ).grid(row=16, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
+            font=_font(11), text_color=("gray40", "gray65"),
+            justify="left",
+        ).grid(row=17, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()

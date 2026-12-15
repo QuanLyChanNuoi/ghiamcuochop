@@ -1,4 +1,4 @@
-"""Vẽ icon ứng dụng Trợ lý Biên bản Họp VIP Pro bằng Pillow.
+"""Vẽ icon ứng dụng Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi bằng Pillow.
 
 Icon được sinh ra lúc đóng gói (PyInstaller spec) và lúc app khởi động
 để gắn cho file exe, bộ cài đặt và cửa sổ ứng dụng, nên repo không cần

@@ -14,6 +14,45 @@ _icon_ico, _icon_png = save_icon_files(os.path.join(SPECPATH, "assets"))
 if not (os.path.exists(_icon_ico) and os.path.getsize(_icon_ico) > 1000):
     raise RuntimeError(f"Không sinh được icon ứng dụng: {_icon_ico}")
 
+# Thông tin phiên bản/bản quyền hiện trong thuộc tính file exe trên Windows.
+try:
+    from app_version import APP_VERSION as _app_version
+except Exception:
+    _app_version = "1.0.0"
+_version_parts = tuple(
+    int(part) for part in (_app_version.split(".") + ["0", "0", "0", "0"])[:4])
+_version_file = os.path.join(SPECPATH, "assets", "version_info.txt")
+with open(_version_file, "w", encoding="utf-8") as _handle:
+    _handle.write(f'''VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={_version_parts},
+    prodvers={_version_parts},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+      StringTable(
+        '040904B0',
+        [StringStruct('CompanyName', 'Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh'),
+        StringStruct('FileDescription', 'Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi'),
+        StringStruct('FileVersion', '{_app_version}'),
+        StringStruct('InternalName', 'TroLyBienBanHop'),
+        StringStruct('LegalCopyright', 'Bản quyền thuộc về: Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh. Tác giả: Nguyễn Luật Định'),
+        StringStruct('OriginalFilename', 'TroLyBienBanHop.exe'),
+        StringStruct('ProductName', 'Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi'),
+        StringStruct('ProductVersion', '{_app_version}')])
+      ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+''')
+
 datas = collect_data_files("faster_whisper") + collect_data_files("customtkinter")
 if _icon_ico and os.path.exists(_icon_ico):
     datas += [(_icon_ico, "assets"), (_icon_png, "assets")]
@@ -66,6 +105,7 @@ exe = EXE(
     upx=False,
     console=False,
     icon=_icon_ico,
+    version=_version_file,
 )
 
 coll = COLLECT(

@@ -7,6 +7,13 @@ from dataclasses import asdict, dataclass, field
 
 APP_HOME = os.path.join(os.path.expanduser("~"), "BienBanHop")
 
+APP_NAME = "Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"
+COPYRIGHT_LINE = (
+    "Bản quyền thuộc về: Phòng Quản lý chăn nuôi - "
+    "Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh"
+)
+AUTHOR_LINE = "Tác giả: Nguyễn Luật Định"
+
 DEFAULT_GLOSSARY = (
     "Chi cục Chăn nuôi và Thú y, tổng đàn, cơ sở chăn nuôi, hộ chăn nuôi, "
     "trạm khu vực, kiểm dịch động vật, giết mổ, dịch tả lợn châu Phi, "

@@ -1,4 +1,7 @@
-# Trợ lý Biên bản Họp VIP Pro
+# Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi
+
+Bản quyền thuộc về: Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh.
+Tác giả: Nguyễn Luật Định.
 
 Ứng dụng desktop Windows **ghi âm, chuyển lời trực tiếp và lập biên bản tự
 động song song trong lúc họp**. Toàn bộ xử lý chạy cục bộ bằng

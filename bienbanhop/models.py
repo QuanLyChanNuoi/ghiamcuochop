@@ -1,4 +1,4 @@
-"""Mô hình dữ liệu dùng chung cho Trợ lý Biên bản Họp."""
+"""Mô hình dữ liệu dùng chung cho Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi."""
 from __future__ import annotations
 
 import time

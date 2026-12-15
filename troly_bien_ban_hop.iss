@@ -3,10 +3,12 @@
 #endif
 
 [Setup]
-AppName=Trợ lý Biên bản Họp VIP Pro
+AppName=Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi
 AppVersion={#AppVersion}
+AppPublisher=Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh
+AppCopyright=Bản quyền thuộc về: Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh. Tác giả: Nguyễn Luật Định
 DefaultDirName={autopf}\TroLyBienBanHop
-DefaultGroupName=Trợ lý Biên bản Họp VIP Pro
+DefaultGroupName=Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi
 UninstallDisplayIcon={app}\TroLyBienBanHop.exe
 SetupIconFile=assets\icon.ico
 OutputDir=dist
@@ -18,8 +20,8 @@ SolidCompression=yes
 Source: "dist\TroLyBienBanHop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Trợ lý Biên bản Họp VIP Pro"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"
-Name: "{autodesktop}\Trợ lý Biên bản Họp VIP Pro"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"
+Name: "{autodesktop}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Tạo lối tắt trên &Desktop"; \
