@@ -163,6 +163,63 @@ def draw_icon(size: int = 1024):
     return canvas.resize((size, size), Image.LANCZOS)
 
 
+def _dib_entry(image) -> bytes:
+    """Mã hóa một cỡ icon thành DIB (BMP) đúng chuẩn ICO cổ điển.
+
+    Inno Setup và một số công cụ Windows cũ từ chối file ICO nén PNG ở
+    các cỡ nhỏ hơn 256, nên chỉ cỡ 256 mới dùng PNG, còn lại dùng DIB.
+    """
+    import struct
+
+    width, height = image.size
+    pixels = image.convert("RGBA").load()
+    rows = []
+    for y in range(height - 1, -1, -1):  # DIB lưu từ dưới lên
+        row = bytearray()
+        for x in range(width):
+            r, g, b, a = pixels[x, y]
+            row += bytes((b, g, r, a))
+        rows.append(bytes(row))
+    xor_mask = b"".join(rows)
+    # Mặt nạ AND 1-bit, mỗi hàng đệm tới bội số 4 byte; để 0 vì đã có alpha.
+    mask_row = ((width + 31) // 32) * 4
+    and_mask = b"\x00" * mask_row * height
+    header = struct.pack(
+        "<IiiHHIIiiII", 40, width, height * 2, 1, 32, 0,
+        len(xor_mask) + len(and_mask), 0, 0, 0, 0)
+    return header + xor_mask + and_mask
+
+
+def _write_ico(image, path: str) -> None:
+    import io
+    import struct
+
+    from PIL import Image
+
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    entries = []
+    for size in sizes:
+        resized = image.resize((size, size), Image.LANCZOS)
+        if size == 256:
+            buffer = io.BytesIO()
+            resized.save(buffer, format="PNG")
+            entries.append((size, buffer.getvalue()))
+        else:
+            entries.append((size, _dib_entry(resized)))
+    offset = 6 + 16 * len(entries)
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<HHH", 0, 1, len(entries)))
+        for size, data in entries:
+            handle.write(struct.pack(
+                "<BBBBHHII",
+                0 if size == 256 else size,
+                0 if size == 256 else size,
+                0, 0, 1, 32, len(data), offset))
+            offset += len(data)
+        for _size, data in entries:
+            handle.write(data)
+
+
 def save_icon_files(directory: str) -> tuple[str, str]:
     """Sinh icon.ico (nhiều kích thước) và icon.png vào thư mục chỉ định."""
     os.makedirs(directory, exist_ok=True)
@@ -170,12 +227,7 @@ def save_icon_files(directory: str) -> tuple[str, str]:
     png_path = os.path.join(directory, "icon.png")
     ico_path = os.path.join(directory, "icon.ico")
     image.save(png_path)
-    image.save(
-        ico_path,
-        format="ICO",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
-               (64, 64), (128, 128), (256, 256)],
-    )
+    _write_ico(image, ico_path)
     return ico_path, png_path
 
 

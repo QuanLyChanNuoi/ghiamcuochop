@@ -1,16 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 # Sinh icon VIP Pro lúc đóng gói để gắn cho file exe và bộ cài đặt.
-try:
-    from bienbanhop.icon_art import save_icon_files
+# Không nuốt lỗi: nếu sinh icon thất bại phải biết ngay ở bước này,
+# thay vì để Inno Setup báo lỗi khó hiểu ở bước sau.
+sys.path.insert(0, SPECPATH)
+from bienbanhop.icon_art import save_icon_files
 
-    _icon_ico, _icon_png = save_icon_files(os.path.join(os.getcwd(), "assets"))
-except Exception:
-    _icon_ico = None
-    _icon_png = None
+_icon_ico, _icon_png = save_icon_files(os.path.join(SPECPATH, "assets"))
+if not (os.path.exists(_icon_ico) and os.path.getsize(_icon_ico) > 1000):
+    raise RuntimeError(f"Không sinh được icon ứng dụng: {_icon_ico}")
 
 datas = collect_data_files("faster_whisper") + collect_data_files("customtkinter")
 if _icon_ico and os.path.exists(_icon_ico):
