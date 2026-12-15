@@ -3,6 +3,10 @@
 Ứng dụng desktop Windows ghi âm từ micro, chuyển giọng nói thành văn bản bằng
 `faster-whisper`, lưu biên bản và tạo prompt thảo luận nội dung họp.
 
+Giao diện hiển thị sóng âm thanh trực tiếp, thời lượng ghi âm và tên cuộc họp.
+Tên người nói hiện được chọn hoặc nhập thủ công; ứng dụng chưa tự nhận diện
+danh tính người nói.
+
 ## Chạy trên máy Windows
 
 1. Cài Python 3.11 và chạy:
@@ -15,13 +19,15 @@
 
 ## Tải bản cài đặt
 
-Khi mã nguồn được đẩy lên nhánh `main`, GitHub Actions tự động tạo:
+Khi mã nguồn được đẩy lên nhánh `main`, GitHub Actions tự động tạo phiên bản
+mới (dạng `1.0.x`) và phát hành trên **GitHub Releases**, gồm:
 
 - `TroLyBienBanHop-Setup.exe` - bản cài đặt Windows
 - `TroLyBienBanHop-windows.zip` - bản chạy trực tiếp, không cần cài
 
-Trong GitHub mở **Actions**, chọn lần build mới nhất, rồi tải file trong
-**Artifacts**.
+Ứng dụng tự kiểm tra phiên bản khi khởi động. Khi có bản mới, chọn mở trang
+phát hành để tải và cài đặt; cũng có thể bấm **Kiểm tra cập nhật** trong ứng
+dụng. Cần kết nối Internet để kiểm tra.
 
 ## Tự xây bản cài đặt
 
