@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+ban_ghi_am_hop/
+*.wav
+*.mp3
+*.m4a
