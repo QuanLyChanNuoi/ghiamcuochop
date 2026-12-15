@@ -25,9 +25,11 @@ mới (dạng `1.0.x`) và phát hành trên **GitHub Releases**, gồm:
 - `TroLyBienBanHop-Setup.exe` - bản cài đặt Windows
 - `TroLyBienBanHop-windows.zip` - bản chạy trực tiếp, không cần cài
 
-Ứng dụng tự kiểm tra phiên bản khi khởi động. Khi có bản mới, chọn mở trang
-phát hành để tải và cài đặt; cũng có thể bấm **Kiểm tra cập nhật** trong ứng
-dụng. Cần kết nối Internet để kiểm tra.
+Ứng dụng tự kiểm tra phiên bản khi khởi động. Khi có bản mới, chọn **Tải và
+cài đặt bản cập nhật tự động** để ứng dụng tải gói `TroLyBienBanHop-Setup.exe`
+từ GitHub Releases và khởi chạy trình cài đặt trong chế độ im lặng. Bạn cũng có
+thể bấm **Kiểm tra cập nhật** trong ứng dụng. Cần kết nối Internet để kiểm tra
+và tải bản cập nhật.
 
 ## Tự xây bản cài đặt
 

@@ -2,11 +2,13 @@ import os
 import json
 import queue
 import re
+import hashlib
+import ctypes
 import threading
 import tkinter as tk
 import urllib.request
 import wave
-import webbrowser
+import tempfile
 from collections import deque
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
@@ -229,18 +231,29 @@ class MeetingApp:
             if not match:
                 raise ValueError("Thẻ phiên bản GitHub không đúng định dạng.")
             latest_version = tuple(map(int, match.groups()))
-            release_url = release.get("html_url")
-            if not release_url:
-                raise ValueError("Bản phát hành không có đường dẫn tải.")
+            installer_asset = next(
+                (
+                    asset for asset in release.get("assets", [])
+                    if asset.get("name") == "TroLyBienBanHop-Setup.exe"
+                ),
+                None,
+            )
+            if not installer_asset:
+                raise ValueError("Bản phát hành không có gói cài đặt.")
+            installer_url = installer_asset.get("browser_download_url")
+            if not installer_url:
+                raise ValueError("Không tìm thấy đường dẫn tải gói cài đặt.")
+            installer_digest = installer_asset.get("digest")
             self.root.after(
                 0, lambda: self._finish_update_check(
-                    latest_version, release_url, manual, None))
+                    latest_version, installer_url, installer_digest, manual, None))
         except Exception as exc:
             self.root.after(
                 0, lambda error=str(exc): self._finish_update_check(
-                    None, None, manual, error))
+                    None, None, None, manual, error))
 
-    def _finish_update_check(self, latest_version, release_url, manual, error):
+    def _finish_update_check(
+            self, latest_version, installer_url, installer_digest, manual, error):
         self.update_checking = False
         self.update_button.config(state="normal")
         if error:
@@ -259,14 +272,114 @@ class MeetingApp:
                     "Có phiên bản mới",
                     f"Đã có phiên bản v{latest_label} "
                     f"(phiên bản hiện tại: v{APP_VERSION}).\n\n"
-                    "Mở trang tải bản cập nhật?"):
-                webbrowser.open(release_url)
+                    "Tải và cài đặt bản cập nhật tự động?"):
+                self.download_and_install_update(
+                    installer_url, installer_digest, latest_label)
         else:
             self.update_status_var.set(f"Đang dùng phiên bản mới nhất · v{APP_VERSION}")
             if manual:
                 messagebox.showinfo(
                     "Đã cập nhật",
                     f"Bạn đang sử dụng phiên bản mới nhất (v{APP_VERSION}).")
+
+    def download_and_install_update(
+            self, installer_url, installer_digest, latest_label):
+        if os.name != "nt":
+            messagebox.showerror(
+                "Không hỗ trợ",
+                "Tính năng tự cài cập nhật chỉ hỗ trợ trên Windows.")
+            return
+
+        self.update_checking = True
+        self.update_button.config(state="disabled")
+        self.update_status_var.set("Đang tải bản cập nhật...")
+        threading.Thread(
+            target=self._download_and_install_worker,
+            args=(installer_url, installer_digest, latest_label),
+            daemon=True,
+        ).start()
+
+    def _download_and_install_worker(
+            self, installer_url, installer_digest, latest_label):
+        installer_path = None
+        try:
+            request = urllib.request.Request(
+                installer_url,
+                headers={"Accept": "application/octet-stream",
+                         "User-Agent": "GhiAmCuocHop"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                temp_file = tempfile.NamedTemporaryFile(
+                    prefix=f"TroLyBienBanHop-v{latest_label}-",
+                    suffix=".exe",
+                    delete=False,
+                )
+                installer_path = temp_file.name
+                sha256 = hashlib.sha256()
+                with temp_file:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        temp_file.write(chunk)
+                        sha256.update(chunk)
+
+            if installer_digest:
+                expected_digest = str(installer_digest).lower()
+                if expected_digest.startswith("sha256:"):
+                    expected_digest = expected_digest.split(":", 1)[1]
+                if sha256.hexdigest().lower() != expected_digest:
+                    raise ValueError("Tệp cập nhật không khớp mã kiểm tra.")
+
+            self.root.after(
+                0,
+                lambda: self._launch_installer(installer_path),
+            )
+        except Exception as exc:
+            if installer_path:
+                try:
+                    os.unlink(installer_path)
+                except OSError:
+                    pass
+            self.root.after(
+                0,
+                lambda error=str(exc): self._finish_update_download(error),
+            )
+
+    def _launch_installer(self, installer_path):
+        self.update_status_var.set("Đang khởi động trình cài đặt...")
+        try:
+            parameters = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS"
+            result = ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                installer_path,
+                parameters,
+                None,
+                1,
+            )
+            if result <= 32:
+                raise OSError(
+                    f"Windows không thể khởi động trình cài đặt (mã {result}).")
+        except Exception as exc:
+            try:
+                os.unlink(installer_path)
+            except OSError:
+                pass
+            self._finish_update_download(
+                f"Không thể khởi động trình cài đặt.\n{exc}")
+            return
+
+        self.root.after(500, self.root.destroy)
+
+    def _finish_update_download(self, error):
+        self.update_checking = False
+        self.update_button.config(state="normal")
+        self.update_status_var.set("Cập nhật không thành công")
+        messagebox.showerror(
+            "Không thể cập nhật",
+            f"Không thể tải hoặc cài đặt bản cập nhật.\n{error}",
+        )
 
     def toggle_recording(self):
         if self.recording:
