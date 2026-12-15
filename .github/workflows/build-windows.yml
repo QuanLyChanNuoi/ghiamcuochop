@@ -26,6 +26,15 @@ jobs:
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm bien_ban_hop.spec
 
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "troly_bien_ban_hop.iss"
+
       - name: Compress dist folder
         shell: pwsh
         run: Compress-Archive -Path "dist\TroLyBienBanHop" -DestinationPath "TroLyBienBanHop-windows.zip" -Force
@@ -34,4 +43,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TroLyBienBanHop-windows
-          path: TroLyBienBanHop-windows.zip
+          path: |
+            TroLyBienBanHop-windows.zip
+            dist\TroLyBienBanHop-Setup.exe
