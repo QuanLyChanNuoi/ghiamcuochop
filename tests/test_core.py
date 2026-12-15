@@ -179,6 +179,20 @@ class TestMisc(unittest.TestCase):
         self.assertEqual(
             clean_transcript("  Tổng   đàn heo tăng  "), "Tổng đàn heo tăng")
 
+    def test_icon_art(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow chưa được cài")
+        from bienbanhop.icon_art import draw_icon, save_icon_files
+
+        image = draw_icon(256)
+        self.assertEqual(image.size, (256, 256))
+        with tempfile.TemporaryDirectory() as tmp:
+            ico, png = save_icon_files(tmp)
+            self.assertGreater(os.path.getsize(ico), 1000)
+            self.assertGreater(os.path.getsize(png), 1000)
+
     def test_parse_version(self):
         self.assertEqual(parse_version("v1.0.26"), (1, 0, 26))
         self.assertIsNone(parse_version("ban-moi"))

@@ -14,3 +14,5 @@ BienBanHop/
 *.ogg
 settings.json
 .env
+assets/icon.ico
+assets/icon.png

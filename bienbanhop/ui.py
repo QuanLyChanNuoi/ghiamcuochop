@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import queue
 import shutil
+import sys
 import threading
 import time
 import tkinter as tk
@@ -24,7 +25,7 @@ from . import ai_summary, exporter, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
-from .settings import Settings, load_settings, save_settings
+from .settings import APP_HOME, Settings, load_settings, save_settings
 from .storage import MeetingStore
 from .transcriber import MODELS, ModelManager, StreamingTranscriber, transcribe_file
 
@@ -56,6 +57,7 @@ class MeetingApp:
         ctk.set_appearance_mode(self.settings.theme)
         ctk.set_default_color_theme("blue")
         self.root.title("Trợ lý Biên bản Họp VIP Pro")
+        self._set_window_icon()
         self.root.geometry("1520x920")
         self.root.minsize(1220, 740)
 
@@ -97,6 +99,35 @@ class MeetingApp:
         self.root.after(120, self._poll)
         if self.settings.auto_check_update:
             self.root.after(1800, lambda: self.check_updates(manual=False))
+
+    def _set_window_icon(self) -> None:
+        """Gắn icon VIP Pro cho cửa sổ và thanh tác vụ."""
+        try:
+            ico_path = png_path = None
+            candidates = []
+            bundle_dir = getattr(sys, "_MEIPASS", None)
+            if bundle_dir:
+                candidates.append(os.path.join(bundle_dir, "assets"))
+            candidates.append(os.path.join(os.getcwd(), "assets"))
+            candidates.append(APP_HOME)
+            for directory in candidates:
+                ico = os.path.join(directory, "icon.ico")
+                png = os.path.join(directory, "icon.png")
+                if os.path.exists(ico) or os.path.exists(png):
+                    ico_path = ico if os.path.exists(ico) else None
+                    png_path = png if os.path.exists(png) else None
+                    break
+            if ico_path is None and png_path is None:
+                from .icon_art import save_icon_files
+
+                ico_path, png_path = save_icon_files(APP_HOME)
+            if os.name == "nt" and ico_path:
+                self.root.iconbitmap(ico_path)
+            if png_path:
+                self._icon_photo = tk.PhotoImage(file=png_path)
+                self.root.iconphoto(True, self._icon_photo)
+        except Exception:
+            pass  # icon chỉ là trang trí, không để lỗi chặn khởi động
 
     # ------------------------------------------------------------------
     # Bố cục

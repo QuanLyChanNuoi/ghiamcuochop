@@ -1,0 +1,184 @@
+"""Vẽ icon ứng dụng Trợ lý Biên bản Họp VIP Pro bằng Pillow.
+
+Icon được sinh ra lúc đóng gói (PyInstaller spec) và lúc app khởi động
+để gắn cho file exe, bộ cài đặt và cửa sổ ứng dụng, nên repo không cần
+chứa file nhị phân. Thiết kế: micro vàng trên nền xanh navy gradient,
+sóng âm hai bên và dấu tích xanh lá tượng trưng biên bản hoàn thành.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+
+def _lerp(a: tuple, b: tuple, t: float) -> tuple:
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _gradient(size: int, stops: list[tuple[float, tuple]]):
+    """Gradient chéo nhiều điểm màu."""
+    from PIL import Image
+
+    small = 256
+    img = Image.new("RGB", (small, small))
+    pixels = img.load()
+    for y in range(small):
+        for x in range(small):
+            t = (x + y) / (2 * (small - 1))
+            for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+                if t0 <= t <= t1:
+                    pixels[x, y] = _lerp(c0, c1, (t - t0) / max(t1 - t0, 1e-6))
+                    break
+            else:
+                pixels[x, y] = stops[-1][1]
+    return img.resize((size, size), Image.BICUBIC)
+
+
+def _sparkle(draw, cx: float, cy: float, radius: float, color) -> None:
+    points = []
+    for i in range(8):
+        angle = math.pi / 4 * i - math.pi / 2
+        r = radius if i % 2 == 0 else radius * 0.32
+        points.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    draw.polygon(points, fill=color)
+
+
+def draw_icon(size: int = 1024):
+    """Trả về ảnh icon RGBA kích thước `size` x `size`."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    scale = 2  # vẽ lớn gấp đôi rồi thu nhỏ cho mượt cạnh
+    s = size * scale
+    u = s / 1024.0  # đơn vị thiết kế
+
+    canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+
+    # Nền bo góc gradient navy -> xanh dương -> tím
+    background = _gradient(
+        s,
+        [
+            (0.0, (7, 24, 64)),
+            (0.45, (23, 78, 196)),
+            (0.78, (37, 99, 235)),
+            (1.0, (124, 58, 237)),
+        ],
+    ).convert("RGBA")
+    mask = Image.new("L", (s, s), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    inset = 36 * u
+    mask_draw.rounded_rectangle(
+        [inset, inset, s - inset, s - inset], radius=225 * u, fill=255)
+    canvas.paste(background, (0, 0), mask)
+
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    # Viền vàng mảnh + vệt sáng phía trên
+    draw.rounded_rectangle(
+        [inset + 6 * u, inset + 6 * u, s - inset - 6 * u, s - inset - 6 * u],
+        radius=218 * u, outline=(250, 204, 21, 210), width=int(7 * u))
+    # Vệt sáng mỏng phía trên (vẽ trên lớp riêng rồi chồng mờ)
+    sheen = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    ImageDraw.Draw(sheen).rounded_rectangle(
+        [inset + 30 * u, inset + 30 * u, s - inset - 30 * u, 360 * u],
+        radius=170 * u, fill=(255, 255, 255, 34))
+    canvas.alpha_composite(sheen.filter(ImageFilter.GaussianBlur(28 * u)))
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    cx = s / 2
+
+    # Sóng âm hai bên micro
+    for side in (-1, 1):
+        for i, (radius, alpha, width) in enumerate(
+                [(300, 235, 30), (392, 165, 26), (484, 95, 22)]):
+            bbox = [cx - radius * u, 500 * u - radius * u,
+                    cx + radius * u, 500 * u + radius * u]
+            if side < 0:
+                start, end = 128, 232
+            else:
+                start, end = -52, 52
+            draw.arc(bbox, start=start, end=end,
+                     fill=(125, 211, 252, alpha), width=int(width * u))
+
+    # Hào quang sau micro
+    glow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    glow_draw = ImageDraw.Draw(glow)
+    glow_draw.ellipse(
+        [cx - 235 * u, 150 * u, cx + 235 * u, 760 * u],
+        fill=(251, 191, 36, 58))
+    canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(80 * u)))
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    # Thân micro vàng gradient
+    mic_w, mic_top, mic_bottom = 250 * u, 168 * u, 618 * u
+    mic = _gradient(
+        int(mic_w), [(0.0, (253, 224, 71)), (0.55, (245, 158, 11)),
+                     (1.0, (217, 119, 6))]).convert("RGBA")
+    mic = mic.resize((int(mic_w), int(mic_bottom - mic_top)))
+    mic_mask = Image.new("L", mic.size, 0)
+    ImageDraw.Draw(mic_mask).rounded_rectangle(
+        [0, 0, mic.size[0], mic.size[1]], radius=mic_w / 2, fill=255)
+    canvas.paste(mic, (int(cx - mic_w / 2), int(mic_top)), mic_mask)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    draw.rounded_rectangle(
+        [cx - mic_w / 2, mic_top, cx + mic_w / 2, mic_bottom],
+        radius=mic_w / 2, outline=(146, 64, 14, 160), width=int(6 * u))
+    # Lưới micro
+    for i in range(5):
+        y = mic_top + (86 + i * 62) * u
+        draw.line([cx - 78 * u, y, cx + 78 * u, y],
+                  fill=(120, 53, 15, 175), width=int(17 * u))
+    draw.line([cx - 58 * u, mic_top + 74 * u, cx - 58 * u, mic_top + 360 * u],
+              fill=(255, 255, 255, 80), width=int(13 * u))
+
+    # Vòng đỡ micro + chân đế
+    draw.arc(
+        [cx - 215 * u, 330 * u, cx + 215 * u, 760 * u],
+        start=18, end=162, fill=(248, 250, 252, 255), width=int(34 * u))
+    draw.line([cx, 742 * u, cx, 842 * u],
+              fill=(248, 250, 252, 255), width=int(36 * u))
+    draw.rounded_rectangle(
+        [cx - 150 * u, 842 * u, cx + 150 * u, 884 * u],
+        radius=21 * u, fill=(248, 250, 252, 255))
+
+    # Huy hiệu dấu tích: biên bản hoàn thành
+    badge_cx, badge_cy, badge_r = 772 * u, 772 * u, 128 * u
+    draw.ellipse(
+        [badge_cx - badge_r - 12 * u, badge_cy - badge_r - 12 * u,
+         badge_cx + badge_r + 12 * u, badge_cy + badge_r + 12 * u],
+        fill=(248, 250, 252, 255))
+    draw.ellipse(
+        [badge_cx - badge_r, badge_cy - badge_r,
+         badge_cx + badge_r, badge_cy + badge_r],
+        fill=(22, 163, 74, 255))
+    draw.line(
+        [(badge_cx - 58 * u, badge_cy + 2 * u),
+         (badge_cx - 16 * u, badge_cy + 48 * u),
+         (badge_cx + 66 * u, badge_cy - 52 * u)],
+        fill=(255, 255, 255, 255), width=int(34 * u), joint="curve")
+
+    # Tia sáng VIP
+    _sparkle(draw, 782 * u, 212 * u, 58 * u, (253, 224, 71, 255))
+    _sparkle(draw, 872 * u, 330 * u, 34 * u, (255, 255, 255, 220))
+    _sparkle(draw, 196 * u, 238 * u, 36 * u, (191, 219, 254, 220))
+
+    return canvas.resize((size, size), Image.LANCZOS)
+
+
+def save_icon_files(directory: str) -> tuple[str, str]:
+    """Sinh icon.ico (nhiều kích thước) và icon.png vào thư mục chỉ định."""
+    os.makedirs(directory, exist_ok=True)
+    image = draw_icon(1024)
+    png_path = os.path.join(directory, "icon.png")
+    ico_path = os.path.join(directory, "icon.ico")
+    image.save(png_path)
+    image.save(
+        ico_path,
+        format="ICO",
+        sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
+               (64, 64), (128, 128), (256, 256)],
+    )
+    return ico_path, png_path
+
+
+if __name__ == "__main__":
+    ico, png = save_icon_files(os.path.join(os.getcwd(), "assets"))
+    print(f"Đã tạo {ico} và {png}")
