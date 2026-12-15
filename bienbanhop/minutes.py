@@ -265,6 +265,7 @@ def render_minutes_text(
     organization: str = "",
     place: str = "TP. Hồ Chí Minh",
     include_transcript: bool = True,
+    discussion_override: str = "",
 ) -> str:
     """Kết xuất biên bản dạng văn bản theo thể thức hành chính."""
     if meeting.summary_override.strip():
@@ -320,11 +321,15 @@ def render_minutes_text(
 
     section = "III" if meeting.agenda else "II"
     lines.append(f"{section}. DIỄN BIẾN CUỘC HỌP")
-    if summary:
+    if discussion_override.strip():
+        lines.append(discussion_override.strip())
+        lines.append("")
+    elif summary:
         lines.append("1. Tóm tắt nội dung chính:")
         lines += [f"- {item}" for item in summary]
         lines.append("")
-    if include_transcript and meeting.speech_segments:
+    if (include_transcript and meeting.speech_segments
+            and not discussion_override.strip()):
         lines.append("2. Ý kiến phát biểu:")
         current_speaker = None
         for seg in meeting.segments:

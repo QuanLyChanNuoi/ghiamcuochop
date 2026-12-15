@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import ai_summary, exporter, updater
+from . import ai_summary, exporter, local_ai, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
@@ -96,6 +96,13 @@ class MeetingApp:
         self.current_peak = 0.0
         self.stopping = False
         self.busy_file = False
+        self.ai_cancel = threading.Event()
+        self.ai_running = False
+        self.ai_progress_dialog = None
+        self.ai_progress_bar = None
+        self.ai_progress_label = None
+        self.ollama_status_label = None
+        self.pull_cancel = threading.Event()
         self._search_after = None
         self._segment_rows: dict[str, ctk.CTkFrame] = {}
         self._speaker_buttons: dict[str, ctk.CTkButton] = {}
@@ -444,10 +451,11 @@ class MeetingApp:
             fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
             command=self.save_minutes_override,
         ).pack(side="right", padx=(6, 0))
-        ctk.CTkButton(
+        self.ai_button = ctk.CTkButton(
             tools, text="✨ Viết lại bằng AI", width=132,
             command=self.rewrite_with_ai,
-        ).pack(side="right")
+        )
+        self.ai_button.pack(side="right")
         self.minutes_text = ctk.CTkTextbox(
             minutes_tab, wrap="word", font=_font(12))
         self.minutes_text.grid(row=1, column=0, sticky="nsew")
@@ -1246,23 +1254,68 @@ class MeetingApp:
             "Xuất Word sẽ dùng bản này.")
 
     def rewrite_with_ai(self) -> None:
+        if self.ai_running:
+            messagebox.showinfo(
+                "Đang viết lại", "AI đang viết lại biên bản, hãy chờ hoặc bấm Hủy.")
+            return
         if self.recorder.recording:
             messagebox.showinfo(
                 "Đang ghi âm",
                 "Hãy dừng ghi âm rồi mới viết lại biên bản bằng AI để lấy "
-                "toàn bộ nội dung cuộc họp.")
-            return
-        if not self.settings.ai_enabled or not self.settings.gemini_api_key:
-            messagebox.showinfo(
-                "Chưa bật AI",
-                "Tính năng viết lại bằng AI đang tắt. Vào Cài đặt, bật AI và "
-                "nhập khóa API Gemini của bạn. Mọi tính năng còn lại vẫn "
-                "chạy hoàn toàn trên máy, không cần mạng.")
-            self.open_settings()
+                "toàn bộ nội dung cuộc họp và tránh tranh CPU với phần "
+                "nhận dạng giọng nói.")
             return
         if not self.meeting.speech_segments:
             messagebox.showwarning(
                 "Chưa có nội dung", "Cuộc họp chưa có nội dung phát biểu.")
+            return
+        self.sync_form()
+        if self.settings.ai_provider == "gemini":
+            self._rewrite_with_gemini()
+        else:
+            self._rewrite_with_local_ai()
+
+    def _rewrite_with_local_ai(self) -> None:
+        """Viết lại offline bằng Ollama + Qwen3-4B ngay trên máy này."""
+        self.ai_cancel = threading.Event()
+        self.ai_running = True
+        self.ai_button.configure(state="disabled")
+        self._open_ai_progress()
+        meeting = self.meeting
+        settings = self.settings
+        cancel = self.ai_cancel
+
+        def progress(done, total, message):
+            self.events.put(("ai_progress", (done, total, message)))
+
+        def worker() -> None:
+            try:
+                text = local_ai.rewrite_minutes_local(
+                    meeting,
+                    organization=settings.organization,
+                    place=settings.place,
+                    model=settings.local_model,
+                    host=settings.ollama_host,
+                    progress=progress,
+                    cancel=cancel,
+                )
+                self.events.put(("ai_done", text))
+            except local_ai.LocalAICancelled:
+                self.events.put(("ai_cancelled", None))
+            except Exception as exc:
+                self.events.put(
+                    ("ai_error", f"Viết lại bằng AI cục bộ thất bại: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _rewrite_with_gemini(self) -> None:
+        if not self.settings.ai_enabled or not self.settings.gemini_api_key:
+            messagebox.showinfo(
+                "Chưa bật Gemini",
+                "Bạn đang chọn Gemini nhưng chưa bật hoặc chưa nhập khóa "
+                "API. Vào Cài đặt để nhập khóa, hoặc chuyển sang AI cục bộ "
+                "offline (Ollama) để viết lại ngay trên máy, không cần mạng.")
+            self.open_settings()
             return
         if not messagebox.askyesno(
                 "Gửi nội dung cho AI",
@@ -1271,8 +1324,9 @@ class MeetingApp:
                 "Chỉ tiếp tục nếu nội dung cuộc họp được phép gửi ra ngoài. "
                 "Tiếp tục?"):
             return
-        self.sync_form()
-        self.set_status("Đang viết lại biên bản bằng AI...")
+        self.ai_running = True
+        self.ai_button.configure(state="disabled")
+        self.set_status("Đang viết lại biên bản bằng Gemini...")
         meeting = self.meeting
         settings = self.settings
 
@@ -1283,9 +1337,52 @@ class MeetingApp:
                     settings.gemini_api_key, settings.gemini_model)
                 self.events.put(("ai_done", text))
             except Exception as exc:
-                self.events.put(("error", f"Viết lại bằng AI thất bại: {exc}"))
+                self.events.put(("ai_error", f"Viết lại bằng Gemini thất bại: {exc}"))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _open_ai_progress(self) -> None:
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("AI cục bộ đang viết lại biên bản (offline)")
+        dialog.geometry("520x210")
+        dialog.transient(self.root)
+        dialog.protocol("WM_DELETE_WINDOW", self._cancel_ai)
+        ctk.CTkLabel(
+            dialog,
+            text=f"Đang dùng {self.settings.local_model} chạy ngay trên máy "
+                 "này, không gửi dữ liệu ra ngoài. Máy CPU yếu có thể mất "
+                 "vài phút cho cuộc họp dài.",
+            font=_font(12), wraplength=470, justify="left",
+        ).pack(padx=20, pady=(18, 8), anchor="w")
+        self.ai_progress_label = ctk.CTkLabel(
+            dialog, text="Đang chuẩn bị...", font=_font(12))
+        self.ai_progress_label.pack(padx=20, anchor="w")
+        self.ai_progress_bar = ctk.CTkProgressBar(dialog, width=470)
+        self.ai_progress_bar.set(0)
+        self.ai_progress_bar.pack(padx=20, pady=12)
+        ctk.CTkButton(
+            dialog, text="Hủy viết lại", fg_color=("gray85", "gray25"),
+            text_color=("gray15", "gray90"), command=self._cancel_ai,
+        ).pack(pady=(2, 16))
+        self.ai_progress_dialog = dialog
+
+    def _cancel_ai(self) -> None:
+        self.ai_cancel.set()
+        if self.ai_progress_label is not None:
+            self.ai_progress_label.configure(
+                text="Đang hủy, chờ đoạn hiện tại dừng lại...")
+
+    def _close_ai_progress(self) -> None:
+        self.ai_running = False
+        self.ai_button.configure(state="normal")
+        if self.ai_progress_dialog is not None:
+            try:
+                self.ai_progress_dialog.destroy()
+            except Exception:
+                pass
+            self.ai_progress_dialog = None
+            self.ai_progress_bar = None
+            self.ai_progress_label = None
 
     # ------------------------------------------------------------------
     # Nhập file / chuyển lại / xuất bản
@@ -1416,6 +1513,58 @@ class MeetingApp:
     # ------------------------------------------------------------------
     # Cài đặt
     # ------------------------------------------------------------------
+    def _check_ollama(self, model: str) -> None:
+        host = self.settings.ollama_host
+        self.events.put(("ollama_status", "Đang kiểm tra Ollama trên máy..."))
+
+        def worker() -> None:
+            try:
+                models = local_ai.check_ollama(host)
+            except Exception as exc:
+                self.events.put(("ollama_status", str(exc)))
+                return
+            if local_ai.model_ready(models, model):
+                message = (f"Ollama đã sẵn sàng, mô hình {model} đã tải. "
+                           "Bấm ✨ Viết lại bằng AI để dùng offline.")
+            else:
+                message = (f"Ollama đang chạy nhưng chưa có mô hình {model}. "
+                           "Bấm \"Tải mô hình AI cục bộ\" để tải một lần "
+                           "(khoảng 2,5 GB).")
+            self.events.put(("ollama_status", message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pull_local_model(self, model: str) -> None:
+        host = self.settings.ollama_host
+        self.pull_cancel = threading.Event()
+        cancel = self.pull_cancel
+        self.events.put((
+            "ollama_status",
+            f"Đang tải mô hình {model} (khoảng 2,5 GB, chỉ tải một lần)..."))
+
+        def progress(done, total, status):
+            if total:
+                percent = done * 100 // total
+                message = (f"Đang tải {model}: {percent}% "
+                           f"({done / 1e9:.1f}/{total / 1e9:.1f} GB)")
+            else:
+                message = f"Đang tải {model}: {status}"
+            self.events.put(("ollama_status", message))
+
+        def worker() -> None:
+            try:
+                local_ai.pull_model(model, host, progress=progress,
+                                    cancel=cancel)
+                self.events.put((
+                    "ollama_status",
+                    f"Đã tải xong mô hình {model}. Từ giờ viết lại biên bản "
+                    "chạy offline hoàn toàn trên máy này."))
+            except Exception as exc:
+                self.events.put((
+                    "ollama_status", f"Tải mô hình thất bại: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def open_settings(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
         dialog.title("Cài đặt")
@@ -1450,34 +1599,77 @@ class MeetingApp:
         glossary_box.grid(row=9, column=0, sticky="ew")
         glossary_box.insert("1.0", self.settings.glossary)
 
-        ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
-        ctk.CTkSwitch(
-            body, text="Bật viết lại biên bản bằng AI (Gemini) - tùy chọn",
-            variable=ai_var, font=_font(12, bold=True),
-        ).grid(row=10, column=0, sticky="w", pady=(16, 4))
+        label(10, "Viết lại biên bản bằng AI")
+        provider_labels = {
+            "local": "AI cục bộ offline (Ollama + Qwen3-4B) - khuyến nghị",
+            "gemini": "Gemini (cần mạng và khóa API)",
+        }
+        provider_var = ctk.StringVar(
+            value=provider_labels.get(
+                self.settings.ai_provider, provider_labels["local"]))
+        ctk.CTkOptionMenu(
+            body, values=list(provider_labels.values()),
+            variable=provider_var, font=_font(12),
+        ).grid(row=11, column=0, sticky="ew")
         ctk.CTkLabel(
             body,
-            text="Mặc định tắt. Khi bật và bấm nút AI, bản chép lời mới được "
-                 "gửi tới Google. Khóa API chỉ lưu trên máy này.",
+            text="AI cục bộ chạy ngay trên máy này, không gửi dữ liệu ra "
+                 "ngoài. Cần cài Ollama (ollama.com/download) và tải mô hình "
+                 "một lần khoảng 2,5 GB; sau đó dùng offline hoàn toàn, "
+                 "phù hợp máy CPU yếu.",
             font=_font(11), text_color=("gray40", "gray65"),
             wraplength=560, justify="left",
-        ).grid(row=11, column=0, sticky="w")
-        label(12, "Khóa API Gemini")
-        key_entry = entry(13, self.settings.gemini_api_key,
+        ).grid(row=12, column=0, sticky="w", pady=(4, 0))
+        label(13, "Mô hình AI cục bộ")
+        local_model_entry = entry(14, self.settings.local_model, "qwen3:4b")
+        ollama_buttons = ctk.CTkFrame(body, fg_color="transparent")
+        ollama_buttons.grid(row=15, column=0, sticky="ew", pady=(8, 2))
+        ctk.CTkButton(
+            ollama_buttons, text="Kiểm tra Ollama", width=150,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=lambda: self._check_ollama(
+                local_model_entry.get().strip() or "qwen3:4b"),
+        ).pack(side="left")
+        ctk.CTkButton(
+            ollama_buttons, text="Tải mô hình AI cục bộ", width=190,
+            command=lambda: self._pull_local_model(
+                local_model_entry.get().strip() or "qwen3:4b"),
+        ).pack(side="left", padx=(8, 0))
+        self.ollama_status_label = ctk.CTkLabel(
+            body, text="", font=_font(11),
+            text_color=("gray40", "gray65"),
+            wraplength=560, justify="left",
+        )
+        self.ollama_status_label.grid(row=16, column=0, sticky="w")
+
+        ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
+        ctk.CTkSwitch(
+            body, text="Bật Gemini (chỉ khi chọn Gemini ở trên) - tùy chọn",
+            variable=ai_var, font=_font(12, bold=True),
+        ).grid(row=17, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body,
+            text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
+                 "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
+            font=_font(11), text_color=("gray40", "gray65"),
+            wraplength=560, justify="left",
+        ).grid(row=18, column=0, sticky="w")
+        label(19, "Khóa API Gemini")
+        key_entry = entry(20, self.settings.gemini_api_key,
                           "Dán khóa API của bạn", show="•")
-        label(14, "Mô hình Gemini")
-        model_entry = entry(15, self.settings.gemini_model)
+        label(21, "Mô hình Gemini")
+        model_entry = entry(22, self.settings.gemini_model)
 
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=16, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=23, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=("gray40", "gray65"),
             justify="left",
-        ).grid(row=17, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=24, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()
@@ -1485,6 +1677,11 @@ class MeetingApp:
             self.settings.default_chair = chair_entry.get().strip()
             self.settings.default_secretary = secretary_entry.get().strip()
             self.settings.glossary = glossary_box.get("1.0", "end").strip()
+            self.settings.ai_provider = (
+                "gemini" if provider_var.get() == provider_labels["gemini"]
+                else "local")
+            self.settings.local_model = (
+                local_model_entry.get().strip() or "qwen3:4b")
             self.settings.ai_enabled = bool(ai_var.get())
             self.settings.gemini_api_key = key_entry.get().strip()
             self.settings.gemini_model = (
@@ -1631,7 +1828,15 @@ class MeetingApp:
             self.record_status.configure(
                 text="Chuyển file thất bại", text_color=RECORD_RED)
             messagebox.showerror("Không chuyển được file ghi âm", payload)
+        elif kind == "ai_progress":
+            done, total, message = payload
+            if self.ai_progress_bar is not None and total:
+                self.ai_progress_bar.set(done / total)
+            if self.ai_progress_label is not None:
+                self.ai_progress_label.configure(text=message)
+            self.set_status(message)
         elif kind == "ai_done":
+            self._close_ai_progress()
             self.meeting.summary_override = payload
             self.auto_minutes_var.set(False)
             self.store.save_meeting(self.meeting)
@@ -1639,6 +1844,20 @@ class MeetingApp:
             self.tabs.set("Biên bản trực tiếp")
             self.set_status(
                 "AI đã viết lại biên bản. Hãy rà soát số liệu trước khi xuất Word.")
+        elif kind == "ai_cancelled":
+            self._close_ai_progress()
+            self.set_status("Đã hủy viết lại biên bản bằng AI.")
+        elif kind == "ai_error":
+            self._close_ai_progress()
+            self.set_status(payload)
+            messagebox.showerror("Không viết lại được biên bản", payload)
+        elif kind == "ollama_status":
+            self.set_status(payload)
+            if self.ollama_status_label is not None:
+                try:
+                    self.ollama_status_label.configure(text=payload)
+                except Exception:
+                    self.ollama_status_label = None
         elif kind == "update_checked":
             self._handle_update_checked(*payload)
         elif kind == "update_downloaded":

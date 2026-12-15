@@ -37,8 +37,12 @@ class Settings:
     default_secretary: str = ""
     glossary: str = DEFAULT_GLOSSARY
     auto_check_update: bool = True
-    # AI tóm tắt nâng cao (tùy chọn, mặc định tắt). Khóa chỉ lưu trên máy này
-    # và chỉ được dùng khi người dùng chủ động bấm nút viết lại bằng AI.
+    # Viết lại biên bản bằng AI. Mặc định dùng AI cục bộ qua Ollama
+    # (Qwen3-4B, chạy offline, tối ưu cho máy CPU yếu); Gemini là lựa chọn
+    # thay thế cần mạng và khóa API riêng, mặc định tắt.
+    ai_provider: str = "local"  # local | gemini
+    local_model: str = "qwen3:4b"
+    ollama_host: str = "http://127.0.0.1:11434"
     ai_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"

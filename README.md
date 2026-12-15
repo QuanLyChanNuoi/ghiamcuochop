@@ -35,8 +35,12 @@ lại bằng AI tùy chọn, mặc định tắt).
 - **Xuất Word đúng thể thức hành chính** (quốc hiệu, tiêu ngữ, bảng phân
   công, chữ ký thư ký/chủ trì), TXT, Markdown, phụ đề SRT, JSON, CSV việc
   cần làm.
-- Tùy chọn **viết lại biên bản bằng AI (Gemini)** bằng khóa API của người
-  dùng; chỉ gửi dữ liệu khi chủ động bấm nút và xác nhận.
+- **Viết lại biên bản bằng AI cục bộ offline** qua Ollama + Qwen3-4B
+  (mặc định, tối ưu cho máy CPU yếu): cài Ollama tại ollama.com/download,
+  vào Cài đặt bấm **Tải mô hình AI cục bộ** một lần (khoảng 2,5 GB), sau
+  đó bấm **✨ Viết lại bằng AI** sau khi dừng ghi âm — dữ liệu không rời
+  khỏi máy. Gemini vẫn là lựa chọn thay thế bằng khóa API của người dùng;
+  chỉ gửi dữ liệu khi chủ động bấm nút và xác nhận.
 - Giao diện sáng/tối, phím tắt, tự kiểm tra và cài đặt cập nhật từ GitHub
   Releases (bắt buộc đối chiếu SHA-256 trước khi cài).
 
@@ -96,6 +100,7 @@ iscc troly_bien_ban_hop.iss
 | `bienbanhop/minutes.py` | Máy biên bản: phân loại quyết định/việc/vấn đề, bóc tách người + hạn, kết xuất biên bản |
 | `bienbanhop/storage.py` | Thư viện SQLite, tự lưu từng câu, khôi phục phiên ghi dở |
 | `bienbanhop/exporter.py` | Xuất Word hành chính, TXT/Markdown/SRT/JSON/CSV |
-| `bienbanhop/ai_summary.py` | Viết lại biên bản bằng Gemini (tùy chọn) |
+| `bienbanhop/local_ai.py` | Viết lại biên bản bằng AI cục bộ offline (Ollama + Qwen3-4B, chia đoạn cho máy yếu) |
+| `bienbanhop/ai_summary.py` | Viết lại biên bản bằng Gemini (tùy chọn thay thế) |
 | `bienbanhop/updater.py` | Cập nhật tự động có kiểm tra SHA-256 |
 | `bienbanhop/ui.py` | Giao diện 3 cột CustomTkinter |

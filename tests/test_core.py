@@ -200,3 +200,84 @@ class TestMisc(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeResponse:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return b"".join(self._lines)
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+class TestLocalAI(unittest.TestCase):
+    def test_chunk_transcript_keeps_speakers_and_splits(self):
+        from bienbanhop.local_ai import chunk_transcript
+
+        meeting = sample_meeting()
+        meeting.segments = [
+            Segment(i * 10, i * 10 + 8, f"Người {i % 2}",
+                    " ".join(["từ"] * 120))
+            for i in range(10)
+        ]
+        chunks = chunk_transcript(meeting, max_words=400)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertIn("Người 0:", chunks[0])
+
+    def test_rewrite_local_offline_flow(self):
+        import json as _json
+
+        from bienbanhop.local_ai import rewrite_minutes_local
+
+        calls = []
+
+        def fake_opener(request, timeout=None):
+            url = request.full_url
+            calls.append(url)
+            if url.endswith("/api/tags"):
+                body = _json.dumps(
+                    {"models": [{"name": "qwen3:4b"}]}).encode()
+                return _FakeResponse([body])
+            if url.endswith("/api/chat"):
+                payload = _json.loads(request.data.decode())
+                self.assertFalse(payload["think"])
+                self.assertEqual(payload["options"]["num_ctx"], 4096)
+                line = _json.dumps(
+                    {"message": {"content": "- Nguyễn Văn A: Nội dung đã "
+                                            "viết lại mạch lạc."},
+                     "done": True}).encode() + b"\n"
+                return _FakeResponse([line])
+            if url.endswith("/api/generate"):
+                return _FakeResponse([b"{}"])
+            raise AssertionError(url)
+
+        progress = []
+        text = rewrite_minutes_local(
+            sample_meeting(), organization="CHI CỤC CHĂN NUÔI VÀ THÚ Y",
+            opener=fake_opener,
+            progress=lambda d, t, m: progress.append((d, t)))
+        self.assertIn("Nội dung đã viết lại mạch lạc", text)
+        self.assertIn("KẾT LUẬN VÀ PHÂN CÔNG", text)
+        self.assertTrue(any(u.endswith("/api/generate") for u in calls))
+        self.assertTrue(progress)
+
+    def test_rewrite_local_missing_model(self):
+        import json as _json
+
+        from bienbanhop.local_ai import LocalAIError, rewrite_minutes_local
+
+        def fake_opener(request, timeout=None):
+            body = _json.dumps({"models": []}).encode()
+            return _FakeResponse([body])
+
+        with self.assertRaises(LocalAIError):
+            rewrite_minutes_local(sample_meeting(), opener=fake_opener)
