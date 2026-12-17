@@ -20,9 +20,6 @@ SolidCompression=yes
 Source: "dist\TroLyBienBanHop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"
-Name: "{autodesktop}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; Tasks: desktopicon
-
-[Tasks]
-Name: "desktopicon"; Description: "Tạo lối tắt trên &Desktop"; \
-    GroupDescription: "Lối tắt bổ sung:"; Flags: unchecked
+Name: "{autoprograms}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; WorkingDir: "{app}"
+; Luôn tạo icon trên Desktop khi cài, không cần tick chọn trong trình cài đặt.
+Name: "{autodesktop}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; WorkingDir: "{app}"
