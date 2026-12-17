@@ -30,10 +30,29 @@ _HALLUCINATIONS = (
 )
 
 
+_GLOSSARY_TOKENS = {
+    "kv1", "kv2", "kv3", "kv4", "kv5", "kv6", "kv7", "kv8", "kv9",
+    "cs1", "cs2", "cs3", "tổng", "đàn", "cúm", "gia", "cầm", "chim",
+    "yến", "chó", "mèo", "trâu", "bò", "dịch", "động", "vật", "kiểm",
+    "tả", "lợn", "chăn", "nuôi", "cơ", "sở", "hộ", "trạm", "khu", "vực",
+}
+
+
+def _looks_like_glossary_echo(text: str) -> bool:
+    """Đoạn chép chỉ gồm thuật ngữ liệt kê = Whisper bịa khi âm nhỏ/ồn."""
+    words = re.findall(r"[\wÀ-ỹ]+", text.lower())
+    if len(words) < 5:
+        return False
+    hits = sum(1 for w in words if w in _GLOSSARY_TOKENS)
+    return hits / len(words) >= 0.75
+
+
 def clean_transcript(text: str) -> str:
     text = re.sub(r"\s+", " ", (text or "")).strip()
     lowered = text.lower().strip(" .!…")
     if any(phrase in lowered for phrase in _HALLUCINATIONS) and len(text) < 90:
+        return ""
+    if _looks_like_glossary_echo(text):
         return ""
     return text
 
@@ -129,12 +148,12 @@ class StreamingTranscriber:
         self._queue.put(utterance)
 
     def _initial_prompt(self) -> str:
-        parts = []
-        if self.glossary.strip():
-            parts.append(f"Thuật ngữ thường gặp: {self.glossary.strip()}.")
+        # Chỉ dùng ngữ cảnh các câu trước. KHÔNG đưa danh sách thuật ngữ
+        # vào prompt/hotwords: khi âm nhỏ hoặc ồn, Whisper có xu hướng
+        # "đọc lại" chính danh sách thuật ngữ thành nội dung chép lời.
         if self._context:
-            parts.append(" ".join(self._context))
-        return " ".join(parts)[-800:]
+            return " ".join(self._context)[-400:]
+        return ""
 
     def _worker(self) -> None:
         while True:
@@ -158,7 +177,6 @@ class StreamingTranscriber:
                     repetition_penalty=1.1,
                     no_repeat_ngram_size=3,
                     initial_prompt=self._initial_prompt() or None,
-                    hotwords=self.glossary[:400] or None,
                     vad_filter=False,
                     no_speech_threshold=0.6,
                     compression_ratio_threshold=2.4,
@@ -213,16 +231,13 @@ def transcribe_file(
     Dùng VAD tích hợp của faster-whisper để bỏ khoảng lặng dài.
     """
     model = models.get(model_name, device, on_status)
-    prompt = (
-        f"Thuật ngữ thường gặp: {glossary.strip()}." if glossary.strip() else None
-    )
+    prompt = None  # xem ghi chú ở StreamingTranscriber._initial_prompt
     segments, info = model.transcribe(
         path,
         language="vi",
         beam_size=max(beam_size, 5),
         temperature=0.0,
         initial_prompt=prompt,
-        hotwords=glossary[:400] or None,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         no_speech_threshold=0.6,
