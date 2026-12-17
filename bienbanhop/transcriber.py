@@ -150,8 +150,13 @@ class StreamingTranscriber:
                     utterance.audio,
                     language="vi",
                     beam_size=self.beam_size,
-                    temperature=0.0,
-                    condition_on_previous_text=True,
+                    temperature=[0.0, 0.2, 0.4],
+                    # Câu ngắn độc lập: không điều kiện theo văn bản trước
+                    # (ngữ cảnh đã đưa qua initial_prompt) để tránh lặp/bịa
+                    # nội dung của câu trước sang câu sau.
+                    condition_on_previous_text=False,
+                    repetition_penalty=1.1,
+                    no_repeat_ngram_size=3,
                     initial_prompt=self._initial_prompt() or None,
                     hotwords=self.glossary[:400] or None,
                     vad_filter=False,
