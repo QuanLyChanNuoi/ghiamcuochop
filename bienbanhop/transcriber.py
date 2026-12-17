@@ -91,7 +91,7 @@ class StreamingTranscriber:
         self.on_status = on_status
         self.on_error = on_error
         self.speaker_provider = speaker_provider
-        self.model_name = "small"
+        self.model_name = "large-v3-turbo"
         self.device = "cpu"
         self.beam_size = 3
         self.glossary = ""

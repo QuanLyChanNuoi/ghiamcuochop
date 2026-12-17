@@ -25,7 +25,7 @@ DEFAULT_GLOSSARY = (
 
 @dataclass
 class Settings:
-    model: str = "small"
+    model: str = "large-v3-turbo"
     device: str = "cpu"  # cpu | cuda
     quality: str = "balanced"  # fast | balanced | accurate
     microphone: str = ""  # tên thiết bị, rỗng = mặc định hệ thống
@@ -62,7 +62,12 @@ def load_settings() -> Settings:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
         known = {f.name for f in Settings.__dataclass_fields__.values()}  # type: ignore[attr-defined]
-        return Settings(**{k: v for k, v in data.items() if k in known})
+        settings = Settings(**{k: v for k, v in data.items() if k in known})
+        # Nâng cấp một lần: máy đang dùng mặc định cũ "small" chuyển lên
+        # large-v3-turbo cho chép lời chính xác hơn.
+        if settings.model == "small" and not data.get("model_upgraded_v2"):
+            settings.model = "large-v3-turbo"
+        return settings
     except (OSError, ValueError, TypeError):
         return Settings()
 
@@ -72,5 +77,7 @@ def save_settings(settings: Settings) -> None:
     path = settings_path()
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(asdict(settings), handle, ensure_ascii=False, indent=2)
+        payload = asdict(settings)
+        payload["model_upgraded_v2"] = True
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
