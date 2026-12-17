@@ -214,7 +214,7 @@ def export_docx(meeting: Meeting, path: str, organization: str,
 
     heading("I. THÔNG TIN CUỘC HỌP")
     body(
-        f"- Thời gian: {when.strftime('%H giờ %M phút, ngày %d/%m/%Y')}"
+        f"- Thời gian: {when:%H} giờ {when:%M} phút, ngày {when:%d/%m/%Y}"
         + (f"; thời lượng {format_clock(meeting.duration_sec)}"
            if meeting.duration_sec else "")
         + "."

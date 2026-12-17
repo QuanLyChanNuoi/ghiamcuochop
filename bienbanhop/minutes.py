@@ -296,7 +296,7 @@ def render_minutes_text(
 
     lines.append("I. THÔNG TIN CUỘC HỌP")
     lines.append(
-        f"- Thời gian: {moment.strftime('%H giờ %M phút, ngày %d/%m/%Y')}"
+        f"- Thời gian: {moment:%H} giờ {moment:%M} phút, ngày {moment:%d/%m/%Y}"
         + (
             f" (thời lượng ghi âm {format_clock(meeting.duration_sec)})"
             if meeting.duration_sec
