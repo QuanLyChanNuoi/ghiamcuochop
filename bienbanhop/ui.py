@@ -85,6 +85,7 @@ class MeetingApp:
         self.recorder = Recorder(
             on_utterance=self._on_utterance,
             on_level=self.level_meter.push,
+            speaker_provider=lambda: self.current_speaker,
         )
         self.transcriber = StreamingTranscriber(
             models=self.models,

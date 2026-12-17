@@ -22,6 +22,7 @@ class Utterance:
     start: float  # giây, tính theo thời lượng đã ghi (không tính tạm dừng)
     end: float
     audio: np.ndarray  # float32 mono 16 kHz
+    speaker: str = ""  # người nói được chọn tại thời điểm câu bắt đầu
 
 
 class UtteranceSegmenter:
@@ -40,7 +41,10 @@ class UtteranceSegmenter:
         min_speech_sec: float = 0.35,
         max_utterance_sec: float = 20.0,
         pre_roll_sec: float = 0.3,
+        speaker_provider=None,
     ) -> None:
+        self.speaker_provider = speaker_provider
+        self._current_speaker = ""
         self.sample_rate = sample_rate
         self.frame = int(sample_rate * 0.03)  # khung 30 ms
         self.silence_frames = max(1, int(silence_sec / 0.03))
@@ -93,6 +97,11 @@ class UtteranceSegmenter:
                 self._speech_frames = 1
                 self._silence_run = 0
                 self._pre_roll = []
+                # Ghi nhận người nói ngay khi câu bắt đầu, không chờ tới
+                # lúc chuyển lời xong (khi đó có thể đã đổi người nói).
+                self._current_speaker = (
+                    self.speaker_provider() if self.speaker_provider else ""
+                )
             else:
                 self._pre_roll.append(frame)
                 if len(self._pre_roll) > self.pre_roll_frames:
@@ -118,6 +127,8 @@ class UtteranceSegmenter:
         audio = np.concatenate(self._current)
         start_sample = self._current_start_sample
         speech_frames = self._speech_frames
+        speaker = self._current_speaker
+        self._current_speaker = ""
         self._current = []
         self._speech_frames = 0
         self._silence_run = 0
@@ -128,6 +139,7 @@ class UtteranceSegmenter:
             start=start_sample / self.sample_rate,
             end=(start_sample + audio.size) / self.sample_rate,
             audio=prepare_audio(audio),
+            speaker=speaker,
         )
 
     def flush(self) -> Utterance | None:
@@ -177,10 +189,11 @@ class Recorder:
     dữ liệu vào hàng đợi rồi xử lý ở luồng chính.
     """
 
-    def __init__(self, on_utterance, on_level) -> None:
+    def __init__(self, on_utterance, on_level, speaker_provider=None) -> None:
         self.on_utterance = on_utterance
         self.on_level = on_level
-        self.segmenter = UtteranceSegmenter()
+        self.speaker_provider = speaker_provider
+        self.segmenter = UtteranceSegmenter(speaker_provider=speaker_provider)
         self._stream = None
         self._wav: wave.Wave_write | None = None
         self._lock = threading.Lock()
@@ -198,7 +211,8 @@ class Recorder:
 
         os.makedirs(os.path.dirname(audio_path) or ".", exist_ok=True)
         self.audio_path = audio_path
-        self.segmenter = UtteranceSegmenter()
+        self.segmenter = UtteranceSegmenter(
+            speaker_provider=self.speaker_provider)
         self.samples_recorded = 0
         self.paused = False
         wav = wave.open(audio_path, "wb")

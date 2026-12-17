@@ -174,7 +174,7 @@ class StreamingTranscriber:
                         Segment(
                             start=utterance.start,
                             end=utterance.end,
-                            speaker=self.speaker_provider(),
+                            speaker=utterance.speaker or self.speaker_provider(),
                             text=text,
                             confidence=(
                                 sum(confidences) / len(confidences)
