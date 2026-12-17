@@ -520,9 +520,12 @@ class MeetingApp:
     # ------------------------------------------------------------------
     def _load_initial_meeting(self) -> None:
         interrupted = self.store.mark_interrupted()
-        meetings = self.store.list_meetings()
-        if meetings:
-            loaded = self.store.load_meeting(meetings[0]["id"])
+        # Mỗi lần mở app bắt đầu bằng cuộc họp mới trống; các cuộc họp cũ
+        # nằm trong thư viện bên trái, nhấn vào để mở lại khi cần. Chỉ khi
+        # có cuộc họp ghi dở (mất điện/đóng app giữa chừng) mới mở lại
+        # chính cuộc họp đó để tiếp tục.
+        if interrupted:
+            loaded = self.store.load_meeting(interrupted[0]["id"])
             if loaded:
                 self.meeting = loaded
         else:
