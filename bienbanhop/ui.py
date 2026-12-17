@@ -23,6 +23,7 @@ import customtkinter as ctk
 
 from . import ai_summary, exporter, local_ai, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
+from .display import compute_ui_layout, scaled_dialog_size
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
 from .settings import (
@@ -66,8 +67,16 @@ class MeetingApp:
         ctk.set_default_color_theme("blue")
         self.root.title(APP_NAME)
         self._set_window_icon()
-        self.root.geometry("1520x920")
-        self.root.minsize(1220, 740)
+        # Co giãn theo màn hình: laptop 10-15 inch (kể cả khi Windows
+        # phóng 125-150%) thu nhỏ giao diện để vừa màn hình, màn hình
+        # lớn giữ nguyên tỷ lệ 1.0. Phải đặt tỷ lệ trước khi dựng widget.
+        self.screen_width = self.root.winfo_screenwidth()
+        self.screen_height = self.root.winfo_screenheight()
+        layout = compute_ui_layout(self.screen_width, self.screen_height)
+        self.ui_scale = layout.scale
+        ctk.set_widget_scaling(self.ui_scale)
+        self.root.geometry(layout.geometry)
+        self.root.minsize(layout.min_width, layout.min_height)
 
         self.store = MeetingStore()
         self.models = ModelManager()
@@ -1040,7 +1049,8 @@ class MeetingApp:
     def edit_segment(self, segment: Segment) -> None:
         dialog = ctk.CTkToplevel(self.root)
         dialog.title("Sửa nội dung phát biểu")
-        dialog.geometry("620x360")
+        _dw, _dh = scaled_dialog_size(620, 360, self.ui_scale, self.screen_width, self.screen_height)
+        dialog.geometry(f"{_dw}x{_dh}")
         dialog.transient(self.root)
         dialog.grab_set()
         ctk.CTkLabel(dialog, text="Người nói", font=_font(12, bold=True)).pack(
@@ -1344,7 +1354,8 @@ class MeetingApp:
     def _open_ai_progress(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
         dialog.title("AI cục bộ đang viết lại biên bản (offline)")
-        dialog.geometry("520x210")
+        _dw, _dh = scaled_dialog_size(520, 210, self.ui_scale, self.screen_width, self.screen_height)
+        dialog.geometry(f"{_dw}x{_dh}")
         dialog.transient(self.root)
         dialog.protocol("WM_DELETE_WINDOW", self._cancel_ai)
         ctk.CTkLabel(
@@ -1568,7 +1579,8 @@ class MeetingApp:
     def open_settings(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
         dialog.title("Cài đặt")
-        dialog.geometry("640x720")
+        _dw, _dh = scaled_dialog_size(640, 720, self.ui_scale, self.screen_width, self.screen_height)
+        dialog.geometry(f"{_dw}x{_dh}")
         dialog.transient(self.root)
         dialog.grab_set()
         body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
