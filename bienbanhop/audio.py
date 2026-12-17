@@ -62,7 +62,7 @@ class UtteranceSegmenter:
 
     def _is_speech(self, frame: np.ndarray) -> bool:
         rms = float(np.sqrt(np.mean(np.square(frame)))) if frame.size else 0.0
-        threshold = max(0.012, self._noise_floor * 3.0)
+        threshold = max(0.006, self._noise_floor * 2.5)
         if rms < threshold:
             # Cập nhật nền nhiễu chậm khi đang yên lặng.
             self._noise_floor = 0.97 * self._noise_floor + 0.03 * max(rms, 0.001)
@@ -201,6 +201,7 @@ class Recorder:
         self.paused = False
         self.samples_recorded = 0
         self.audio_path = ""
+        self._gain = 1.0  # hệ số khuếch đại tự động cho micro nhỏ tiếng
 
     @property
     def elapsed(self) -> float:
@@ -214,6 +215,7 @@ class Recorder:
         self.segmenter = UtteranceSegmenter(
             speaker_provider=self.speaker_provider)
         self.samples_recorded = 0
+        self._gain = 1.0
         self.paused = False
         wav = wave.open(audio_path, "wb")
         wav.setnchannels(1)
@@ -240,6 +242,17 @@ class Recorder:
         # Kể cả khi có cờ trạng thái (tràn đệm), vẫn giữ phần âm thanh
         # nhận được thay vì bỏ cả khối như bản cũ.
         block = np.asarray(indata, dtype=np.float32).reshape(-1).copy()
+        raw_peak = float(np.max(np.abs(block))) if block.size else 0.0
+        # Khuếch đại tự động: micro nhỏ tiếng được nâng dần tới mức chuẩn
+        # (đỉnh ~0,6), tối đa 10 lần; tiếng to thì hạ gain nhanh để tránh vỡ.
+        if raw_peak > 0.02:
+            target = min(10.0, max(1.0, 0.6 / raw_peak))
+            if target < self._gain:
+                self._gain = max(target, self._gain * 0.7)
+            else:
+                self._gain = min(target, self._gain * 1.15 + 0.05)
+        if self._gain != 1.0:
+            block = np.clip(block * self._gain, -1.0, 1.0)
         level = float(np.sqrt(np.mean(np.square(block)))) if block.size else 0.0
         peak = float(np.max(np.abs(block))) if block.size else 0.0
         try:
