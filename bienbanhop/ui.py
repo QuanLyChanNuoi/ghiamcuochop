@@ -1626,6 +1626,9 @@ class MeetingApp:
         if proxy_url:
             api_key = self.settings.proxy_token
         if not api_key:
+            # Ô nhập có thể chưa kịp cập nhật; dùng khóa đã lưu.
+            api_key = self.settings.groq_api_key
+        if not api_key:
             self.events.put((
                 "groq_status",
                 "Chưa dán khóa Groq. Tạo khóa miễn phí tại "
