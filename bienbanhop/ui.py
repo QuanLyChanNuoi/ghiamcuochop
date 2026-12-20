@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import ai_summary, exporter, local_ai, updater
+from . import ai_summary, exporter, local_ai, online_ai, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
 from .display import compute_ui_layout, scaled_dialog_size
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
@@ -112,6 +112,7 @@ class MeetingApp:
         self.ai_progress_bar = None
         self.ai_progress_label = None
         self.ollama_status_label = None
+        self.groq_status_label = None
         self.pull_cancel = threading.Event()
         self._search_after = None
         self._segment_rows: dict[str, ctk.CTkFrame] = {}
@@ -862,7 +863,13 @@ class MeetingApp:
             self.store.audio_dir(), f"{self.meeting.id}.wav")
         self.transcriber.configure(
             self.settings.model, self.settings.device,
-            self.settings.beam_size, self.settings.glossary)
+            self.settings.beam_size, self.settings.glossary,
+            online_config={
+                "enabled": self.settings.online_enabled,
+                "api_key": self.settings.groq_api_key,
+                "mode": self.settings.stt_mode,
+                "stt_model": self.settings.groq_stt_model,
+            })
         try:
             self.recorder.start(audio_path, self._mic_index())
         except Exception as exc:
@@ -905,6 +912,7 @@ class MeetingApp:
 
     def stop_recording(self) -> None:
         duration = self.recorder.stop()
+        self.transcriber.flush()
         self.meeting.duration_sec = duration
         self.meeting.ended_at = time.time()
         self.stopping = True
@@ -1286,6 +1294,10 @@ class MeetingApp:
         self.sync_form()
         if self.settings.ai_provider == "gemini":
             self._rewrite_with_gemini()
+        elif self.settings.ai_provider == "groq":
+            self._rewrite_with_groq()
+        elif self.settings.ai_provider == "auto":
+            self._rewrite_auto()
         else:
             self._rewrite_with_local_ai()
 
@@ -1322,6 +1334,79 @@ class MeetingApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _rewrite_with_groq(self) -> None:
+        """Viết lại bằng Groq Free (online, không tốn phí)."""
+        if not self.settings.online_enabled or not self.settings.groq_api_key:
+            messagebox.showinfo(
+                "Chưa bật AI online miễn phí",
+                "Vào Cài đặt, bật \"AI online miễn phí (Groq)\" và dán "
+                "khóa API miễn phí (tạo tại console.groq.com/keys, không "
+                "cần thẻ thanh toán). Chưa bật thì app vẫn viết lại "
+                "offline bằng Qwen3-4B trên máy.")
+            self.open_settings()
+            return
+        self._run_rewrite_worker(online_first=True, fallback_local=False)
+
+    def _rewrite_auto(self) -> None:
+        """Tự động: có mạng + khóa Groq free thì online, lỗi về offline."""
+        online_ready = bool(
+            self.settings.online_enabled and self.settings.groq_api_key)
+        self._run_rewrite_worker(
+            online_first=online_ready, fallback_local=True)
+
+    def _run_rewrite_worker(self, online_first: bool,
+                            fallback_local: bool) -> None:
+        self.ai_cancel = threading.Event()
+        self.ai_running = True
+        self.ai_button.configure(state="disabled")
+        self._open_ai_progress(
+            "Đang viết lại biên bản bằng AI"
+            + (" online miễn phí, lỗi mạng sẽ tự chuyển offline..."
+               if online_first else " cục bộ offline..."))
+        meeting = self.meeting
+        settings = self.settings
+        cancel = self.ai_cancel
+
+        def progress(done, total, message):
+            self.events.put(("ai_progress", (done, total, message)))
+
+        def worker() -> None:
+            try:
+                if online_first:
+                    try:
+                        text = online_ai.rewrite_minutes_groq(
+                            meeting,
+                            organization=settings.organization,
+                            place=settings.place,
+                            api_key=settings.groq_api_key,
+                            model=settings.groq_chat_model,
+                            progress=progress, cancel=cancel)
+                        self.events.put(("ai_done", text))
+                        return
+                    except local_ai.LocalAICancelled:
+                        raise
+                    except Exception as exc:
+                        if not fallback_local:
+                            raise
+                        progress(0, 1,
+                                 f"🏠 Online không dùng được ({exc}) "
+                                 "Chuyển về AI offline trên máy...")
+                text = local_ai.rewrite_minutes_local(
+                    meeting,
+                    organization=settings.organization,
+                    place=settings.place,
+                    model=settings.local_model,
+                    host=settings.ollama_host,
+                    progress=progress, cancel=cancel)
+                self.events.put(("ai_done", text))
+            except local_ai.LocalAICancelled:
+                self.events.put(("ai_cancelled", None))
+            except Exception as exc:
+                self.events.put(
+                    ("ai_error", f"Viết lại bằng AI thất bại: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _rewrite_with_gemini(self) -> None:
         if not self.settings.ai_enabled or not self.settings.gemini_api_key:
             messagebox.showinfo(
@@ -1355,18 +1440,19 @@ class MeetingApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _open_ai_progress(self) -> None:
+    def _open_ai_progress(self, note: str = "") -> None:
         dialog = ctk.CTkToplevel(self.root)
-        dialog.title("AI cục bộ đang viết lại biên bản (offline)")
+        dialog.title("AI đang viết lại biên bản")
         _dw, _dh = scaled_dialog_size(520, 210, self.ui_scale, self.screen_width, self.screen_height)
         dialog.geometry(f"{_dw}x{_dh}")
         dialog.transient(self.root)
         dialog.protocol("WM_DELETE_WINDOW", self._cancel_ai)
         ctk.CTkLabel(
             dialog,
-            text=f"Đang dùng {self.settings.local_model} chạy ngay trên máy "
-                 "này, không gửi dữ liệu ra ngoài. Máy CPU yếu có thể mất "
-                 "vài phút cho cuộc họp dài.",
+            text=note or (
+                f"Đang dùng {self.settings.local_model} chạy ngay trên máy "
+                "này, không gửi dữ liệu ra ngoài. Máy CPU yếu có thể mất "
+                "vài phút cho cuộc họp dài."),
             font=_font(12), wraplength=470, justify="left",
         ).pack(padx=20, pady=(18, 8), anchor="w")
         self.ai_progress_label = ctk.CTkLabel(
@@ -1528,6 +1614,35 @@ class MeetingApp:
     # ------------------------------------------------------------------
     # Cài đặt
     # ------------------------------------------------------------------
+    def _check_groq(self, api_key: str) -> None:
+        if not api_key:
+            self.events.put((
+                "groq_status",
+                "Chưa dán khóa Groq. Tạo khóa miễn phí tại "
+                "console.groq.com/keys rồi dán vào ô trên."))
+            return
+        self.events.put(("groq_status", "Đang kiểm tra khóa Groq..."))
+
+        def worker() -> None:
+            try:
+                models = online_ai.check_groq(api_key)
+            except Exception as exc:
+                self.events.put(("groq_status", str(exc)))
+                return
+            stt_ok = self.settings.groq_stt_model in models
+            chat_ok = self.settings.groq_chat_model in models
+            self.events.put((
+                "groq_status",
+                "Khóa Groq dùng được. "
+                + ("Mô hình chép lời và viết lại đều có trong gói Free. "
+                   if stt_ok and chat_ok else
+                   f"Lưu ý: chép lời={'có' if stt_ok else 'không thấy'}, "
+                   f"viết lại={'có' if chat_ok else 'không thấy'} "
+                   "trong danh sách mô hình của khóa này. ")
+                + online_ai.usage_summary()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _check_ollama(self, model: str) -> None:
         host = self.settings.ollama_host
         self.events.put(("ollama_status", "Đang kiểm tra Ollama trên máy..."))
@@ -1617,12 +1732,14 @@ class MeetingApp:
 
         label(10, "Viết lại biên bản bằng AI")
         provider_labels = {
-            "local": "AI cục bộ offline (Ollama + Qwen3-4B) - khuyến nghị",
+            "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline - khuyến nghị",
+            "local": "AI cục bộ offline (Ollama + Qwen3-4B)",
+            "groq": "Groq miễn phí online (cần Wi-Fi)",
             "gemini": "Gemini (cần mạng và khóa API)",
         }
         provider_var = ctk.StringVar(
             value=provider_labels.get(
-                self.settings.ai_provider, provider_labels["local"]))
+                self.settings.ai_provider, provider_labels["auto"]))
         ctk.CTkOptionMenu(
             body, values=list(provider_labels.values()),
             variable=provider_var, font=_font(12),
@@ -1658,34 +1775,81 @@ class MeetingApp:
         )
         self.ollama_status_label.grid(row=16, column=0, sticky="w")
 
+        online_var = ctk.BooleanVar(value=self.settings.online_enabled)
+        ctk.CTkSwitch(
+            body,
+            text="Bật AI online MIỄN PHÍ (Groq) khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
+            variable=online_var, font=_font(12, bold=True),
+        ).grid(row=17, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body,
+            text="Chỉ dùng gói Free của Groq: chép lời Whisper Large v3 "
+                 "Turbo và viết lại bằng Qwen, nhanh và nhẹ máy hơn. Tạo "
+                 "khóa miễn phí tại console.groq.com/keys (không cần thẻ "
+                 "thanh toán nên không thể phát sinh phí). Khi bật, âm "
+                 "thanh/nội dung họp được gửi tới Groq lúc có mạng; hết "
+                 "hạn mức miễn phí hoặc mất mạng, app tự quay về xử lý "
+                 "offline trên máy. Cuộc họp nhạy cảm thì tắt mục này.",
+            font=_font(11), text_color=("gray40", "gray65"),
+            wraplength=560, justify="left",
+        ).grid(row=18, column=0, sticky="w")
+        label(19, "Khóa API Groq miễn phí")
+        groq_key_entry = entry(28, self.settings.groq_api_key,
+                               "Dán khóa gsk_... của bạn", show="•")
+        label(21, "Chép lời khi ghi âm")
+        stt_labels = {
+            "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
+            "offline": "Luôn offline trên máy (riêng tư nhất)",
+            "online": "Ưu tiên online miễn phí (vẫn tự về offline khi lỗi)",
+        }
+        stt_var = ctk.StringVar(
+            value=stt_labels.get(self.settings.stt_mode, stt_labels["auto"]))
+        ctk.CTkOptionMenu(
+            body, values=list(stt_labels.values()),
+            variable=stt_var, font=_font(12),
+        ).grid(row=22, column=0, sticky="ew")
+        groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
+        groq_buttons.grid(row=23, column=0, sticky="ew", pady=(8, 2))
+        ctk.CTkButton(
+            groq_buttons, text="Kiểm tra khóa Groq", width=180,
+            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            command=lambda: self._check_groq(groq_key_entry.get().strip()),
+        ).pack(side="left")
+        self.groq_status_label = ctk.CTkLabel(
+            body, text=online_ai.usage_summary(), font=_font(11),
+            text_color=("gray40", "gray65"),
+            wraplength=560, justify="left",
+        )
+        self.groq_status_label.grid(row=24, column=0, sticky="w")
+
         ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
         ctk.CTkSwitch(
             body, text="Bật Gemini (chỉ khi chọn Gemini ở trên) - tùy chọn",
             variable=ai_var, font=_font(12, bold=True),
-        ).grid(row=17, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=25, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
                  "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
             font=_font(11), text_color=("gray40", "gray65"),
             wraplength=560, justify="left",
-        ).grid(row=18, column=0, sticky="w")
-        label(19, "Khóa API Gemini")
+        ).grid(row=26, column=0, sticky="w")
+        label(27, "Khóa API Gemini")
         key_entry = entry(20, self.settings.gemini_api_key,
                           "Dán khóa API của bạn", show="•")
-        label(21, "Mô hình Gemini")
-        model_entry = entry(22, self.settings.gemini_model)
+        label(29, "Mô hình Gemini")
+        model_entry = entry(30, self.settings.gemini_model)
 
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=23, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=31, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=("gray40", "gray65"),
             justify="left",
-        ).grid(row=24, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=32, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()
@@ -1693,9 +1857,14 @@ class MeetingApp:
             self.settings.default_chair = chair_entry.get().strip()
             self.settings.default_secretary = secretary_entry.get().strip()
             self.settings.glossary = glossary_box.get("1.0", "end").strip()
-            self.settings.ai_provider = (
-                "gemini" if provider_var.get() == provider_labels["gemini"]
-                else "local")
+            self.settings.ai_provider = next(
+                (key for key, value in provider_labels.items()
+                 if value == provider_var.get()), "auto")
+            self.settings.online_enabled = bool(online_var.get())
+            self.settings.groq_api_key = groq_key_entry.get().strip()
+            self.settings.stt_mode = next(
+                (key for key, value in stt_labels.items()
+                 if value == stt_var.get()), "auto")
             self.settings.local_model = (
                 local_model_entry.get().strip() or "qwen3:4b")
             self.settings.ai_enabled = bool(ai_var.get())
@@ -1867,6 +2036,13 @@ class MeetingApp:
             self._close_ai_progress()
             self.set_status(payload)
             messagebox.showerror("Không viết lại được biên bản", payload)
+        elif kind == "groq_status":
+            self.set_status(payload)
+            if self.groq_status_label is not None:
+                try:
+                    self.groq_status_label.configure(text=payload)
+                except Exception:
+                    self.groq_status_label = None
         elif kind == "ollama_status":
             self.set_status(payload)
             if self.ollama_status_label is not None:

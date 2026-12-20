@@ -1,8 +1,11 @@
-"""Chuyển lời bằng faster-whisper chạy cục bộ (offline, riêng tư).
+"""Chuyển lời lai online/offline, tự chuyển đổi.
 
-Mô hình được tải một lần và dùng lại cho mọi câu, thay vì nạp lại mỗi lần
-chuyển văn bản như bản cũ. Câu nói được chuyển ngay khi người nói ngừng
-một nhịp, nên transcript hiện dần trong lúc họp.
+Mặc định chép lời bằng faster-whisper chạy cục bộ (offline, riêng tư).
+Nếu người dùng bật AI online miễn phí (Groq Free) và có mạng, các câu
+được gom thành đoạn khoảng 45 giây gửi lên Groq cho nhanh và nhẹ máy;
+mất mạng, hết hạn mức miễn phí hoặc lỗi bất kỳ thì đoạn đó tự quay về
+chép offline trên máy, không mất câu nào. Âm thanh luôn ghi xuống máy
+trước nên online chỉ là đường tăng tốc.
 """
 from __future__ import annotations
 
@@ -10,8 +13,10 @@ import math
 import queue
 import re
 import threading
+import time
 from collections import deque
 
+from . import online_ai
 from .audio import Utterance
 from .models import Segment
 
@@ -114,6 +119,11 @@ class StreamingTranscriber:
         self.device = "cpu"
         self.beam_size = 3
         self.glossary = ""
+        self.online_config: dict | None = None
+        self._online_cooldown_until = 0.0
+        self._buffer: list[Utterance] = []
+        self._accounted: set[int] = set()
+        self._buffer_since = 0.0
         self._queue: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._context: deque[str] = deque(maxlen=3)
@@ -121,11 +131,18 @@ class StreamingTranscriber:
         self._pending_lock = threading.Lock()
 
     def configure(self, model_name: str, device: str, beam_size: int,
-                  glossary: str) -> None:
+                  glossary: str, online_config: dict | None = None) -> None:
         self.model_name = model_name
         self.device = device
         self.beam_size = beam_size
         self.glossary = glossary
+        self.online_config = online_config
+        self._online_cooldown_until = 0.0
+        self._buffer = []
+
+    def flush(self) -> None:
+        """Đẩy nốt đoạn đang gom online khi dừng ghi âm."""
+        self._queue.put("flush")
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -133,7 +150,8 @@ class StreamingTranscriber:
         self._context.clear()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
-        # Nạp mô hình sớm ở luồng nền để câu đầu tiên không phải chờ lâu.
+        # Nạp mô hình offline sớm ở luồng nền để câu đầu tiên không phải
+        # chờ lâu (kể cả khi ưu tiên online, offline là đường dự phòng).
         threading.Thread(target=self._preload, daemon=True).start()
 
     def _preload(self) -> None:
@@ -155,66 +173,196 @@ class StreamingTranscriber:
             return " ".join(self._context)[-400:]
         return ""
 
+    # ------------------------------------------------------------------
+    # Lai online (Groq Free) / offline (Whisper trên máy)
+    # ------------------------------------------------------------------
+    _ONLINE_BATCH_SECONDS = 45.0   # gom đủ ~45 giây mới gửi 1 yêu cầu
+    _ONLINE_MAX_WAIT = 25.0        # chờ tối đa 25 giây cho đoạn đang gom
+
+    def _online_usable(self) -> bool:
+        cfg = self.online_config or {}
+        return bool(
+            cfg.get("enabled")
+            and cfg.get("api_key")
+            and cfg.get("mode", "auto") != "offline"
+            and time.monotonic() >= self._online_cooldown_until
+        )
+
+    def _buffer_seconds(self) -> float:
+        return sum(max(0.0, u.end - u.start) for u in self._buffer)
+
+    def _flush_buffer(self) -> None:
+        if not self._buffer:
+            return
+        buffered, self._buffer = self._buffer, []
+        try:
+            self._flush_buffer_inner(buffered)
+        finally:
+            self._accounted.update(id(u) for u in buffered)
+            with self._pending_lock:
+                self.pending = max(0, self.pending - len(buffered))
+
+    def _flush_buffer_inner(self, buffered) -> None:
+        cfg = self.online_config or {}
+        # Ghép các câu cùng người nói, chèn 0,25 giây lặng giữa các câu,
+        # đồng thời ghi lại mốc để quy đổi thời gian về bản ghi gốc.
+        import numpy as np
+
+        pieces = []
+        mapping = []  # (offset_trong_doan_ghep, do_dai, moc_goc, nguoi_noi)
+        offset = 0.0
+        silence = np.zeros(int(16000 * 0.25), dtype=np.float32)
+        for utterance in buffered:
+            duration = len(utterance.audio) / 16000.0
+            mapping.append((offset, duration, utterance.start,
+                            utterance.speaker))
+            pieces.append(utterance.audio)
+            pieces.append(silence)
+            offset += duration + 0.25
+        audio = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+        try:
+            self.on_status("🌐 Đang chép lời online miễn phí (Groq)...")
+            segments = online_ai.transcribe_groq(
+                audio,
+                api_key=cfg.get("api_key", ""),
+                model=cfg.get("stt_model", online_ai.DEFAULT_GROQ_STT_MODEL),
+                prompt=self._initial_prompt(),
+            )
+        except Exception as exc:
+            # Mất mạng / hết hạn mức free / lỗi khóa: nghỉ online một lúc
+            # rồi chép lại chính đoạn này bằng mô hình trên máy.
+            quota = getattr(exc, "quota_exhausted", False)
+            self._online_cooldown_until = time.monotonic() + (
+                3600 if quota else 300)
+            self.on_status(
+                "🏠 Online không dùng được, đã chuyển về chép lời "
+                f"offline trên máy ({exc})")
+            for utterance in buffered:
+                self._transcribe_local(utterance)
+            return
+        for seg in segments:
+            cleaned = clean_transcript(seg["text"])
+            if not cleaned:
+                continue
+            start, end, speaker = self._map_time(mapping, seg["start"],
+                                                 seg["end"])
+            confidence = None
+            if seg.get("avg_logprob") is not None:
+                confidence = math.exp(max(float(seg["avg_logprob"]), -5))
+            self._context.append(cleaned)
+            self.on_segment(Segment(
+                start=start, end=end,
+                speaker=speaker or self.speaker_provider(),
+                text=cleaned, confidence=confidence))
+        self.on_status("🌐 Đang nghe (online miễn phí, tự về offline khi mất mạng)...")
+
+    @staticmethod
+    def _map_time(mapping, start: float, end: float):
+        """Quy đổi mốc trong đoạn ghép về mốc gốc + người nói tương ứng."""
+        def convert(moment: float):
+            chosen = mapping[-1]
+            for offset, duration, origin, speaker in mapping:
+                if moment <= offset + duration + 0.25:
+                    chosen = (offset, duration, origin, speaker)
+                    break
+            offset, duration, origin, speaker = chosen
+            return origin + min(max(moment - offset, 0.0), duration), speaker
+
+        start_abs, speaker = convert(start)
+        end_abs, _ = convert(end)
+        return start_abs, max(end_abs, start_abs), speaker
+
+    def _transcribe_local(self, utterance: Utterance) -> None:
+        model = self.models.get(self.model_name, self.device, self.on_status)
+        segments, _info = model.transcribe(
+            utterance.audio,
+            language="vi",
+            beam_size=self.beam_size,
+            temperature=[0.0, 0.2, 0.4],
+            condition_on_previous_text=False,
+            repetition_penalty=1.1,
+            no_repeat_ngram_size=3,
+            initial_prompt=self._initial_prompt() or None,
+            vad_filter=False,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
+        )
+        texts: list[str] = []
+        confidences: list[float] = []
+        for seg in segments:
+            cleaned = clean_transcript(seg.text)
+            if cleaned:
+                texts.append(cleaned)
+                if seg.avg_logprob is not None:
+                    confidences.append(math.exp(max(seg.avg_logprob, -5)))
+        text = clean_transcript(" ".join(texts))
+        if text:
+            self._context.append(text)
+            self.on_segment(
+                Segment(
+                    start=utterance.start,
+                    end=utterance.end,
+                    speaker=utterance.speaker or self.speaker_provider(),
+                    text=text,
+                    confidence=(
+                        sum(confidences) / len(confidences)
+                        if confidences else None),
+                )
+            )
+
     def _worker(self) -> None:
         while True:
-            utterance = self._queue.get()
+            try:
+                utterance = self._queue.get(timeout=2.0)
+            except queue.Empty:
+                if (self._buffer
+                        and time.monotonic() - self._buffer_since
+                        >= self._ONLINE_MAX_WAIT):
+                    try:
+                        self._flush_buffer()
+                    except Exception as exc:
+                        self.on_error(f"Lỗi chuyển lời: {exc}")
+                continue
             try:
                 if utterance is None:
+                    self._flush_buffer()
                     return
-                self.on_status("Đang chuyển lời trực tiếp...")
-                model = self.models.get(
-                    self.model_name, self.device, self.on_status
-                )
-                segments, _info = model.transcribe(
-                    utterance.audio,
-                    language="vi",
-                    beam_size=self.beam_size,
-                    temperature=[0.0, 0.2, 0.4],
-                    # Câu ngắn độc lập: không điều kiện theo văn bản trước
-                    # (ngữ cảnh đã đưa qua initial_prompt) để tránh lặp/bịa
-                    # nội dung của câu trước sang câu sau.
-                    condition_on_previous_text=False,
-                    repetition_penalty=1.1,
-                    no_repeat_ngram_size=3,
-                    initial_prompt=self._initial_prompt() or None,
-                    vad_filter=False,
-                    no_speech_threshold=0.6,
-                    compression_ratio_threshold=2.4,
-                    log_prob_threshold=-1.0,
-                )
-                texts: list[str] = []
-                confidences: list[float] = []
-                for seg in segments:
-                    cleaned = clean_transcript(seg.text)
-                    if cleaned:
-                        texts.append(cleaned)
-                        if seg.avg_logprob is not None:
-                            confidences.append(math.exp(max(seg.avg_logprob, -5)))
-                text = clean_transcript(" ".join(texts))
-                if text:
-                    self._context.append(text)
-                    self.on_segment(
-                        Segment(
-                            start=utterance.start,
-                            end=utterance.end,
-                            speaker=utterance.speaker or self.speaker_provider(),
-                            text=text,
-                            confidence=(
-                                sum(confidences) / len(confidences)
-                                if confidences
-                                else None
-                            ),
-                        )
-                    )
-                self.on_status("Đang nghe...")
+                if utterance == "flush":
+                    self._flush_buffer()
+                    continue
+                if self._online_usable():
+                    if (self._buffer
+                            and utterance.speaker
+                            and self._buffer[0].speaker
+                            and utterance.speaker != self._buffer[0].speaker):
+                        self._flush_buffer()
+                    if not self._buffer:
+                        self._buffer_since = time.monotonic()
+                    self._buffer.append(utterance)
+                    if self._buffer_seconds() >= self._ONLINE_BATCH_SECONDS:
+                        self._flush_buffer()
+                    else:
+                        self.on_status(
+                            "🌐 Đang gom đoạn để chép online miễn phí...")
+                else:
+                    if self._buffer:
+                        self._flush_buffer()
+                    self.on_status("🏠 Đang chuyển lời offline trên máy...")
+                    self._transcribe_local(utterance)
+                    self.on_status("🏠 Đang nghe (offline)...")
             except Exception as exc:
                 self.on_error(f"Lỗi chuyển lời: {exc}")
             finally:
-                if utterance is not None:
-                    with self._pending_lock:
-                        self.pending = max(0, self.pending - 1)
+                # Câu gom online được trừ pending khi flush xong; câu
+                # offline trừ ngay tại đây.
+                if isinstance(utterance, Utterance):
+                    if id(utterance) in self._accounted:
+                        self._accounted.discard(id(utterance))
+                    elif utterance not in self._buffer:
+                        with self._pending_lock:
+                            self.pending = max(0, self.pending - 1)
                 self._queue.task_done()
-
 
 def transcribe_file(
     models: ModelManager,

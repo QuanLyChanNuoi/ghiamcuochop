@@ -1,0 +1,318 @@
+"""AI online MIỄN PHÍ qua Groq Free — tự chuyển đổi với offline.
+
+Nguyên tắc "chỉ dùng cái free":
+- Chỉ gọi Groq khi người dùng tự nhập khóa API miễn phí của mình và bật
+  cho phép gửi dữ liệu khi có mạng. Không nhập khóa thanh toán thì không
+  thể phát sinh phí; hết hạn mức miễn phí Groq trả lỗi 429 và app tự
+  quay về xử lý offline trên máy.
+- Có bộ đếm hạn mức trong ngày ngay trong app (thấp hơn hạn mức Free của
+  Groq) để chủ động chuyển offline trước khi chạm trần: chép lời tối đa
+  90 yêu cầu / 6.600 giây âm thanh mỗi ngày, viết lại tối đa 90 yêu cầu.
+- Âm thanh luôn được ghi xuống máy trước; online chỉ là đường tăng tốc,
+  lỗi mạng không làm mất nội dung cuộc họp.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import threading
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from datetime import date
+from typing import Callable, Optional
+
+import numpy as np
+
+from .local_ai import LocalAICancelled, build_chunk_prompt, chunk_transcript
+from .minutes import render_minutes_text
+from .models import Meeting
+from .settings import APP_HOME
+
+GROQ_BASE = "https://api.groq.com/openai/v1"
+DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo"
+DEFAULT_GROQ_CHAT_MODEL = "qwen/qwen3.8-27b"
+
+# Trần tự đặt thấp hơn hạn mức Groq Free (kiểm tra 12/2026: chép lời
+# 100 yêu cầu / 7.200 giây mỗi ngày; chat 100 yêu cầu / 200.000 token).
+DAILY_STT_REQUESTS = 90
+DAILY_STT_SECONDS = 6600
+DAILY_CHAT_REQUESTS = 90
+
+ProgressCallback = Callable[[int, int, str], None]
+
+
+class OnlineAIError(RuntimeError):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def quota_exhausted(self) -> bool:
+        return self.status == 429
+
+
+# ----------------------------------------------------------------------
+# Bộ đếm hạn mức miễn phí trong ngày
+# ----------------------------------------------------------------------
+
+def _usage_path() -> str:
+    return os.path.join(APP_HOME, "online_usage.json")
+
+
+def _load_usage() -> dict:
+    today = date.today().isoformat()
+    try:
+        with open(_usage_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+        if data.get("date") == today:
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"date": today, "stt_requests": 0, "stt_seconds": 0,
+            "chat_requests": 0}
+
+
+def _save_usage(data: dict) -> None:
+    try:
+        os.makedirs(APP_HOME, exist_ok=True)
+        tmp = _usage_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        os.replace(tmp, _usage_path())
+    except OSError:
+        pass
+
+
+def stt_quota_left(seconds: float = 0) -> bool:
+    usage = _load_usage()
+    return (
+        usage["stt_requests"] < DAILY_STT_REQUESTS
+        and usage["stt_seconds"] + seconds <= DAILY_STT_SECONDS
+    )
+
+
+def chat_quota_left() -> bool:
+    return _load_usage()["chat_requests"] < DAILY_CHAT_REQUESTS
+
+
+def usage_summary() -> str:
+    usage = _load_usage()
+    return (
+        f"Hôm nay đã dùng online miễn phí: chép lời "
+        f"{usage['stt_requests']}/{DAILY_STT_REQUESTS} yêu cầu "
+        f"({usage['stt_seconds'] / 60:.0f} phút), viết lại "
+        f"{usage['chat_requests']}/{DAILY_CHAT_REQUESTS} yêu cầu. "
+        "Hết hạn mức app tự chuyển offline, không phát sinh phí."
+    )
+
+
+def _record(kind: str, seconds: float = 0) -> None:
+    usage = _load_usage()
+    if kind == "stt":
+        usage["stt_requests"] += 1
+        usage["stt_seconds"] += int(seconds)
+    else:
+        usage["chat_requests"] += 1
+    _save_usage(usage)
+
+
+# ----------------------------------------------------------------------
+# Gọi Groq (OpenAI-compatible)
+# ----------------------------------------------------------------------
+
+def _open(request, timeout: float, opener=None):
+    open_fn = opener or urllib.request.urlopen
+    try:
+        return open_fn(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except Exception:
+            pass
+        if exc.code == 429:
+            raise OnlineAIError(
+                "Đã hết hạn mức miễn phí của Groq hôm nay, app chuyển "
+                "về xử lý offline trên máy.", status=429) from exc
+        if exc.code in (401, 403):
+            raise OnlineAIError(
+                "Khóa API Groq không hợp lệ. Kiểm tra lại khóa trong "
+                "Cài đặt (tạo khóa miễn phí tại console.groq.com/keys).",
+                status=exc.code) from exc
+        raise OnlineAIError(
+            f"Groq báo lỗi {exc.code}: {detail}", status=exc.code) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise OnlineAIError(
+            f"Không có kết nối tới Groq (mất mạng?): {exc}") from exc
+
+
+def check_groq(api_key: str, timeout: float = 8, opener=None) -> list[str]:
+    request = urllib.request.Request(
+        f"{GROQ_BASE}/models",
+        headers={"Authorization": f"Bearer {api_key.strip()}"},
+        method="GET",
+    )
+    with _open(request, timeout, opener) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return [str(item.get("id", "")) for item in data.get("data", [])]
+
+
+def wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
+    pcm = np.clip(audio, -1.0, 1.0)
+    pcm16 = (pcm * 32767).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(pcm16.tobytes())
+    return buffer.getvalue()
+
+
+def _multipart(fields: dict[str, str], filename: str,
+               file_bytes: bytes) -> tuple[bytes, str]:
+    boundary = f"----BienBanHop{uuid.uuid4().hex}"
+    body = io.BytesIO()
+    for name, value in fields.items():
+        body.write(f"--{boundary}\r\n".encode())
+        body.write(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.write(value.encode("utf-8") + b"\r\n")
+    body.write(f"--{boundary}\r\n".encode())
+    body.write(
+        (f'Content-Disposition: form-data; name="file"; '
+         f'filename="{filename}"\r\n').encode())
+    body.write(b"Content-Type: audio/wav\r\n\r\n")
+    body.write(file_bytes + b"\r\n")
+    body.write(f"--{boundary}--\r\n".encode())
+    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
+
+
+def transcribe_groq(
+    audio: np.ndarray,
+    api_key: str,
+    model: str = DEFAULT_GROQ_STT_MODEL,
+    prompt: str = "",
+    timeout: float = 60,
+    opener=None,
+) -> list[dict]:
+    """Chép lời một đoạn âm thanh; trả về các đoạn {start, end, text}."""
+    seconds = len(audio) / 16000.0
+    if not stt_quota_left(seconds):
+        raise OnlineAIError(
+            "Đã chạm trần tự đặt của gói miễn phí hôm nay, app chuyển "
+            "về chép lời offline.", status=429)
+    fields = {
+        "model": model,
+        "language": "vi",
+        "response_format": "verbose_json",
+        "temperature": "0",
+    }
+    if prompt:
+        fields["prompt"] = prompt[-400:]
+    body, content_type = _multipart(fields, "doan-hop.wav", wav_bytes(audio))
+    request = urllib.request.Request(
+        f"{GROQ_BASE}/audio/transcriptions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": content_type,
+        },
+        method="POST",
+    )
+    with _open(request, timeout, opener) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    _record("stt", seconds)
+    segments = []
+    for seg in data.get("segments") or []:
+        text = str(seg.get("text", "")).strip()
+        if text:
+            segments.append({
+                "start": float(seg.get("start", 0)),
+                "end": float(seg.get("end", 0)),
+                "text": text,
+                "avg_logprob": seg.get("avg_logprob"),
+            })
+    if not segments and str(data.get("text", "")).strip():
+        segments.append({"start": 0.0, "end": seconds,
+                         "text": str(data["text"]).strip(),
+                         "avg_logprob": None})
+    return segments
+
+
+def chat_groq(
+    prompt: str,
+    api_key: str,
+    model: str = DEFAULT_GROQ_CHAT_MODEL,
+    timeout: float = 120,
+    opener=None,
+) -> str:
+    if not chat_quota_left():
+        raise OnlineAIError(
+            "Đã chạm trần tự đặt của gói miễn phí hôm nay.", status=429)
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_tokens": 2000,
+    }
+    request = urllib.request.Request(
+        f"{GROQ_BASE}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with _open(request, timeout, opener) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    _record("chat")
+    try:
+        text = str(data["choices"][0]["message"]["content"]).strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        raise OnlineAIError("Groq không trả về nội dung.") from exc
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if not text:
+        raise OnlineAIError("Groq trả về nội dung trống.")
+    return text
+
+
+def rewrite_minutes_groq(
+    meeting: Meeting,
+    organization: str = "",
+    place: str = "TP. Hồ Chí Minh",
+    api_key: str = "",
+    model: str = DEFAULT_GROQ_CHAT_MODEL,
+    progress: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
+    opener=None,
+) -> str:
+    """Viết lại biên bản bằng Groq Free, chia đoạn như bản offline."""
+    if not api_key.strip():
+        raise OnlineAIError(
+            "Chưa nhập khóa API Groq miễn phí trong Cài đặt "
+            "(tạo tại console.groq.com/keys).")
+    if not meeting.speech_segments:
+        raise OnlineAIError("Chưa có nội dung phát biểu để viết biên bản.")
+    chunks = chunk_transcript(meeting)
+    rewritten: list[str] = []
+    for index, chunk in enumerate(chunks, 1):
+        if cancel is not None and cancel.is_set():
+            raise LocalAICancelled("Đã hủy viết lại biên bản.")
+        if progress is not None:
+            progress(index - 1, len(chunks),
+                     f"Đang viết lại đoạn {index}/{len(chunks)} "
+                     "bằng Groq miễn phí (online)...")
+        prompt = build_chunk_prompt(meeting, chunk, index, len(chunks))
+        rewritten.append(chat_groq(prompt, api_key, model, opener=opener))
+        if progress is not None:
+            progress(index, len(chunks),
+                     f"Đã viết xong đoạn {index}/{len(chunks)}.")
+    return render_minutes_text(
+        meeting, organization=organization, place=place,
+        discussion_override="\n\n".join(rewritten))

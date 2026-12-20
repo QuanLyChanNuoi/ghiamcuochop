@@ -35,12 +35,15 @@ lại bằng AI tùy chọn, mặc định tắt).
 - **Xuất Word đúng thể thức hành chính** (quốc hiệu, tiêu ngữ, bảng phân
   công, chữ ký thư ký/chủ trì), TXT, Markdown, phụ đề SRT, JSON, CSV việc
   cần làm.
-- **Viết lại biên bản bằng AI cục bộ offline** qua Ollama + Qwen3-4B
-  (mặc định, tối ưu cho máy CPU yếu): cài Ollama tại ollama.com/download,
-  vào Cài đặt bấm **Tải mô hình AI cục bộ** một lần (khoảng 2,5 GB), sau
-  đó bấm **✨ Viết lại bằng AI** sau khi dừng ghi âm — dữ liệu không rời
-  khỏi máy. Gemini vẫn là lựa chọn thay thế bằng khóa API của người dùng;
-  chỉ gửi dữ liệu khi chủ động bấm nút và xác nhận.
+- **Lai online/offline tự chuyển đổi, chỉ dùng gói miễn phí**: có Wi-Fi
+  thì chép lời và viết lại bằng **Groq Free** (Whisper Large v3 Turbo +
+  Qwen) cho nhanh, nhẹ máy; mất mạng hoặc hết hạn mức miễn phí thì tự
+  quay về **offline trên máy** (Whisper + Ollama Qwen3-4B), không mất câu
+  nào và không phát sinh phí. Bật trong Cài đặt bằng khóa Groq miễn phí
+  tự tạo tại console.groq.com/keys (không cần thẻ thanh toán); mặc định
+  tắt, cuộc họp nhạy cảm nên để tắt. App tự đếm hạn mức miễn phí trong
+  ngày và chuyển offline trước khi chạm trần. Gemini vẫn là lựa chọn
+  thay thế bằng khóa API của người dùng.
 - Giao diện sáng/tối, phím tắt, tự kiểm tra và cài đặt cập nhật từ GitHub
   Releases (bắt buộc đối chiếu SHA-256 trước khi cài).
 
@@ -100,6 +103,7 @@ iscc troly_bien_ban_hop.iss
 | `bienbanhop/minutes.py` | Máy biên bản: phân loại quyết định/việc/vấn đề, bóc tách người + hạn, kết xuất biên bản |
 | `bienbanhop/storage.py` | Thư viện SQLite, tự lưu từng câu, khôi phục phiên ghi dở |
 | `bienbanhop/exporter.py` | Xuất Word hành chính, TXT/Markdown/SRT/JSON/CSV |
+| `bienbanhop/online_ai.py` | AI online miễn phí Groq Free (chép lời + viết lại), đếm hạn mức, tự về offline |
 | `bienbanhop/local_ai.py` | Viết lại biên bản bằng AI cục bộ offline (Ollama + Qwen3-4B, chia đoạn cho máy yếu) |
 | `bienbanhop/ai_summary.py` | Viết lại biên bản bằng Gemini (tùy chọn thay thế) |
 | `bienbanhop/updater.py` | Cập nhật tự động có kiểm tra SHA-256 |

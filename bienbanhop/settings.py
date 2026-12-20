@@ -40,12 +40,21 @@ class Settings:
     # Viết lại biên bản bằng AI. Mặc định dùng AI cục bộ qua Ollama
     # (Qwen3-4B, chạy offline, tối ưu cho máy CPU yếu); Gemini là lựa chọn
     # thay thế cần mạng và khóa API riêng, mặc định tắt.
-    ai_provider: str = "local"  # local | gemini
+    ai_provider: str = "auto"  # auto | local | groq | gemini
     local_model: str = "qwen3:4b"
     ollama_host: str = "http://127.0.0.1:11434"
     ai_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    # AI online MIỄN PHÍ (Groq Free) + tự chuyển đổi offline. Mặc định
+    # tắt: chỉ khi người dùng tự nhập khóa miễn phí và bật cho phép thì
+    # âm thanh/nội dung mới được gửi ra ngoài khi có mạng. Hết hạn mức
+    # miễn phí hoặc mất mạng, app tự quay về xử lý trên máy.
+    online_enabled: bool = False
+    groq_api_key: str = ""
+    groq_stt_model: str = "whisper-large-v3-turbo"
+    groq_chat_model: str = "qwen/qwen3.8-27b"
+    stt_mode: str = "auto"  # auto | offline | online
 
     @property
     def beam_size(self) -> int:

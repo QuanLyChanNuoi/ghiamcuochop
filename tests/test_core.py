@@ -281,3 +281,100 @@ class TestLocalAI(unittest.TestCase):
 
         with self.assertRaises(LocalAIError):
             rewrite_minutes_local(sample_meeting(), opener=fake_opener)
+
+
+class TestOnlineAI(unittest.TestCase):
+    def setUp(self):
+        import tempfile as _tf
+
+        from bienbanhop import online_ai
+
+        self._tmp = _tf.TemporaryDirectory()
+        self._old_home = online_ai.APP_HOME
+        online_ai.APP_HOME = self._tmp.name
+
+    def tearDown(self):
+        from bienbanhop import online_ai
+
+        online_ai.APP_HOME = self._old_home
+        self._tmp.cleanup()
+
+    def test_transcribe_groq_and_quota(self):
+        import json as _json
+
+        import numpy as _np
+
+        from bienbanhop import online_ai
+
+        def fake_opener(request, timeout=None):
+            self.assertIn("/audio/transcriptions", request.full_url)
+            body = _json.dumps({"segments": [
+                {"start": 0.0, "end": 2.0, "text": " Tổng đàn tăng.",
+                 "avg_logprob": -0.2},
+            ]}).encode()
+            return _FakeResponse([body])
+
+        audio = _np.zeros(16000 * 3, dtype=_np.float32)
+        segments = online_ai.transcribe_groq(
+            audio, "gsk_test", opener=fake_opener)
+        self.assertEqual(segments[0]["text"], "Tổng đàn tăng.")
+        self.assertIn("1/90", online_ai.usage_summary())
+
+    def test_chat_groq_strips_think(self):
+        import json as _json
+
+        from bienbanhop import online_ai
+
+        def fake_opener(request, timeout=None):
+            body = _json.dumps({"choices": [{"message": {
+                "content": "<think>nghĩ</think>- A: Nội dung."}}]}).encode()
+            return _FakeResponse([body])
+
+        text = online_ai.chat_groq("prompt", "gsk_test", opener=fake_opener)
+        self.assertEqual(text, "- A: Nội dung.")
+
+    def test_map_time_and_online_fallback(self):
+        import numpy as _np
+
+        from bienbanhop import online_ai
+        from bienbanhop.audio import Utterance
+        from bienbanhop.transcriber import StreamingTranscriber
+
+        mapping = [(0.0, 10.0, 100.0, "A"), (10.25, 10.0, 130.0, "B")]
+        start, end, speaker = StreamingTranscriber._map_time(
+            mapping, 12.0, 15.0)
+        self.assertEqual(speaker, "B")
+        self.assertAlmostEqual(start, 131.75)
+        self.assertAlmostEqual(end, 134.75)
+
+        # Online lỗi -> tự chép offline từng câu, không mất nội dung.
+        emitted = []
+        transcriber = StreamingTranscriber(
+            models=None,
+            on_segment=emitted.append,
+            on_status=lambda _t: None,
+            on_error=lambda _t: None,
+            speaker_provider=lambda: "A",
+        )
+        transcriber.configure(
+            "small", "cpu", 3, "",
+            online_config={"enabled": True, "api_key": "gsk_x",
+                           "mode": "auto", "stt_model": "whisper-large-v3-turbo"})
+        transcriber._transcribe_local = lambda u: emitted.append(u)
+        original = online_ai.transcribe_groq
+
+        def boom(*args, **kwargs):
+            raise online_ai.OnlineAIError("mất mạng")
+
+        online_ai.transcribe_groq = boom
+        try:
+            utterance = Utterance(
+                0.0, 5.0, _np.zeros(16000 * 5, dtype=_np.float32), "A")
+            transcriber._buffer = [utterance]
+            transcriber.pending = 1
+            transcriber._flush_buffer()
+        finally:
+            online_ai.transcribe_groq = original
+        self.assertEqual(emitted, [utterance])
+        self.assertEqual(transcriber.pending, 0)
+        self.assertGreater(transcriber._online_cooldown_until, 0)
