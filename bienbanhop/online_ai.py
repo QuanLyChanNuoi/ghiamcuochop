@@ -150,9 +150,10 @@ def _open(request, timeout: float, opener=None):
             f"Không có kết nối tới Groq (mất mạng?): {exc}") from exc
 
 
-def check_groq(api_key: str, timeout: float = 8, opener=None) -> list[str]:
+def check_groq(api_key: str, timeout: float = 8, opener=None,
+               base_url: str = GROQ_BASE) -> list[str]:
     request = urllib.request.Request(
-        f"{GROQ_BASE}/models",
+        f"{base_url.rstrip('/')}/models",
         headers={"Authorization": f"Bearer {api_key.strip()}"},
         method="GET",
     )
@@ -199,6 +200,7 @@ def transcribe_groq(
     prompt: str = "",
     timeout: float = 60,
     opener=None,
+    base_url: str = GROQ_BASE,
 ) -> list[dict]:
     """Chép lời một đoạn âm thanh; trả về các đoạn {start, end, text}."""
     seconds = len(audio) / 16000.0
@@ -216,7 +218,7 @@ def transcribe_groq(
         fields["prompt"] = prompt[-400:]
     body, content_type = _multipart(fields, "doan-hop.wav", wav_bytes(audio))
     request = urllib.request.Request(
-        f"{GROQ_BASE}/audio/transcriptions",
+        f"{base_url.rstrip('/')}/audio/transcriptions",
         data=body,
         headers={
             "Authorization": f"Bearer {api_key.strip()}",
@@ -250,6 +252,7 @@ def chat_groq(
     model: str = DEFAULT_GROQ_CHAT_MODEL,
     timeout: float = 120,
     opener=None,
+    base_url: str = GROQ_BASE,
 ) -> str:
     if not chat_quota_left():
         raise OnlineAIError(
@@ -261,7 +264,7 @@ def chat_groq(
         "max_tokens": 2000,
     }
     request = urllib.request.Request(
-        f"{GROQ_BASE}/chat/completions",
+        f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key.strip()}",
@@ -291,6 +294,7 @@ def rewrite_minutes_groq(
     progress: Optional[ProgressCallback] = None,
     cancel: Optional[threading.Event] = None,
     opener=None,
+    base_url: str = GROQ_BASE,
 ) -> str:
     """Viết lại biên bản bằng Groq Free, chia đoạn như bản offline."""
     if not api_key.strip():
@@ -309,7 +313,8 @@ def rewrite_minutes_groq(
                      f"Đang viết lại đoạn {index}/{len(chunks)} "
                      "bằng Groq miễn phí (online)...")
         prompt = build_chunk_prompt(meeting, chunk, index, len(chunks))
-        rewritten.append(chat_groq(prompt, api_key, model, opener=opener))
+        rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
+                                   base_url=base_url))
         if progress is not None:
             progress(index, len(chunks),
                      f"Đã viết xong đoạn {index}/{len(chunks)}.")

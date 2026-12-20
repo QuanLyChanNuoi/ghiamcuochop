@@ -1,0 +1,9 @@
+name = "tro-ly-bien-ban-hop"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Hai secret đặt trên Cloudflare (KHÔNG ghi vào file này):
+#   GROQ_API_KEY  - khóa Groq miễn phí của chủ máy chủ
+#   APP_TOKEN     - mã truy cập chung phát cho người dùng app
+# Đặt bằng: wrangler secret put GROQ_API_KEY
+#           wrangler secret put APP_TOKEN

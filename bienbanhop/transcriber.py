@@ -183,7 +183,7 @@ class StreamingTranscriber:
         cfg = self.online_config or {}
         return bool(
             cfg.get("enabled")
-            and cfg.get("api_key")
+            and (cfg.get("api_key") or cfg.get("proxy_url"))
             and cfg.get("mode", "auto") != "offline"
             and time.monotonic() >= self._online_cooldown_until
         )
@@ -224,9 +224,11 @@ class StreamingTranscriber:
             self.on_status("🌐 Đang chép lời online miễn phí (Groq)...")
             segments = online_ai.transcribe_groq(
                 audio,
-                api_key=cfg.get("api_key", ""),
+                api_key=cfg.get("proxy_token") or cfg.get("api_key", ""),
                 model=cfg.get("stt_model", online_ai.DEFAULT_GROQ_STT_MODEL),
                 prompt=self._initial_prompt(),
+                base_url=(cfg.get("proxy_url", "").rstrip("/") + "/v1"
+                          if cfg.get("proxy_url") else online_ai.GROQ_BASE),
             )
         except Exception as exc:
             # Mất mạng / hết hạn mức free / lỗi khóa: nghỉ online một lúc

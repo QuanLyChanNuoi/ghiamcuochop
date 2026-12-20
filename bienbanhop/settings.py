@@ -55,6 +55,10 @@ class Settings:
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_chat_model: str = "qwen/qwen3.8-27b"
     stt_mode: str = "auto"  # auto | offline | online
+    # Máy chủ trung gian dùng chung (Cloudflare Worker): khóa Groq nằm
+    # trên máy chủ, người dùng chỉ nhập địa chỉ + mã truy cập chung.
+    proxy_url: str = ""
+    proxy_token: str = ""
 
     @property
     def beam_size(self) -> int:

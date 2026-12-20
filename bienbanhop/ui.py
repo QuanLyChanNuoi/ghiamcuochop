@@ -869,6 +869,8 @@ class MeetingApp:
                 "api_key": self.settings.groq_api_key,
                 "mode": self.settings.stt_mode,
                 "stt_model": self.settings.groq_stt_model,
+                "proxy_url": self.settings.proxy_url,
+                "proxy_token": self.settings.proxy_token,
             })
         try:
             self.recorder.start(audio_path, self._mic_index())
@@ -1350,7 +1352,8 @@ class MeetingApp:
     def _rewrite_auto(self) -> None:
         """Tự động: có mạng + khóa Groq free thì online, lỗi về offline."""
         online_ready = bool(
-            self.settings.online_enabled and self.settings.groq_api_key)
+            self.settings.online_enabled
+            and (self.settings.groq_api_key or self.settings.proxy_url))
         self._run_rewrite_worker(
             online_first=online_ready, fallback_local=True)
 
@@ -1378,9 +1381,13 @@ class MeetingApp:
                             meeting,
                             organization=settings.organization,
                             place=settings.place,
-                            api_key=settings.groq_api_key,
+                            api_key=(settings.proxy_token
+                                     or settings.groq_api_key),
                             model=settings.groq_chat_model,
-                            progress=progress, cancel=cancel)
+                            progress=progress, cancel=cancel,
+                            base_url=(settings.proxy_url.rstrip("/") + "/v1"
+                                      if settings.proxy_url
+                                      else online_ai.GROQ_BASE))
                         self.events.put(("ai_done", text))
                         return
                     except local_ai.LocalAICancelled:
@@ -1615,6 +1622,9 @@ class MeetingApp:
     # Cài đặt
     # ------------------------------------------------------------------
     def _check_groq(self, api_key: str) -> None:
+        proxy_url = self.settings.proxy_url
+        if proxy_url:
+            api_key = self.settings.proxy_token
         if not api_key:
             self.events.put((
                 "groq_status",
@@ -1625,7 +1635,10 @@ class MeetingApp:
 
         def worker() -> None:
             try:
-                models = online_ai.check_groq(api_key)
+                models = online_ai.check_groq(
+                    api_key,
+                    base_url=(proxy_url.rstrip('/') + '/v1'
+                              if proxy_url else online_ai.GROQ_BASE))
             except Exception as exc:
                 self.events.put(("groq_status", str(exc)))
                 return
@@ -1794,9 +1807,17 @@ class MeetingApp:
             wraplength=560, justify="left",
         ).grid(row=18, column=0, sticky="w")
         label(19, "Khóa API Groq miễn phí")
-        groq_key_entry = entry(28, self.settings.groq_api_key,
+        groq_key_entry = entry(20, self.settings.groq_api_key,
                                "Dán khóa gsk_... của bạn", show="•")
-        label(21, "Chép lời khi ghi âm")
+        label(21, "Hoặc máy chủ trung gian dùng chung (không cần khóa riêng)")
+        proxy_url_entry = entry(
+            22, self.settings.proxy_url,
+            "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
+        label(23, "Mã truy cập chung của máy chủ")
+        proxy_token_entry = entry(24, self.settings.proxy_token,
+                                  "Mã do người quản trị máy chủ cấp",
+                                  show="•")
+        label(25, "Chép lời khi ghi âm")
         stt_labels = {
             "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
             "offline": "Luôn offline trên máy (riêng tư nhất)",
@@ -1807,9 +1828,9 @@ class MeetingApp:
         ctk.CTkOptionMenu(
             body, values=list(stt_labels.values()),
             variable=stt_var, font=_font(12),
-        ).grid(row=22, column=0, sticky="ew")
+        ).grid(row=26, column=0, sticky="ew")
         groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
-        groq_buttons.grid(row=23, column=0, sticky="ew", pady=(8, 2))
+        groq_buttons.grid(row=27, column=0, sticky="ew", pady=(8, 2))
         ctk.CTkButton(
             groq_buttons, text="Kiểm tra khóa Groq", width=180,
             fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
@@ -1820,36 +1841,36 @@ class MeetingApp:
             text_color=("gray40", "gray65"),
             wraplength=560, justify="left",
         )
-        self.groq_status_label.grid(row=24, column=0, sticky="w")
+        self.groq_status_label.grid(row=28, column=0, sticky="w")
 
         ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
         ctk.CTkSwitch(
             body, text="Bật Gemini (chỉ khi chọn Gemini ở trên) - tùy chọn",
             variable=ai_var, font=_font(12, bold=True),
-        ).grid(row=25, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=29, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
                  "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
             font=_font(11), text_color=("gray40", "gray65"),
             wraplength=560, justify="left",
-        ).grid(row=26, column=0, sticky="w")
-        label(27, "Khóa API Gemini")
-        key_entry = entry(20, self.settings.gemini_api_key,
+        ).grid(row=30, column=0, sticky="w")
+        label(31, "Khóa API Gemini")
+        key_entry = entry(32, self.settings.gemini_api_key,
                           "Dán khóa API của bạn", show="•")
-        label(29, "Mô hình Gemini")
-        model_entry = entry(30, self.settings.gemini_model)
+        label(33, "Mô hình Gemini")
+        model_entry = entry(34, self.settings.gemini_model)
 
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=31, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=35, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=("gray40", "gray65"),
             justify="left",
-        ).grid(row=32, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=36, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()
@@ -1862,6 +1883,8 @@ class MeetingApp:
                  if value == provider_var.get()), "auto")
             self.settings.online_enabled = bool(online_var.get())
             self.settings.groq_api_key = groq_key_entry.get().strip()
+            self.settings.proxy_url = proxy_url_entry.get().strip()
+            self.settings.proxy_token = proxy_token_entry.get().strip()
             self.settings.stt_mode = next(
                 (key for key, value in stt_labels.items()
                  if value == stt_var.get()), "auto")
