@@ -191,11 +191,8 @@ def _open(request, timeout: float, opener=None):
                     "Cloudflare không (không gửi mã qua chat).",
                     status=exc.code) from exc
             raise OnlineAIError(
-                "Khóa API Groq không hợp lệ. Nếu dùng máy chủ chung, "
-                "khóa Groq trên Cloudflare có thể đã bị xóa/thay: tạo "
-                "khóa mới tại console.groq.com/keys và cập nhật secret "
-                "GROQ_API_KEY. Nếu dùng khóa riêng, kiểm tra khóa "
-                "trong Cài đặt.",
+                f"Kết nối online bị từ chối (HTTP {exc.code}): "
+                f"{detail[:160]}",
                 status=exc.code) from exc
         raise OnlineAIError(
             f"Groq báo lỗi {exc.code}: {detail}", status=exc.code) from exc
