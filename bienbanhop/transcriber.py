@@ -148,11 +148,13 @@ class ModelManager:
             compute = "float16" if device == "cuda" else "int8"
             kwargs = {}
             if device == "cpu":
-                # inter_threads=1: một câu tại một thời điểm, dành toàn
+                # num_workers=1: một câu tại một thời điểm, dành toàn
                 # bộ luồng cho câu đó thay vì chạy song song nhiều câu
-                # gây tranh CPU/RAM trên máy yếu.
+                # gây tranh CPU/RAM trên máy yếu. (faster-whisper tự
+                # đổi num_workers thành inter_threads của ctranslate2;
+                # truyền thẳng inter_threads sẽ bị trùng tham số.)
                 kwargs = {"cpu_threads": cpu_threads_for(),
-                          "inter_threads": 1}
+                          "num_workers": 1}
             try:
                 model = WhisperModel(model_name, device=device,
                                      compute_type=compute, **kwargs)
@@ -163,7 +165,7 @@ class ModelManager:
                     on_status("Không dùng được GPU, chuyển sang CPU...")
                 model = WhisperModel(
                     model_name, device="cpu", compute_type="int8",
-                    cpu_threads=cpu_threads_for(), inter_threads=1)
+                    cpu_threads=cpu_threads_for(), num_workers=1)
                 key = (model_name, "cpu")
             self._model = model
             self._key = key

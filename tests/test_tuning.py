@@ -74,3 +74,16 @@ class TestSettingsDefault(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelKwargsTests(unittest.TestCase):
+    def test_no_inter_threads_kwarg(self):
+        # faster-whisper tự map num_workers -> inter_threads; truyền
+        # thẳng inter_threads gây lỗi "multiple values for keyword
+        # argument 'inter_threads'" trên máy người dùng (v1.0.28).
+        import pathlib
+        source = pathlib.Path("bienbanhop/transcriber.py").read_text(
+            encoding="utf-8")
+        self.assertNotIn('"inter_threads":', source)
+        self.assertNotIn("inter_threads=", source)
+        self.assertIn('"num_workers": 1', source)
