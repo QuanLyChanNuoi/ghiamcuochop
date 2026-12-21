@@ -318,7 +318,7 @@ class TestOnlineAI(unittest.TestCase):
         segments = online_ai.transcribe_groq(
             audio, "gsk_test", opener=fake_opener)
         self.assertEqual(segments[0]["text"], "Tổng đàn tăng.")
-        self.assertIn("1/90", online_ai.usage_summary())
+        self.assertIn("1/600", online_ai.usage_summary())
 
     def test_chat_groq_strips_think(self):
         import json as _json
