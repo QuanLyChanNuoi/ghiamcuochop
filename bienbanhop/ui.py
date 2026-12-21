@@ -225,11 +225,13 @@ class MeetingApp:
             text=f"{COPYRIGHT_LINE}  ·  {AUTHOR_LINE}",
             font=_font(11), text_color=MUTED,
         ).pack(anchor="w", pady=(1, 0))
-        ctk.CTkLabel(
+        self.mode_badge = ctk.CTkLabel(
             header, text="  ● XỬ LÝ CỤC BỘ  ",
             font=_font(11, bold=True), text_color=GREEN,
             fg_color=ACCENT_SOFT, corner_radius=10,
-        ).pack(side="right", padx=(12, 0), pady=(6, 0))
+        )
+        self.mode_badge.pack(side="right", padx=(12, 0), pady=(6, 0))
+        self._refresh_mode_badge()
         self.theme_button = ctk.CTkButton(
             header, text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
             width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
@@ -286,45 +288,72 @@ class MeetingApp:
                      text_color=MUTED).grid(
             row=0, column=0, sticky="w", pady=(0, 6))
 
-        self.title_entry = self._form_entry(info, 1, "Tên cuộc họp")
+        def field_label(row, text):
+            ctk.CTkLabel(info, text=text, font=_font(11, bold=True),
+                         text_color=MUTED).grid(
+                row=row, column=0, sticky="w", pady=(4, 2))
+
+        field_label(1, "Tên cuộc họp")
+        self.title_entry = self._form_entry(
+            info, 2, "Ví dụ: Họp giao ban tháng 12/2026")
+        field_label(3, "Mẫu biên bản")
         template_labels = [TEMPLATES[k]["label"] for k in TEMPLATES]
         self.template_menu = ctk.CTkOptionMenu(info, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
              values=template_labels, command=self._on_template_changed)
-        self.template_menu.grid(row=2, column=0, sticky="ew", pady=(0, 6))
-        self.location_entry = self._form_entry(info, 3, "Địa điểm họp")
-        self.chair_entry = self._form_entry(info, 4, "Chủ trì (họ tên, chức vụ)")
-        self.secretary_entry = self._form_entry(info, 5, "Thư ký (họ tên)")
+        self.template_menu.grid(row=4, column=0, sticky="ew", pady=(0, 6))
+        field_label(5, "Địa điểm họp")
+        self.location_entry = self._form_entry(
+            info, 6, "Ví dụ: Phòng họp Chi cục")
+        field_label(7, "Chủ trì cuộc họp")
+        self.chair_entry = self._form_entry(
+            info, 8, "Họ tên, chức vụ người chủ trì")
+        field_label(9, "Thư ký cuộc họp")
+        self.secretary_entry = self._form_entry(
+            info, 10, "Họ tên người ghi biên bản")
 
-        ctk.CTkLabel(info, text="Thành phần tham dự", font=_font(12, bold=True)).grid(
-            row=6, column=0, sticky="w", pady=(6, 4))
+        ctk.CTkLabel(info, text="Thành phần tham dự (thêm từng người/đơn vị)",
+                     font=_font(12, bold=True)).grid(
+            row=11, column=0, sticky="w", pady=(6, 4))
         add_row = ctk.CTkFrame(info, fg_color="transparent")
-        add_row.grid(row=7, column=0, sticky="ew")
+        add_row.grid(row=12, column=0, sticky="ew")
         add_row.grid_columnconfigure(0, weight=1)
         self.participant_entry = ctk.CTkEntry(add_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="Họ tên / đơn vị, Enter để thêm")
+             placeholder_text="Ví dụ: Nguyễn Văn A - Phòng QLCN")
         self.participant_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.participant_entry.bind("<Return>", lambda _e: self.add_participant())
         ctk.CTkButton(add_row, text="Thêm", width=58,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_participant).grid(row=0, column=1)
         self.participants_frame = ctk.CTkFrame(info, fg_color="transparent")
-        self.participants_frame.grid(row=8, column=0, sticky="ew", pady=(6, 0))
+        self.participants_frame.grid(row=13, column=0, sticky="ew", pady=(6, 0))
 
-        ctk.CTkLabel(info, text="Chương trình / nội dung họp",
+        ctk.CTkLabel(info, text="Chương trình / nội dung họp (thêm từng mục)",
                      font=_font(12, bold=True)).grid(
-            row=9, column=0, sticky="w", pady=(8, 4))
+            row=14, column=0, sticky="w", pady=(8, 4))
         agenda_row = ctk.CTkFrame(info, fg_color="transparent")
-        agenda_row.grid(row=10, column=0, sticky="ew")
+        agenda_row.grid(row=15, column=0, sticky="ew")
         agenda_row.grid_columnconfigure(0, weight=1)
         self.agenda_entry = ctk.CTkEntry(agenda_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="Nội dung chương trình, Enter để thêm")
+             placeholder_text="Ví dụ: Báo cáo tổng đàn quý IV")
         self.agenda_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.agenda_entry.bind("<Return>", lambda _e: self.add_agenda())
         ctk.CTkButton(agenda_row, text="Thêm", width=58,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_agenda).grid(row=0, column=1)
         self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
-        self.agenda_frame.grid(row=11, column=0, sticky="ew", pady=(6, 0))
+        self.agenda_frame.grid(row=16, column=0, sticky="ew", pady=(6, 0))
+
+    def _refresh_mode_badge(self) -> None:
+        """Huy hiệu góc trên: cho biết chép lời/viết lại đang đi đường nào."""
+        online_ready = bool(
+            self.settings.online_enabled
+            and (self.settings.groq_api_key or self.settings.proxy_url))
+        if online_ready:
+            self.mode_badge.configure(
+                text="  🌐 ONLINE MIỄN PHÍ · lỗi tự về offline  ")
+        else:
+            self.mode_badge.configure(
+                text="  🏠 XỬ LÝ CỤC BỘ (offline)  ")
 
     def _form_entry(self, parent, row, placeholder):
         entry = ctk.CTkEntry(parent, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder)
@@ -1911,7 +1940,10 @@ class MeetingApp:
         ).grid(row=11, column=0, sticky="ew")
         ctk.CTkLabel(
             body,
-            text="AI cục bộ chạy ngay trên máy này, không gửi dữ liệu ra "
+            text="Chế độ Tự động là lai cả hai: có Wi-Fi thì viết lại "
+                 "bằng AI online miễn phí cho nhanh, mất mạng/hết hạn mức "
+                 "thì tự chuyển về AI cục bộ offline trên máy, không mất "
+                 "nội dung. AI cục bộ chạy ngay trên máy này, không gửi dữ liệu ra "
                  "ngoài. Cần cài Ollama (ollama.com/download) và tải mô hình "
                  "một lần khoảng 2,5 GB; sau đó dùng offline hoàn toàn, "
                  "phù hợp máy CPU yếu.",
