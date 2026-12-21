@@ -18,6 +18,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.error
 import ssl
 import urllib.request
@@ -340,7 +341,7 @@ def rewrite_minutes_groq(
             "(tạo tại console.groq.com/keys).")
     if not meeting.speech_segments:
         raise OnlineAIError("Chưa có nội dung phát biểu để viết biên bản.")
-    chunks = chunk_transcript(meeting)
+    chunks = chunk_transcript(meeting, max_words=1500)  # online: đoạn lớn, ít yêu cầu
     rewritten: list[str] = []
     for index, chunk in enumerate(chunks, 1):
         if cancel is not None and cancel.is_set():
@@ -350,8 +351,23 @@ def rewrite_minutes_groq(
                      f"Đang viết lại đoạn {index}/{len(chunks)} "
                      "bằng Groq miễn phí (online)...")
         prompt = build_chunk_prompt(meeting, chunk, index, len(chunks))
-        rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
-                                   base_url=base_url))
+        try:
+            rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
+                                       base_url=base_url))
+        except OnlineAIError as exc:
+            if exc.status != 429 or "trần tự đặt" in str(exc):
+                raise
+            # Chạm trần token/phút: chờ một nhịp rồi thử lại một lần.
+            if progress is not None:
+                progress(index - 1, len(chunks),
+                         "Chạm hạn mức phút của gói miễn phí, "
+                         "chờ 20 giây rồi viết tiếp...")
+            for _ in range(20):
+                if cancel is not None and cancel.is_set():
+                    raise LocalAICancelled("Đã hủy viết lại biên bản.")
+                time.sleep(1)
+            rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
+                                       base_url=base_url))
         if progress is not None:
             progress(index, len(chunks),
                      f"Đã viết xong đoạn {index}/{len(chunks)}.")
