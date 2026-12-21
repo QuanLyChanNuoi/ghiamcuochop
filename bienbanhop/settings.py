@@ -37,6 +37,10 @@ class Settings:
     default_secretary: str = ""
     glossary: str = DEFAULT_GLOSSARY
     auto_check_update: bool = True
+    # Sau khi dừng ghi, tự chép lại toàn bộ WAV ở beam 5 để thay bản
+    # realtime (giữ tên người nói theo mốc thời gian). Tắt được trong
+    # Cài đặt; hủy giữa chừng thì giữ nguyên bản realtime.
+    auto_final_transcribe: bool = True
     # Viết lại biên bản bằng AI. Mặc định dùng AI cục bộ qua Ollama
     # (Qwen3-4B, chạy offline, tối ưu cho máy CPU yếu); Gemini là lựa chọn
     # thay thế cần mạng và khóa API riêng, mặc định tắt.

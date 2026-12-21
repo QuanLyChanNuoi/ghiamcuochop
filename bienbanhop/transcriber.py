@@ -10,6 +10,7 @@ trước nên online chỉ là đường tăng tốc.
 from __future__ import annotations
 
 import math
+import os
 import queue
 import re
 import threading
@@ -62,6 +63,68 @@ def clean_transcript(text: str) -> str:
     return text
 
 
+def cpu_threads_for(cpu_count: int | None = None) -> int:
+    """Số luồng CPU cho CTranslate2 trên máy yếu.
+
+    Dùng gần hết nhân logic nhưng chừa 1 nhân cho ghi âm/giao diện khi
+    máy có từ 3 nhân trở lên; chặn tối đa 8 để tránh tranh chấp bộ nhớ.
+    """
+    count = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
+    count = max(1, int(count))
+    if count <= 2:
+        return count
+    return max(2, min(8, count - 1))
+
+
+def adaptive_beam_size(base_beam: int, pending: int) -> int:
+    """Giảm beam tạm thời khi hàng đợi realtime bị dồn.
+
+    pending gồm câu đang chép + các câu đang chờ. Không bỏ câu nào;
+    khi bắt kịp, beam tự trở lại mức người dùng chọn. Lượt chép lại
+    cuối buổi (beam 5) mới là bản quyết định độ chính xác.
+    """
+    base = max(1, int(base_beam))
+    if pending >= 6:
+        return 1
+    if pending >= 3:
+        return min(base, 2)
+    return base
+
+
+def assign_speakers(new_segments, old_segments) -> None:
+    """Gán tên người nói cho bản chép lại theo chồng lấp thời gian.
+
+    Ưu tiên đoạn cũ chồng lấp nhiều nhất; nếu không chồng lấp (ranh
+    giới câu lệch nhau) thì lấy đoạn cũ gần nhất trong vòng 2 giây.
+    """
+    olds = [seg for seg in old_segments if getattr(seg, "speaker", "")]
+    if not olds:
+        return
+    for segment in new_segments:
+        best, best_overlap = None, 0.0
+        for old in olds:
+            overlap = min(segment.end, old.end) - max(segment.start, old.start)
+            if overlap > best_overlap:
+                best, best_overlap = old, overlap
+        if best is None:
+            midpoint = (segment.start + segment.end) / 2
+            nearest = min(
+                olds,
+                key=lambda old: 0.0 if old.start <= midpoint <= old.end
+                else min(abs(midpoint - old.start), abs(midpoint - old.end)))
+            distance = (0.0 if nearest.start <= midpoint <= nearest.end
+                        else min(abs(midpoint - nearest.start),
+                                 abs(midpoint - nearest.end)))
+            if distance <= 2.0:
+                best = nearest
+        if best is not None:
+            segment.speaker = best.speaker
+
+
+class TranscriptionCancelled(Exception):
+    """Người dùng hủy lượt chép lại; bản chép realtime được giữ nguyên."""
+
+
 class ModelManager:
     """Giữ một mô hình Whisper dùng chung, nạp ở luồng nền."""
 
@@ -83,14 +146,24 @@ class ModelManager:
             from faster_whisper import WhisperModel
 
             compute = "float16" if device == "cuda" else "int8"
+            kwargs = {}
+            if device == "cpu":
+                # inter_threads=1: một câu tại một thời điểm, dành toàn
+                # bộ luồng cho câu đó thay vì chạy song song nhiều câu
+                # gây tranh CPU/RAM trên máy yếu.
+                kwargs = {"cpu_threads": cpu_threads_for(),
+                          "inter_threads": 1}
             try:
-                model = WhisperModel(model_name, device=device, compute_type=compute)
+                model = WhisperModel(model_name, device=device,
+                                     compute_type=compute, **kwargs)
             except Exception:
                 if device != "cuda":
                     raise
                 if on_status:
                     on_status("Không dùng được GPU, chuyển sang CPU...")
-                model = WhisperModel(model_name, device="cpu", compute_type="int8")
+                model = WhisperModel(
+                    model_name, device="cpu", compute_type="int8",
+                    cpu_threads=cpu_threads_for(), inter_threads=1)
                 key = (model_name, "cpu")
             self._model = model
             self._key = key
@@ -279,7 +352,7 @@ class StreamingTranscriber:
         segments, _info = model.transcribe(
             utterance.audio,
             language="vi",
-            beam_size=self.beam_size,
+            beam_size=adaptive_beam_size(self.beam_size, self.pending),
             temperature=[0.0, 0.2, 0.4],
             condition_on_previous_text=False,
             repetition_penalty=1.1,
@@ -375,6 +448,7 @@ def transcribe_file(
     glossary: str,
     on_segment,
     on_status,
+    cancel_event=None,
 ) -> float:
     """Chuyển toàn bộ file ghi âm có sẵn; trả về thời lượng (giây).
 
@@ -386,7 +460,9 @@ def transcribe_file(
         path,
         language="vi",
         beam_size=max(beam_size, 5),
-        temperature=0.0,
+        best_of=max(beam_size, 5),
+        temperature=[0.0, 0.2, 0.4],
+        condition_on_previous_text=True,
         initial_prompt=prompt,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
@@ -395,6 +471,8 @@ def transcribe_file(
         log_prob_threshold=-1.0,
     )
     for seg in segments:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranscriptionCancelled()
         text = clean_transcript(seg.text)
         if not text:
             continue

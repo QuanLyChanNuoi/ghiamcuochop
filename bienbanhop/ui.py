@@ -36,7 +36,14 @@ from .settings import (
     save_settings,
 )
 from .storage import MeetingStore
-from .transcriber import MODELS, ModelManager, StreamingTranscriber, transcribe_file
+from .transcriber import (
+    MODELS,
+    ModelManager,
+    StreamingTranscriber,
+    TranscriptionCancelled,
+    assign_speakers,
+    transcribe_file,
+)
 
 try:
     from app_version import APP_VERSION
@@ -124,6 +131,10 @@ class MeetingApp:
         self.current_peak = 0.0
         self.stopping = False
         self.busy_file = False
+        self._final_pass_meeting_id = ""
+        self._file_cancel = threading.Event()
+        self._final_dialog = None
+        self._final_dialog_label = None
         self.ai_cancel = threading.Event()
         self.ai_running = False
         self.ai_progress_dialog = None
@@ -963,6 +974,35 @@ class MeetingApp:
         if not self.stopping or self.transcriber.pending > 0:
             return
         self.stopping = False
+        # Lượt chép lại cuối buổi ở độ chính xác cao nhất (beam 5) trên
+        # toàn bộ WAV: bản realtime chỉ để xem trong lúc họp, bản cuối
+        # mới quyết định chất lượng biên bản. Giữ nguyên bản realtime
+        # cho tới khi lượt cuối xong hẳn; hủy/lỗi thì không mất chữ.
+        path = self.meeting.audio_path
+        if (self.settings.auto_final_transcribe and path
+                and os.path.exists(path)
+                and self.meeting.duration_sec >= 20
+                and self._final_pass_meeting_id != self.meeting.id
+                and not self.busy_file):
+            self._final_pass_meeting_id = self.meeting.id
+            if self.meeting.duration_sec > 45 * 60 and not messagebox.askyesno(
+                    "Chép lại chính xác cuối buổi",
+                    "Cuộc họp dài hơn 45 phút. Chép lại toàn bộ ở chế độ "
+                    "chính xác nhất có thể mất khá lâu trên máy yếu.\n\n"
+                    "Chạy lượt chép lại cuối buổi ngay bây giờ? "
+                    "(Chọn No để giữ bản chép trực tiếp.)"):
+                self._complete_meeting()
+                return
+            self.meeting.status = "done"
+            self.store.save_meeting(self.meeting)
+            self.record_status.configure(
+                text="Đang chép lại chính xác cuối buổi...", text_color=AMBER)
+            self._transcribe_file_async(
+                self.meeting, path, replace=True, final_pass=True)
+            return
+        self._complete_meeting()
+
+    def _complete_meeting(self) -> None:
         self.meeting.status = "done"
         self.store.save_meeting(self.meeting)
         self.record_status.configure(text="Đã hoàn tất cuộc họp", text_color=GREEN)
@@ -1591,10 +1631,15 @@ class MeetingApp:
         self._transcribe_file_async(self.meeting, path, replace=True)
 
     def _transcribe_file_async(self, meeting: Meeting, path: str,
-                               replace: bool) -> None:
+                               replace: bool, final_pass: bool = False) -> None:
         self.busy_file = True
+        self._file_cancel = threading.Event()
+        cancel = self._file_cancel
         self.record_status.configure(
-            text="Đang chuyển file ghi âm...", text_color=AMBER)
+            text=("Đang chép lại chính xác cuối buổi..." if final_pass
+                  else "Đang chuyển file ghi âm..."), text_color=AMBER)
+        if replace:
+            self._show_final_dialog(final_pass)
         old_speech = list(meeting.speech_segments)
         collected: list[Segment] = []
 
@@ -1604,23 +1649,53 @@ class MeetingApp:
                     self.models, path, self.settings.model,
                     self.settings.device, 5, self.settings.glossary,
                     on_segment=collected.append,
-                    on_status=lambda text: self.events.put(("status", text)),
+                    on_status=lambda text: self.events.put(
+                        ("final_progress", text)),
+                    cancel_event=cancel,
                 )
                 if replace and old_speech:
-                    for segment in collected:
-                        best, best_overlap = None, 0.0
-                        for old in old_speech:
-                            overlap = min(segment.end, old.end) - max(
-                                segment.start, old.start)
-                            if overlap > best_overlap:
-                                best, best_overlap = old, overlap
-                        if best is not None:
-                            segment.speaker = best.speaker
-                self.events.put(("file_done", (meeting.id, collected, duration)))
+                    assign_speakers(collected, old_speech)
+                self.events.put(
+                    ("file_done", (meeting.id, collected, duration, replace)))
+            except TranscriptionCancelled:
+                self.events.put(("file_cancelled", replace))
             except Exception as exc:
-                self.events.put(("file_error", str(exc)))
+                self.events.put(("file_error", (str(exc), replace)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _show_final_dialog(self, final_pass: bool) -> None:
+        self._close_final_dialog()
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("Chép lại chính xác")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        ctk.CTkLabel(
+            dialog,
+            text=("Đang chép lại toàn bộ bản ghi ở độ chính xác cao nhất "
+                  "(beam 5).\nBản chép trực tiếp vẫn được giữ nguyên cho "
+                  "tới khi lượt này xong; hủy giữa chừng không mất chữ."),
+            font=_font(12), justify="left", wraplength=440,
+        ).pack(padx=16, pady=(14, 6))
+        self._final_dialog_label = ctk.CTkLabel(
+            dialog, text="Đang chuẩn bị...", font=_font(11), text_color=MUTED)
+        self._final_dialog_label.pack(padx=16, pady=(0, 8))
+        ctk.CTkButton(
+            dialog, text="Hủy chép lại, giữ bản trực tiếp",
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=self._file_cancel.set,
+        ).pack(padx=16, pady=(0, 14))
+        dialog.protocol("WM_DELETE_WINDOW", self._file_cancel.set)
+        self._final_dialog = dialog
+
+    def _close_final_dialog(self) -> None:
+        if self._final_dialog is not None:
+            try:
+                self._final_dialog.destroy()
+            except Exception:
+                pass
+            self._final_dialog = None
+            self._final_dialog_label = None
 
     def export(self, kind: str) -> None:
         self.sync_form()
@@ -1901,16 +1976,32 @@ class MeetingApp:
         label(33, "Mô hình Gemini")
         model_entry = entry(34, self.settings.gemini_model)
 
+        final_var = ctk.BooleanVar(
+            value=self.settings.auto_final_transcribe)
+        ctk.CTkSwitch(
+            body,
+            text="Tự chép lại chính xác cuối buổi (beam 5) sau khi dừng ghi",
+            variable=final_var, font=_font(12, bold=True),
+        ).grid(row=35, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body,
+            text="Khuyên bật trên máy yếu: lúc họp app chép nhanh để xem "
+                 "trực tiếp, dừng ghi xong app chép lại toàn bộ bản ghi "
+                 "ở độ chính xác cao nhất rồi mới thay bản chữ (giữ tên "
+                 "người nói). Hủy giữa chừng không mất bản trực tiếp.",
+            font=_font(11), text_color=MUTED,
+            wraplength=560, justify="left",
+        ).grid(row=36, column=0, sticky="w")
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=35, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=37, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=MUTED,
             justify="left",
-        ).grid(row=36, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=38, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()
@@ -1934,6 +2025,7 @@ class MeetingApp:
             self.settings.gemini_api_key = key_entry.get().strip()
             self.settings.gemini_model = (
                 model_entry.get().strip() or "gemini-2.5-flash")
+            self.settings.auto_final_transcribe = bool(final_var.get())
             self.settings.auto_check_update = bool(update_var.get())
             save_settings(self.settings)
             dialog.destroy()
@@ -2051,10 +2143,22 @@ class MeetingApp:
         elif kind == "error":
             self.set_status(payload)
             messagebox.showerror("Có lỗi xảy ra", payload)
+        elif kind == "final_progress":
+            self.set_status(payload)
+            if self._final_dialog_label is not None:
+                self._final_dialog_label.configure(text=payload)
         elif kind == "file_done":
-            meeting_id, segments, duration = payload
+            meeting_id, segments, duration, replace = payload
             self.busy_file = False
-            if meeting_id == self.meeting.id:
+            self._close_final_dialog()
+            if replace and not segments:
+                # Lượt chép lại không ra câu nào: giữ bản realtime.
+                self.record_status.configure(
+                    text="Đã hoàn tất cuộc họp", text_color=GREEN)
+                self.set_status(
+                    "Lượt chép lại không cho kết quả, đã giữ nguyên "
+                    "bản chép trực tiếp.")
+            elif meeting_id == self.meeting.id:
                 kept = [s for s in self.meeting.segments if s.kind != "speech"]
                 self.meeting.segments = sorted(
                     kept + segments, key=lambda s: (s.start, s.created_at))
@@ -2069,13 +2173,35 @@ class MeetingApp:
                     f"Đã chuyển xong file ghi âm: {len(segments)} câu, "
                     f"{self.meeting.word_count} từ. Hãy gán tên người nói "
                     "bằng nút sửa ở từng câu nếu cần.")
-        elif kind == "file_error":
+        elif kind == "file_cancelled":
             self.busy_file = False
-            self.meeting.status = "interrupted"
+            self._close_final_dialog()
+            self.meeting.status = "done"
             self.store.save_meeting(self.meeting)
             self.record_status.configure(
-                text="Chuyển file thất bại", text_color=RECORD_RED)
-            messagebox.showerror("Không chuyển được file ghi âm", payload)
+                text="Đã hoàn tất cuộc họp", text_color=GREEN)
+            self.set_status(
+                "Đã hủy lượt chép lại; bản chép trực tiếp được giữ nguyên.")
+            self.refresh_minutes_panels(force=True)
+            self.refresh_library()
+        elif kind == "file_error":
+            message, replace = payload
+            self.busy_file = False
+            self._close_final_dialog()
+            if replace:
+                # Lỗi ở lượt chép lại: bản realtime vẫn nguyên vẹn.
+                self.meeting.status = "done"
+                self.store.save_meeting(self.meeting)
+                self.record_status.configure(
+                    text="Đã hoàn tất cuộc họp", text_color=GREEN)
+                self.set_status(
+                    "Lượt chép lại bị lỗi, đã giữ nguyên bản chép trực tiếp.")
+            else:
+                self.meeting.status = "interrupted"
+                self.store.save_meeting(self.meeting)
+                self.record_status.configure(
+                    text="Chuyển file thất bại", text_color=RECORD_RED)
+            messagebox.showerror("Không chuyển được file ghi âm", message)
         elif kind == "ai_progress":
             done, total, message = payload
             if self.ai_progress_bar is not None and total:
