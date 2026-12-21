@@ -1782,7 +1782,13 @@ class MeetingApp:
                     key, base_url=base_url,
                     client_id=self.settings.client_id)
             except Exception as exc:
-                self.events.put(("groq_status", str(exc)))
+                hint = ""
+                if entered:
+                    hint = (f" (khóa đã dán dài {len(entered)} ký tự, "
+                            f"bắt đầu bằng gsk_: "
+                            f"{'có' if entered.startswith('gsk_') else 'không'}; "
+                            "khóa Groq chuẩn dài khoảng 56 ký tự)")
+                self.events.put(("groq_status", str(exc) + hint))
                 return
             stt_ok = self.settings.groq_stt_model in models
             chat_ok = self.settings.groq_chat_model in models
