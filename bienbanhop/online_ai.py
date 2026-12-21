@@ -37,11 +37,13 @@ GROQ_BASE = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo"
 DEFAULT_GROQ_CHAT_MODEL = "qwen/qwen3.8-27b"
 
-# Trần tự đặt thấp hơn hạn mức Groq Free (kiểm tra 12/2026: chép lời
-# 100 yêu cầu / 7.200 giây mỗi ngày; chat 100 yêu cầu / 200.000 token).
-DAILY_STT_REQUESTS = 90
-DAILY_STT_SECONDS = 6600
-DAILY_CHAT_REQUESTS = 90
+# Trần tự đặt trong app, thấp hơn hạn mức Groq Free công bố
+# (28.800 giây âm thanh/ngày cho mỗi mô hình Whisper, kiểm tra 12/2026).
+# Máy chủ báo hết hạn mức (429) thì app thử mô hình Whisper còn lại,
+# hết cả hai mới chuyển offline; trần này chỉ để tránh dùng quá tay.
+DAILY_STT_REQUESTS = 600
+DAILY_STT_SECONDS = 21600  # 6 giờ âm thanh có tiếng nói mỗi ngày
+DAILY_CHAT_REQUESTS = 300
 
 ProgressCallback = Callable[[int, int, str], None]
 
