@@ -203,7 +203,12 @@ def _open(request, timeout: float, opener=None):
 
 def _headers(api_key: str, client_id: str = "",
              extra: dict | None = None) -> dict:
-    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        # Cloudflare chặn User-Agent mặc định của Python (lỗi 1010).
+        "User-Agent": "TroLyBienBanHop/1.0 (Windows)",
+        "Accept": "application/json",
+    }
     if client_id:
         # Máy chủ dùng chung dùng mã này để biết máy nào đang dùng API.
         headers["X-Client-Id"] = client_id
