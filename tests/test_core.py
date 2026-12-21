@@ -324,6 +324,8 @@ class TestOnlineAI(unittest.TestCase):
         # Đã đăng ký khóa cá nhân: gọi thẳng Groq, bỏ máy chủ chung.
         settings.groq_api_key = "gsk_ca_nhan"
         settings.use_personal_api = True
+        settings.proxy_url = ""  # đăng ký khóa cá nhân xóa máy chủ chung
+        settings.proxy_token = ""
         key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
         self.assertFalse(using_proxy)
         self.assertEqual(key, "gsk_ca_nhan")
