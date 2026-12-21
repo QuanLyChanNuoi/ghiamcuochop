@@ -351,6 +351,23 @@ class MeetingApp:
         self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
         self.agenda_frame.grid(row=16, column=0, sticky="ew", pady=(6, 0))
 
+    def _set_online_light(self, state: str) -> None:
+        """Đèn trạng thái online ở huy hiệu góc trên phải."""
+        self._online_light = state
+        if state == "ok":
+            self.mode_badge.configure(
+                text="  🟢 ONLINE THÀNH CÔNG · lỗi tự về offline  ",
+                text_color=GREEN)
+        elif state == "error":
+            self.mode_badge.configure(
+                text="  🔴 ONLINE LỖI · đang xử lý cục bộ  ",
+                text_color=RECORD_RED)
+        elif state == "checking":
+            self.mode_badge.configure(
+                text="  🟡 ĐANG KIỂM TRA ONLINE...  ", text_color=AMBER)
+        else:
+            self._refresh_mode_badge()
+
     def _refresh_mode_badge(self) -> None:
         """Huy hiệu góc trên: cho biết chép lời/viết lại đang đi đường nào."""
         online_ready = bool(
@@ -2327,6 +2344,12 @@ class MeetingApp:
             messagebox.showerror("Không viết lại được biên bản", payload)
         elif kind == "groq_status":
             self.set_status(payload)
+            if payload.startswith("Khóa Groq dùng được"):
+                self._set_online_light("ok")
+            elif payload.startswith("Đang kiểm tra"):
+                self._set_online_light("checking")
+            elif "không hợp lệ" in payload or "không khớp" in payload:
+                self._set_online_light("error")
             if self.groq_status_label is not None:
                 try:
                     self.groq_status_label.configure(text=payload)
