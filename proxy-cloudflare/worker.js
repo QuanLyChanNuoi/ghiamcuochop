@@ -62,7 +62,7 @@ export default {
 
     // Kiểm tra mã truy cập chung của app.
     const auth = request.headers.get("Authorization") || "";
-    if (!env.APP_TOKEN || auth !== `Bearer ${env.APP_TOKEN}`) {
+    if (!env.APP_TOKEN || auth !== `Bearer ${String(env.APP_TOKEN).trim()}`) {
       return jsonError(401, "Mã truy cập không đúng.");
     }
     if (!env.GROQ_API_KEY) {
@@ -93,7 +93,7 @@ export default {
     }
 
     let body = null;
-    const headers = { Authorization: `Bearer ${env.GROQ_API_KEY}` };
+    const headers = { Authorization: `Bearer ${String(env.GROQ_API_KEY).trim()}` };
 
     if (isTranscribe) {
       // Đọc form để kiểm tra mô hình, rồi chuyển tiếp nguyên trạng.
