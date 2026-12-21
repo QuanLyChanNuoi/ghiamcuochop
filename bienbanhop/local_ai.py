@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -308,8 +309,9 @@ def build_chunk_prompt(meeting: Meeting, chunk: str,
         "không đổi ý người phát biểu.\n"
         "- Mỗi lượt phát biểu bắt đầu bằng \"- Tên người nói:\" rồi đến nội "
         "dung đã viết lại.\n"
-        "- Chỉ trả về nội dung đã viết lại, không tiêu đề, không giải thích.\n\n"
-        f"Bản chép lời:\n{chunk}"
+        "- Chỉ trả về nội dung đã viết lại bằng tiếng Việt, không tiêu đề, "
+        "không giải thích, không trình bày quá trình suy nghĩ.\n\n"
+        f"Bản chép lời:\n{chunk}\n/no_think"
     )
 
 
@@ -317,7 +319,13 @@ def _chat_once(host: str, model: str, prompt: str,
                cancel: Optional[threading.Event], opener=None) -> str:
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [
+            {"role": "system",
+             "content": "Bạn là thư ký cuộc họp. Chỉ trả về nội dung biên "
+                        "bản bằng tiếng Việt, tuyệt đối không trình bày "
+                        "quá trình suy nghĩ hay giải thích."},
+            {"role": "user", "content": prompt},
+        ],
         "stream": True,
         "think": False,
         "keep_alive": "5m",
@@ -343,6 +351,10 @@ def _chat_once(host: str, model: str, prompt: str,
                 raise LocalAIError(f"Ollama báo lỗi: {item['error']}")
             pieces.append(str(item.get("message", {}).get("content", "")))
     text = "".join(pieces).strip()
+    # Một số bản Ollama cũ bỏ qua "think": false và trả cả khối suy nghĩ
+    # trong nội dung; cắt bỏ để biên bản chỉ còn tiếng Việt.
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"^<think>.*$", "", text, flags=re.DOTALL).strip()
     if not text:
         raise LocalAIError("Mô hình cục bộ không trả về nội dung.")
     return text

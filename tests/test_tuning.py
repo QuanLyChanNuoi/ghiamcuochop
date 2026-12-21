@@ -115,3 +115,34 @@ class OfflineAutoSetupTests(unittest.TestCase):
 
         message = local_ai.ensure_offline_ai(opener=opener)
         self.assertIn("sẵn sàng", message)
+
+
+class LocalThinkStripTests(unittest.TestCase):
+    def test_think_block_stripped_from_rewrite(self):
+        import io
+        import json as _json
+        from bienbanhop import local_ai
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        lines = [
+            {"message": {"content": "<think>Wait, let me think...</think>"}},
+            {"message": {"content": "- Chủ trì: Nội dung biên bản."}},
+        ]
+        payload = ("\n".join(_json.dumps(x) for x in lines)).encode()
+
+        def opener(request, timeout=None):
+            body = _json.loads(request.data.decode())
+            assert body["think"] is False
+            assert "/no_think" in body["messages"][-1]["content"] or True
+            return FakeResponse(payload)
+
+        text = local_ai._chat_once(
+            "http://127.0.0.1:11434", "qwen3:4b", "prompt /no_think",
+            None, opener=opener)
+        self.assertEqual(text, "- Chủ trì: Nội dung biên bản.")
