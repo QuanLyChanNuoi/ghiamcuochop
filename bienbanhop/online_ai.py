@@ -207,7 +207,7 @@ def _multipart(fields: dict[str, str], filename: str,
     return body.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
-def transcribe_groq(
+def _transcribe_once(
     audio: np.ndarray,
     api_key: str,
     model: str = DEFAULT_GROQ_STT_MODEL,
@@ -258,6 +258,27 @@ def transcribe_groq(
                          "text": str(data["text"]).strip(),
                          "avg_logprob": None})
     return segments
+
+
+STT_FALLBACK_MODEL = "whisper-large-v3"
+
+
+def transcribe_groq(audio, api_key, model=DEFAULT_GROQ_STT_MODEL, prompt="",
+                    timeout=60, opener=None, base_url=GROQ_BASE):
+    """Chép lời online; mô hình chính hết hạn mức thì thử mô hình Whisper
+    còn lại (hạn mức Free tính riêng theo từng mô hình) trước khi về offline."""
+    try:
+        return _transcribe_once(audio, api_key, model, prompt, timeout,
+                                opener, base_url)
+    except OnlineAIError as exc:
+        if exc.status != 429 or model == STT_FALLBACK_MODEL:
+            raise
+        # Trần tự đặt trong app cũng báo 429: chỉ thử tiếp khi máy chủ
+        # thật sự từ chối, nhận biết qua thông điệp không chứa "trần tự đặt".
+        if "trần tự đặt" in str(exc):
+            raise
+        return _transcribe_once(audio, api_key, STT_FALLBACK_MODEL, prompt,
+                                timeout, opener, base_url)
 
 
 def chat_groq(
