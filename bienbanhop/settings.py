@@ -41,6 +41,11 @@ class Settings:
     # realtime (giữ tên người nói theo mốc thời gian). Tắt được trong
     # Cài đặt; hủy giữa chừng thì giữ nguyên bản realtime.
     auto_final_transcribe: bool = True
+    # Tự nhận diện người phát biểu theo giọng (offline, chỉ numpy):
+    # mỗi người một nhãn "Người nói N" và một màu riêng cho sóng âm +
+    # dòng chép lời. Bấm thẻ tên thành phần vẫn thắng và cụm giọng học
+    # tên đó. Tắt thì quay về chọn người nói thủ công bằng thẻ tên.
+    auto_diarization: bool = True
     # Viết lại biên bản bằng AI. Mặc định dùng AI cục bộ qua Ollama
     # (Qwen3-4B, chạy offline, tối ưu cho máy CPU yếu); Gemini là lựa chọn
     # thay thế cần mạng và khóa API riêng, mặc định tắt.

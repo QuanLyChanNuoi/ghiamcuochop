@@ -23,6 +23,7 @@ import customtkinter as ctk
 
 from . import ai_summary, exporter, local_ai, online_ai, updater
 from .audio import LevelMeter, Player, Recorder, list_input_devices
+from .diarization import OnlineDiarizer
 from .display import compute_ui_layout, scaled_dialog_size
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
@@ -71,10 +72,7 @@ RECORD_RING = ("#FFD9DE", "#4A1F2E")    # vòng hào quang quanh nút ghi
 AMBER = ("#B45309", "#F5A524")         # cảnh báo / đánh dấu mốc
 AMBER_BG = ("#FFF3E0", "#3A2A10")
 GREEN = ("#0B7A55", "#34D399")         # hoàn tất / xử lý cục bộ
-SPEAKER_COLORS = [
-    "#5B3DF0", "#E8890C", "#0B8A76", "#C026D3", "#E11D63",
-    "#0284C7", "#65A30D", "#DC2626", "#4F46E5", "#B45309",
-]
+from .diarization import SPEAKER_PALETTE as SPEAKER_COLORS
 QUALITY_LABELS = {"fast": "Nhanh", "balanced": "Cân bằng", "accurate": "Chính xác"}
 DEVICE_LABELS = {"cpu": "CPU", "cuda": "GPU (CUDA)"}
 
@@ -110,7 +108,9 @@ class MeetingApp:
         self.recorder = Recorder(
             on_utterance=self._on_utterance,
             on_level=self.level_meter.push,
-            speaker_provider=lambda: self.current_speaker,
+            speaker_provider=lambda: (self._manual_speaker_override
+                                      if self.settings.auto_diarization
+                                      else self.current_speaker),
         )
         self.transcriber = StreamingTranscriber(
             models=self.models,
@@ -126,7 +126,13 @@ class MeetingApp:
             secretary=self.settings.default_secretary,
         )
         self.current_speaker = "Chưa xác định"
-        self.levels: deque[float] = deque([0.0] * 72, maxlen=72)
+        self.diarizer = OnlineDiarizer(palette=list(SPEAKER_COLORS))
+        # Tên bấm trên thẻ: thắng cho câu kế tiếp rồi tự nhả, để nhận
+        # diện tự động tiếp tục; cụm giọng học tên này.
+        self._manual_speaker_override = ""
+        self._wave_color = SPEAKER_COLORS[0]
+        self.levels: deque = deque(
+            [(0.0, self._wave_color)] * 72, maxlen=72)
         self.current_level = 0.0
         self.current_peak = 0.0
         self.stopping = False
@@ -646,6 +652,8 @@ class MeetingApp:
         self.player.stop()
         self.meeting = loaded
         self.current_speaker = "Chưa xác định"
+        self.diarizer.reset()
+        self._manual_speaker_override = ""
         self._show_meeting()
         self.refresh_library()
         self.set_status(f"Đã mở cuộc họp: {loaded.title}")
@@ -693,6 +701,8 @@ class MeetingApp:
             agenda=list(previous.agenda) if copy_from_current else [],
         )
         self.current_speaker = "Chưa xác định"
+        self.diarizer.reset()
+        self._manual_speaker_override = ""
         self.store.save_meeting(self.meeting)
         self._show_meeting()
         self.refresh_library()
@@ -813,16 +823,22 @@ class MeetingApp:
             ).grid(row=0, column=1)
 
     def _speaker_color(self, speaker: str) -> str:
-        names = ["Chưa xác định"] + self.meeting.participants
+        color = self.diarizer.color_for(speaker)
+        if color:
+            return color
+        names = self.meeting.participants + ["Chưa xác định"]
         if speaker in names:
             return SPEAKER_COLORS[names.index(speaker) % len(SPEAKER_COLORS)]
-        return SPEAKER_COLORS[abs(hash(speaker)) % len(SPEAKER_COLORS)]
+        index = sum(speaker.encode("utf-8")) % len(SPEAKER_COLORS)
+        return SPEAKER_COLORS[index]
 
     def _rebuild_speaker_chips(self) -> None:
         for child in self.speaker_frame.winfo_children():
             child.destroy()
         self._speaker_buttons = {}
-        names = self.meeting.participants + ["Chưa xác định"]
+        detected = [c.label for c in self.diarizer.speakers
+                    if c.label not in self.meeting.participants]
+        names = self.meeting.participants + detected + ["Chưa xác định"]
         for index, name in enumerate(names):
             active = name == self.current_speaker
             button = ctk.CTkButton(
@@ -840,6 +856,12 @@ class MeetingApp:
 
     def set_speaker(self, name: str) -> None:
         self.current_speaker = name
+        # Bấm thẻ tên: tên này thắng cho câu kế tiếp và cụm giọng học
+        # tên đó; sau câu đó nhận diện tự động tiếp tục. Bấm "Chưa xác
+        # định" để hủy ghi đè, để app tự nhận diện hoàn toàn.
+        self._manual_speaker_override = (
+            "" if name == "Chưa xác định" else name)
+        self._wave_color = self._speaker_color(name)
         self._rebuild_speaker_chips()
         if self.recorder.recording and not self.recorder.paused:
             self.record_status.configure(text=f"Đang ghi âm · {name}")
@@ -904,6 +926,7 @@ class MeetingApp:
                 self.store.replace_segments(self.meeting)
                 self._rebuild_transcript()
         self.player.stop()
+        self.diarizer.reset()
         audio_path = os.path.join(
             self.store.audio_dir(), f"{self.meeting.id}.wav")
         self.transcriber.configure(
@@ -1015,6 +1038,18 @@ class MeetingApp:
         self.refresh_library()
 
     def _on_utterance(self, utterance) -> None:
+        if self.settings.auto_diarization:
+            manual = utterance.speaker or ""
+            try:
+                assignment = self.diarizer.identify(
+                    utterance.audio, manual_name=manual or None)
+            except Exception:
+                assignment = None
+            if assignment is not None:
+                utterance.speaker = assignment.label
+                if manual and self._manual_speaker_override == manual:
+                    self._manual_speaker_override = ""
+                self.events.put(("speaker_detected", assignment))
         self.transcriber.submit(utterance)
 
     def add_bookmark(self) -> None:
@@ -1088,6 +1123,8 @@ class MeetingApp:
             else ("#EFF6FF", "#17263B") if segment.kind == "note"
             else "transparent",
             corner_radius=8,
+            border_width=2 if segment.kind == "speech" else 0,
+            border_color=self._speaker_color(segment.speaker),
         )
         frame.grid(row=row, column=0, sticky="ew", padx=4, pady=2)
         frame.grid_columnconfigure(2, weight=1)
@@ -1992,16 +2029,32 @@ class MeetingApp:
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
         ).grid(row=36, column=0, sticky="w")
+        diar_var = ctk.BooleanVar(value=self.settings.auto_diarization)
+        ctk.CTkSwitch(
+            body,
+            text="Tự nhận diện người phát biểu (mỗi người một màu)",
+            variable=diar_var, font=_font(12, bold=True),
+        ).grid(row=37, column=0, sticky="w", pady=(16, 4))
+        ctk.CTkLabel(
+            body,
+            text="App tự tách giọng từng người ngay trên máy (không gửi "
+                 "đi đâu): người mới được gán nhãn Người nói 1, 2... kèm "
+                 "màu riêng cho sóng âm và dòng chép lời. Bấm thẻ tên "
+                 "thành phần khi người đó nói để app học tên. Tắt mục "
+                 "này nếu muốn chọn người nói thủ công như trước.",
+            font=_font(11), text_color=MUTED,
+            wraplength=560, justify="left",
+        ).grid(row=38, column=0, sticky="w")
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=37, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=39, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=MUTED,
             justify="left",
-        ).grid(row=38, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=40, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()
@@ -2026,6 +2079,7 @@ class MeetingApp:
             self.settings.gemini_model = (
                 model_entry.get().strip() or "gemini-2.5-flash")
             self.settings.auto_final_transcribe = bool(final_var.get())
+            self.settings.auto_diarization = bool(diar_var.get())
             self.settings.auto_check_update = bool(update_var.get())
             save_settings(self.settings)
             dialog.destroy()
@@ -2107,7 +2161,7 @@ class MeetingApp:
             self.current_level = level
             self.current_peak = peak
         if self.recorder.recording and not self.recorder.paused:
-            self.levels.append(self.current_level)
+            self.levels.append((self.current_level, self._wave_color))
             self.timer_label.configure(
                 text=format_clock(self.recorder.elapsed))
             if self.current_peak > 0.98:
@@ -2123,7 +2177,7 @@ class MeetingApp:
                 text=(f"Đang chuyển {pending} câu..." if pending
                       else "Đang nghe - chữ và biên bản hiện trực tiếp"))
         else:
-            self.levels.append(0.0)
+            self.levels.append((0.0, self._wave_color))
         self._draw_waveform()
 
         while True:
@@ -2136,7 +2190,15 @@ class MeetingApp:
         self.root.after(120, self._poll)
 
     def _handle_event(self, kind: str, payload) -> None:
-        if kind == "segment":
+        if kind == "speaker_detected":
+            self.current_speaker = payload.label
+            self._wave_color = payload.color
+            self._rebuild_speaker_chips()
+            if self.recorder.recording and not self.recorder.paused:
+                self.record_status.configure(
+                    text=f"Đang ghi âm · {payload.label}",
+                    text_color=payload.color)
+        elif kind == "segment":
             self._insert_segment(payload)
         elif kind == "status":
             self.set_status(payload)
@@ -2265,11 +2327,13 @@ class MeetingApp:
         count = len(self.levels)
         slot = (width - 24) / count
         bar_width = max(2, min(5, slot * 0.55))
-        for index, level in enumerate(self.levels):
+        for index, (level, speaker_color) in enumerate(self.levels):
             x = 12 + index * slot + slot / 2
             amplitude = min(center - 6, max(2, level * height * 3.4))
-            color = (RECORD_RED if level > 0.45 else "#0B8A76" if level > 0.18
-                     else "#5B3DF0" if level > 0.02 else "#B9A8F2")
+            # Cùng một người phát biểu = cùng một màu sóng; khoảng lặng
+            # dùng màu nhạt, âm quá lớn vẫn báo đỏ để tránh rè.
+            color = (RECORD_RED if level > 0.45
+                     else speaker_color if level > 0.02 else "#B9A8F2")
             canvas.create_line(
                 x, center - amplitude, x, center + amplitude,
                 fill=color, width=bar_width, capstyle=tk.ROUND)
