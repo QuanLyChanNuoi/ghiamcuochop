@@ -13,7 +13,13 @@ http://127.0.0.1:11434.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable, Iterable, Optional
@@ -102,6 +108,162 @@ def pull_model(
             if progress is not None:
                 status = str(item.get("status") or "Đang tải mô hình...")
                 progress(done, total, status)
+
+
+OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
+
+
+def system_ram_gb() -> float | None:
+    """RAM vật lý của máy (GB), None nếu không đọc được."""
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(
+                    ctypes.byref(status)):
+                return status.ullTotalPhys / (1024 ** 3)
+            return None
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024 ** 2)
+    except Exception:
+        return None
+    return None
+
+
+def recommend_local_model(ram_gb: float | None = None,
+                          cpu_count: int | None = None) -> tuple[str, str]:
+    """Chọn mô hình Qwen3 vừa cấu hình máy; trả (mô hình, lý do)."""
+    ram = system_ram_gb() if ram_gb is None else ram_gb
+    cpus = os.cpu_count() or 4 if cpu_count is None else cpu_count
+    if ram is not None and ram < 8:
+        return "qwen3:1.7b", f"RAM khoảng {ram:.0f} GB, chọn bản nhẹ 1.7B"
+    if ram is not None and ram >= 24 and cpus >= 8:
+        return "qwen3:8b", f"RAM khoảng {ram:.0f} GB và {cpus} nhân CPU, dùng bản 8B cho chất lượng cao hơn"
+    ram_text = f"RAM khoảng {ram:.0f} GB" if ram else "cấu hình phổ thông"
+    return "qwen3:4b", f"{ram_text}, chọn Qwen3-4B cân bằng tốc độ/chất lượng"
+
+
+def _ollama_executable() -> str | None:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidate = os.path.join(
+            local_app, "Programs", "Ollama", "ollama.exe")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _download_installer(progress, cancel, opener=None) -> str:
+    request = urllib.request.Request(
+        OLLAMA_INSTALLER_URL, headers={"User-Agent": "TroLyBienBanHop"})
+    open_fn = opener or urllib.request.urlopen
+    path = os.path.join(tempfile.gettempdir(), "OllamaSetup.exe")
+    with open_fn(request, timeout=60) as response, open(path, "wb") as out:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise LocalAICancelled("Đã hủy cài AI offline.")
+            chunk = response.read(1024 * 256)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if progress is not None:
+                progress(done, total, "Đang tải bộ cài Ollama...")
+    return path
+
+
+def ensure_offline_ai(
+    host: str = DEFAULT_OLLAMA_HOST,
+    model: str = DEFAULT_LOCAL_MODEL,
+    progress: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
+    opener=None,
+    runner=None,
+    wait_seconds: float = 180,
+) -> str:
+    """Cài ngầm Ollama (nếu chưa có) + tải mô hình; trả thông điệp xong.
+
+    Chỉ tải/cài khi người dùng đã bật tùy chọn hoặc bấm nút cài tự động.
+    Bộ cài Ollama khoảng 1 GB, mô hình Qwen3-4B khoảng 2,5 GB, tải một
+    lần khi có mạng; sau đó chạy offline hoàn toàn.
+    """
+    def note(message: str) -> None:
+        if progress is not None:
+            progress(0, 0, message)
+
+    try:
+        models = check_ollama(host, opener=opener)
+    except LocalAIError:
+        models = None
+    if models is None:
+        exe = _ollama_executable()
+        if exe is None:
+            if not sys.platform.startswith("win"):
+                raise LocalAIError(
+                    "Máy này chưa có Ollama. Hãy cài tại "
+                    "ollama.com/download rồi thử lại.")
+            note("Chưa có Ollama, đang tải bộ cài chính thức (khoảng 1 GB)...")
+            installer = _download_installer(progress, cancel, opener=opener)
+            note("Đang cài Ollama chạy ngầm, không cần thao tác...")
+            run = runner or subprocess.run
+            result = run(
+                [installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                timeout=900)
+            if getattr(result, "returncode", 0) not in (0, None):
+                raise LocalAIError(
+                    "Cài Ollama không thành công. Hãy cài thủ công tại "
+                    "ollama.com/download rồi thử lại.")
+            exe = _ollama_executable()
+        if exe:
+            try:
+                subprocess.Popen(
+                    [exe, "serve"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception:
+                pass
+        note("Đang chờ Ollama khởi động...")
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise LocalAICancelled("Đã hủy cài AI offline.")
+            try:
+                models = check_ollama(host, timeout=3, opener=opener)
+                break
+            except LocalAIError:
+                time.sleep(2)
+        if models is None:
+            raise LocalAIError(
+                "Ollama đã cài nhưng chưa khởi động được. Hãy mở ứng dụng "
+                "Ollama từ menu Start rồi thử lại.")
+    if not model_ready(models, model):
+        note(f"Đang tải mô hình {model} (chỉ tải một lần)...")
+        pull_model(model, host, progress=progress, cancel=cancel,
+                   opener=opener)
+    return (f"AI offline đã sẵn sàng: Ollama + {model}. "
+            "Từ giờ viết lại biên bản chạy được cả khi không có mạng.")
 
 
 def chunk_transcript(meeting: Meeting,

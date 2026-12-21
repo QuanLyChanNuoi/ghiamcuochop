@@ -87,3 +87,31 @@ class ModelKwargsTests(unittest.TestCase):
         self.assertNotIn('"inter_threads":', source)
         self.assertNotIn("inter_threads=", source)
         self.assertIn('"num_workers": 1', source)
+
+
+class OfflineAutoSetupTests(unittest.TestCase):
+    def test_recommend_model_by_ram(self):
+        from bienbanhop import local_ai
+        self.assertEqual(local_ai.recommend_local_model(4, 2)[0], "qwen3:1.7b")
+        self.assertEqual(local_ai.recommend_local_model(16, 4)[0], "qwen3:4b")
+        self.assertEqual(local_ai.recommend_local_model(32, 16)[0], "qwen3:8b")
+        self.assertEqual(local_ai.recommend_local_model(32, 4)[0], "qwen3:4b")
+
+    def test_ensure_offline_ai_when_already_ready(self):
+        import io
+        import json as _json
+        from bienbanhop import local_ai
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def opener(request, timeout=None):
+            return FakeResponse(_json.dumps(
+                {"models": [{"name": "qwen3:4b"}]}).encode())
+
+        message = local_ai.ensure_offline_ai(opener=opener)
+        self.assertIn("sẵn sàng", message)

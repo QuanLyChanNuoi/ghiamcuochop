@@ -232,6 +232,9 @@ class MeetingApp:
         )
         self.mode_badge.pack(side="right", padx=(12, 0), pady=(6, 0))
         self._refresh_mode_badge()
+        if self.settings.auto_offline_setup:
+            self.root.after(1500, lambda: self._auto_setup_offline(
+                announce=False))
         self.theme_button = ctk.CTkButton(
             header, text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
             width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
@@ -1888,6 +1891,45 @@ class MeetingApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _auto_setup_offline(self, announce: bool = True) -> None:
+        """Cài ngầm Ollama + mô hình vừa cấu hình máy, trong nền."""
+        if getattr(self, "_offline_setup_running", False):
+            return
+        self._offline_setup_running = True
+        model, reason = local_ai.recommend_local_model()
+        host = self.settings.ollama_host
+        if announce:
+            self.events.put((
+                "ollama_status",
+                f"Đang cài AI offline chạy ngầm: {reason}. "
+                "Bạn cứ dùng app bình thường."))
+        self.pull_cancel = threading.Event()
+        cancel = self.pull_cancel
+
+        def progress(done, total, status):
+            if total:
+                message = (f"{status} {done * 100 // total}% "
+                           f"({done / 1e9:.1f}/{total / 1e9:.1f} GB)")
+            else:
+                message = status
+            self.events.put(("ollama_status", message))
+
+        def worker() -> None:
+            try:
+                message = local_ai.ensure_offline_ai(
+                    host, model, progress=progress, cancel=cancel)
+                self.settings.local_model = model
+                self.settings.save()
+                self.events.put(("ollama_status", message))
+                self.events.put(("status", "🏠 " + message))
+            except Exception as exc:
+                self.events.put((
+                    "ollama_status", f"Cài AI offline chưa xong: {exc}"))
+            finally:
+                self._offline_setup_running = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def open_settings(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
         dialog.configure(fg_color=BG)
@@ -1971,13 +2013,36 @@ class MeetingApp:
             wraplength=560, justify="left",
         )
         self.ollama_status_label.grid(row=16, column=0, sticky="w")
+        _rec_model, _rec_reason = local_ai.recommend_local_model()
+        auto_offline_var = ctk.BooleanVar(
+            value=self.settings.auto_offline_setup)
+        ctk.CTkSwitch(
+            body,
+            text="Tự cài AI offline chạy ngầm (Ollama + mô hình vừa máy)",
+            variable=auto_offline_var, font=_font(12, bold=True),
+        ).grid(row=17, column=0, sticky="w", pady=(10, 4))
+        ctk.CTkLabel(
+            body,
+            text=f"Máy này: {_rec_reason} → mô hình {_rec_model}. Bật mục "
+                 "này, app tự tải/cài Ollama (khoảng 1 GB) và mô hình "
+                 "(khoảng 2,5 GB) trong nền khi có mạng, chỉ một lần; "
+                 "xong thì viết lại biên bản chạy offline hoàn toàn. "
+                 "Không bật thì không tự tải gì cả.",
+            font=_font(11), text_color=MUTED,
+            wraplength=560, justify="left",
+        ).grid(row=18, column=0, sticky="w")
+        ctk.CTkButton(
+            body, text="⚙ Cài AI offline tự động ngay", width=230,
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=lambda: self._auto_setup_offline(),
+        ).grid(row=19, column=0, sticky="w", pady=(8, 2))
 
         online_var = ctk.BooleanVar(value=self.settings.online_enabled)
         ctk.CTkSwitch(
             body,
             text="Bật AI online MIỄN PHÍ (Groq) khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
             variable=online_var, font=_font(12, bold=True),
-        ).grid(row=17, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=20, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="Chỉ dùng gói Free của Groq: chép lời Whisper Large v3 "
@@ -1989,19 +2054,19 @@ class MeetingApp:
                  "offline trên máy. Cuộc họp nhạy cảm thì tắt mục này.",
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
-        ).grid(row=18, column=0, sticky="w")
-        label(19, "Khóa API Groq miễn phí")
-        groq_key_entry = entry(20, self.settings.groq_api_key,
+        ).grid(row=21, column=0, sticky="w")
+        label(22, "Khóa API Groq miễn phí")
+        groq_key_entry = entry(23, self.settings.groq_api_key,
                                "Dán khóa gsk_... của bạn", show="•")
-        label(21, "Hoặc máy chủ trung gian dùng chung (không cần khóa riêng)")
+        label(24, "Hoặc máy chủ trung gian dùng chung (không cần khóa riêng)")
         proxy_url_entry = entry(
             22, self.settings.proxy_url,
             "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
-        label(23, "Mã truy cập chung của máy chủ")
-        proxy_token_entry = entry(24, self.settings.proxy_token,
+        label(26, "Mã truy cập chung của máy chủ")
+        proxy_token_entry = entry(27, self.settings.proxy_token,
                                   "Mã do người quản trị máy chủ cấp",
                                   show="•")
-        label(25, "Chép lời khi ghi âm")
+        label(28, "Chép lời khi ghi âm")
         stt_labels = {
             "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
             "offline": "Luôn offline trên máy (riêng tư nhất)",
@@ -2012,9 +2077,9 @@ class MeetingApp:
         ctk.CTkOptionMenu(body, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
              values=list(stt_labels.values()),
             variable=stt_var, font=_font(12),
-        ).grid(row=26, column=0, sticky="ew")
+        ).grid(row=29, column=0, sticky="ew")
         groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
-        groq_buttons.grid(row=27, column=0, sticky="ew", pady=(8, 2))
+        groq_buttons.grid(row=30, column=0, sticky="ew", pady=(8, 2))
         ctk.CTkButton(
             groq_buttons, text="Kiểm tra khóa Groq", width=180,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
@@ -2025,25 +2090,25 @@ class MeetingApp:
             text_color=MUTED,
             wraplength=560, justify="left",
         )
-        self.groq_status_label.grid(row=28, column=0, sticky="w")
+        self.groq_status_label.grid(row=31, column=0, sticky="w")
 
         ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
         ctk.CTkSwitch(
             body, text="Bật Gemini (chỉ khi chọn Gemini ở trên) - tùy chọn",
             variable=ai_var, font=_font(12, bold=True),
-        ).grid(row=29, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=32, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
                  "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
-        ).grid(row=30, column=0, sticky="w")
-        label(31, "Khóa API Gemini")
-        key_entry = entry(32, self.settings.gemini_api_key,
+        ).grid(row=33, column=0, sticky="w")
+        label(34, "Khóa API Gemini")
+        key_entry = entry(35, self.settings.gemini_api_key,
                           "Dán khóa API của bạn", show="•")
-        label(33, "Mô hình Gemini")
-        model_entry = entry(34, self.settings.gemini_model)
+        label(36, "Mô hình Gemini")
+        model_entry = entry(37, self.settings.gemini_model)
 
         final_var = ctk.BooleanVar(
             value=self.settings.auto_final_transcribe)
@@ -2051,7 +2116,7 @@ class MeetingApp:
             body,
             text="Tự chép lại chính xác cuối buổi (beam 5) sau khi dừng ghi",
             variable=final_var, font=_font(12, bold=True),
-        ).grid(row=35, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=38, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="Khuyên bật trên máy yếu: lúc họp app chép nhanh để xem "
@@ -2060,13 +2125,13 @@ class MeetingApp:
                  "người nói). Hủy giữa chừng không mất bản trực tiếp.",
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
-        ).grid(row=36, column=0, sticky="w")
+        ).grid(row=39, column=0, sticky="w")
         diar_var = ctk.BooleanVar(value=self.settings.auto_diarization)
         ctk.CTkSwitch(
             body,
             text="Tự nhận diện người phát biểu (mỗi người một màu)",
             variable=diar_var, font=_font(12, bold=True),
-        ).grid(row=37, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=40, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
             text="App tự tách giọng từng người ngay trên máy (không gửi "
@@ -2076,17 +2141,17 @@ class MeetingApp:
                  "này nếu muốn chọn người nói thủ công như trước.",
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
-        ).grid(row=38, column=0, sticky="w")
+        ).grid(row=41, column=0, sticky="w")
         update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
         ctk.CTkSwitch(
             body, text="Tự kiểm tra bản cập nhật khi mở app",
             variable=update_var, font=_font(12),
-        ).grid(row=39, column=0, sticky="w", pady=(16, 4))
+        ).grid(row=42, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=MUTED,
             justify="left",
-        ).grid(row=40, column=0, sticky="w", pady=(18, 4))
+        ).grid(row=43, column=0, sticky="w", pady=(18, 4))
 
         def save() -> None:
             self.settings.organization = org_entry.get().strip()

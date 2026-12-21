@@ -52,6 +52,7 @@ class Settings:
     ai_provider: str = "auto"  # auto | local | groq | gemini
     local_model: str = "qwen3:4b"
     ollama_host: str = "http://127.0.0.1:11434"
+    auto_offline_setup: bool = False  # tự cài ngầm Ollama + mô hình
     ai_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
