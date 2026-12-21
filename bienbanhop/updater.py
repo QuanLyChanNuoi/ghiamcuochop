@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import tempfile
 import urllib.request
 from dataclasses import dataclass
@@ -28,6 +29,14 @@ class ReleaseInfo:
     def label(self) -> str:
         return ".".join(map(str, self.version))
 
+def _urlopen(request, timeout=30):
+    try:
+        import certifi
+        context = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        context = ssl.create_default_context()
+    return urllib.request.urlopen(request, timeout=timeout, context=context)
+
 
 def parse_version(text: str) -> tuple[int, int, int] | None:
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (text or "").strip())
@@ -45,7 +54,7 @@ def fetch_latest_release(timeout: int = 8) -> ReleaseInfo:
             "User-Agent": "TroLyBienBanHop",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _urlopen(request, timeout=timeout) as response:
         release = json.loads(response.read().decode("utf-8"))
     version = parse_version(release.get("tag_name", ""))
     if version is None:
@@ -75,7 +84,7 @@ def download_installer(release: ReleaseInfo, on_progress=None) -> str:
     )
     sha256 = hashlib.sha256()
     downloaded = 0
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _urlopen(request, timeout=60) as response:
         total = int(response.headers.get("Content-Length") or 0)
         temp = tempfile.NamedTemporaryFile(
             prefix=f"TroLyBienBanHop-v{release.label}-",

@@ -23,3 +23,8 @@ Source: "dist\TroLyBienBanHop\*"; DestDir: "{app}"; Flags: ignoreversion recurse
 Name: "{autoprograms}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; WorkingDir: "{app}"
 ; Luôn tạo icon trên Desktop khi cài, không cần tick chọn trong trình cài đặt.
 Name: "{autodesktop}\Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"; Filename: "{app}\TroLyBienBanHop.exe"; IconFilename: "{app}\TroLyBienBanHop.exe"; WorkingDir: "{app}"
+
+[Run]
+; Cài/cập nhật xong tự mở lại ứng dụng (kể cả cài im lặng khi tự cập nhật),
+; chạy bằng quyền người dùng thường, không chạy quyền quản trị.
+Filename: "{app}\TroLyBienBanHop.exe"; Description: "Mở Trợ lý biên bản họp"; Flags: nowait postinstall runasoriginaluser
