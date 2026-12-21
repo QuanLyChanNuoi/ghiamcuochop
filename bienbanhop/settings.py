@@ -1,6 +1,7 @@
 """Cài đặt người dùng, lưu cục bộ tại ~/BienBanHop/settings.json."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from dataclasses import asdict, dataclass, field
@@ -74,6 +75,58 @@ class Settings:
     def beam_size(self) -> int:
         return {"fast": 1, "balanced": 3, "accurate": 5}.get(self.quality, 3)
 
+SECRET_FIELDS = ("gemini_api_key", "groq_api_key", "proxy_token")
+_DPAPI_PREFIX = "dpapi:"
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes | None:
+    """Windows DPAPI: mã hóa gắn với tài khoản Windows hiện tại."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD),
+                        ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        blob_out = Blob()
+        fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+        if not fn(ctypes.byref(blob_in), None, None, None, None, 0,
+                  ctypes.byref(blob_out)):
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+    except Exception:
+        return None
+
+
+def _protect_secret(value: str) -> str:
+    if not value or value.startswith(_DPAPI_PREFIX):
+        return value
+    encrypted = _dpapi(value.encode("utf-8"), True)
+    if encrypted is None:
+        return value  # không phải Windows: giữ nguyên như cũ
+    return _DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
+
+
+def _unprotect_secret(value: str) -> str:
+    if not value or not value.startswith(_DPAPI_PREFIX):
+        return value
+    try:
+        raw = base64.b64decode(value[len(_DPAPI_PREFIX):])
+    except Exception:
+        return ""
+    decrypted = _dpapi(raw, False)
+    return decrypted.decode("utf-8") if decrypted else ""
+
 
 def settings_path() -> str:
     return os.path.join(APP_HOME, "settings.json")
@@ -86,6 +139,8 @@ def load_settings() -> Settings:
             data = json.load(handle)
         known = {f.name for f in Settings.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         settings = Settings(**{k: v for k, v in data.items() if k in known})
+        for name in SECRET_FIELDS:
+            setattr(settings, name, _unprotect_secret(getattr(settings, name)))
         # Nâng cấp một lần: máy đang dùng mặc định cũ "small" chuyển lên
         # large-v3-turbo cho chép lời chính xác hơn.
         if settings.model == "small" and not data.get("model_upgraded_v2"):
@@ -101,6 +156,8 @@ def save_settings(settings: Settings) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         payload = asdict(settings)
+        for name in SECRET_FIELDS:
+            payload[name] = _protect_secret(payload[name])
         payload["model_upgraded_v2"] = True
         json.dump(payload, handle, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
