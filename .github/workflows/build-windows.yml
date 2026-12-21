@@ -43,18 +43,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-- name: Write bundled shared proxy token
-  shell: pwsh
-  env:
-    SHARED_APP_TOKEN: ${{ secrets.SHARED_APP_TOKEN }}
-  run: |
-    if ($env:SHARED_APP_TOKEN) {
-      @{ proxy_token = $env:SHARED_APP_TOKEN } |
-        ConvertTo-Json | Set-Content -Encoding utf8 proxy_defaults.json
-      Write-Host "proxy_defaults.json written from secret."
-    } else {
-      Write-Host "SHARED_APP_TOKEN secret not set; skipping."
-    }
+      - name: Write bundled shared proxy token
+        shell: pwsh
+        env:
+          SHARED_APP_TOKEN: ${{ secrets.SHARED_APP_TOKEN }}
+        run: |
+          if ($env:SHARED_APP_TOKEN) {
+            @{ proxy_token = $env:SHARED_APP_TOKEN } |
+              ConvertTo-Json | Set-Content -Encoding utf8 proxy_defaults.json
+            Write-Host "proxy_defaults.json written from secret."
+            } else {
+            Write-Host "SHARED_APP_TOKEN secret not set; skipping."
+              }
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm bien_ban_hop.spec
 
