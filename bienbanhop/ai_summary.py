@@ -7,6 +7,7 @@ xác nhận trước. Mọi tính năng còn lại của app chạy hoàn toàn 
 from __future__ import annotations
 
 import json
+import ssl
 import urllib.request
 
 from .minutes import TEMPLATES, build_live_minutes
@@ -77,7 +78,7 @@ def rewrite_minutes_with_gemini(
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context(cafile=__import__("certifi").where())) as response:
         data = json.loads(response.read().decode("utf-8"))
     try:
         parts = data["candidates"][0]["content"]["parts"]

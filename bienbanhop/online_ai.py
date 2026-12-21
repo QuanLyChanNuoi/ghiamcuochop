@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import urllib.error
+import ssl
 import urllib.request
 import uuid
 import wave
@@ -124,8 +125,21 @@ def _record(kind: str, seconds: float = 0) -> None:
 # Gọi Groq (OpenAI-compatible)
 # ----------------------------------------------------------------------
 
+def _ssl_context():
+    """Windows may lack CA roots for Python; certifi bundle fixes verify."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _urlopen(request, timeout=30):
+    return urllib.request.urlopen(request, timeout=timeout, context=_ssl_context())
+
+
 def _open(request, timeout: float, opener=None):
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or _urlopen
     try:
         return open_fn(request, timeout=timeout)
     except urllib.error.HTTPError as exc:

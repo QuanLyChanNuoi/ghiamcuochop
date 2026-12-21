@@ -2073,7 +2073,7 @@ class MeetingApp:
                                "Dán khóa gsk_... của bạn", show="•")
         label(24, "Hoặc máy chủ trung gian dùng chung (không cần khóa riêng)")
         proxy_url_entry = entry(
-            22, self.settings.proxy_url,
+            25, self.settings.proxy_url,
             "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
         label(26, "Mã truy cập chung của máy chủ")
         proxy_token_entry = entry(27, self.settings.proxy_token,
