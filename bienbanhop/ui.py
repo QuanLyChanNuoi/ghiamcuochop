@@ -362,11 +362,21 @@ class MeetingApp:
             self.mode_badge.configure(
                 text="  🔴 ONLINE LỖI · đang xử lý cục bộ  ",
                 text_color=RECORD_RED)
-        elif state == "checking":
-            self.mode_badge.configure(
-                text="  🟡 ĐANG KIỂM TRA ONLINE...  ", text_color=AMBER)
+        elif state in ("checking", "sending"):
+            self._blink_online_light()
         else:
             self._refresh_mode_badge()
+
+    def _blink_online_light(self, phase: bool = True) -> None:
+        """Đèn chớp khi đang gửi dữ liệu lên online."""
+        if getattr(self, "_online_light", "") not in ("checking", "sending"):
+            return
+        label = ("ĐANG KIỂM TRA ONLINE..." if self._online_light == "checking"
+                 else "ĐANG GỬI LÊN ONLINE...")
+        self.mode_badge.configure(
+            text=f"  {'🟢' if phase else '⚪'} {label}  ",
+            text_color=GREEN if phase else MUTED)
+        self.root.after(450, lambda: self._blink_online_light(not phase))
 
     def _refresh_mode_badge(self) -> None:
         """Huy hiệu góc trên: cho biết chép lời/viết lại đang đi đường nào."""
@@ -2208,6 +2218,12 @@ class MeetingApp:
             else:
                 self.level_warning.configure(text="")
             pending = self.transcriber.pending
+            if pending and self.settings.online_enabled and \
+                    getattr(self, "_online_light", "") != "sending":
+                self._set_online_light("sending")
+            elif not pending and \
+                    getattr(self, "_online_light", "") == "sending":
+                self._set_online_light("ok")
             self.live_status.configure(
                 text=(f"Đang chuyển {pending} câu..." if pending
                       else "Đang nghe - chữ và biên bản hiện trực tiếp"))
@@ -2320,6 +2336,7 @@ class MeetingApp:
                     text="Chuyển file thất bại", text_color=RECORD_RED)
             messagebox.showerror("Không chuyển được file ghi âm", message)
         elif kind == "ai_progress":
+            self._set_online_light("sending")
             done, total, message = payload
             if self.ai_progress_bar is not None and total:
                 self.ai_progress_bar.set(done / total)
@@ -2327,6 +2344,7 @@ class MeetingApp:
                 self.ai_progress_label.configure(text=message)
             self.set_status(message)
         elif kind == "ai_done":
+            self._set_online_light("ok")
             self._close_ai_progress()
             self.meeting.summary_override = payload
             self.auto_minutes_var.set(False)
