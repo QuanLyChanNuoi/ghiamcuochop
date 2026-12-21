@@ -76,9 +76,9 @@ def resolve_endpoint(settings) -> tuple[str, str, bool]:
     nếu đã cấu hình, không thì khóa riêng nhập trong Cài đặt.
     """
     personal = (getattr(settings, "groq_api_key", "") or "").strip()
-    if getattr(settings, "use_personal_api", False) and personal:
-        return personal, GROQ_BASE, False
     proxy_url = (getattr(settings, "proxy_url", "") or "").strip()
+    # Có địa chỉ máy chủ chung thì dùng máy chủ chung (Workers AI).
+    # Đăng ký khóa cá nhân sẽ xóa địa chỉ này nên không xung đột.
     if proxy_url:
         token = (getattr(settings, "proxy_token", "") or "").strip()
         return token, proxy_url.rstrip("/") + "/v1", True
