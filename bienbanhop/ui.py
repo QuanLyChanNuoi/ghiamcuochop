@@ -1814,7 +1814,8 @@ class MeetingApp:
                     hint = (f" (khóa đã dán dài {len(entered)} ký tự, "
                             f"bắt đầu bằng gsk_: "
                             f"{'có' if entered.startswith('gsk_') else 'không'}; "
-                            "khóa Groq chuẩn dài khoảng 56 ký tự)")
+                            "khóa Groq chuẩn dài khoảng 56 ký tự; "
+                            f"4 ký tự cuối app nhận: ...{entered[-4:]})")
                 self.events.put(("groq_status", str(exc) + hint))
                 return
             stt_ok = self.settings.groq_stt_model in models
