@@ -7,3 +7,6 @@ compatibility_date = "2026-12-01"
 #   APP_TOKEN     - mã truy cập chung phát cho người dùng app
 # Đặt bằng: wrangler secret put GROQ_API_KEY
 #           wrangler secret put APP_TOKEN
+
+[ai]
+binding = "AI"
