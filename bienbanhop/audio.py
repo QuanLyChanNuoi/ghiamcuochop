@@ -296,6 +296,100 @@ class Recorder:
         return self.elapsed
 
 
+# Định dạng ghi âm nhập được: điện thoại (m4a/aac/amr/3gp/caf...),
+# PC (wav/mp3/wma/webm...), máy ghi âm (mp3/wma/aiff...) và video
+# có tiếng (mp4/mkv/mov/ts...). PyAV/FFmpeg giải mã được hầu hết.
+SUPPORTED_AUDIO_EXTENSIONS = (
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".webm",
+    ".amr", ".awb", ".wma", ".mp4", ".m4b", ".3gp", ".3gpp",
+    ".aiff", ".aif", ".caf", ".mkv", ".mov", ".ts", ".mts", ".m2ts",
+    ".mp2", ".mpga", ".oga", ".spx", ".ra", ".ac3", ".eac3", ".dts",
+    ".alac", ".ape", ".wv", ".mka", ".avi", ".wmv", ".flv", ".f4v",
+)
+
+
+def import_filetypes() -> list[tuple[str, str]]:
+    """Danh sách lọc file cho hộp thoại chọn file ghi âm."""
+    patterns = " ".join("*" + ext for ext in SUPPORTED_AUDIO_EXTENSIONS)
+    return [
+        ("Tất cả file ghi âm", patterns),
+        ("Âm thanh", "*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus "
+                     "*.webm *.amr *.wma *.aiff *.aif *.caf"),
+        ("Video có tiếng", "*.mp4 *.mkv *.mov *.3gp *.ts *.avi *.wmv"),
+        ("Tất cả file", "*.*"),
+    ]
+
+
+class AudioImportError(Exception):
+    """File ghi âm không đọc/giải mã được."""
+
+
+def normalize_to_wav(source_path: str, dest_path: str) -> float:
+    """Giải mã mọi định dạng về WAV 16 kHz mono; trả về thời lượng (giây).
+
+    Dùng PyAV (đi kèm faster-whisper, đã đóng gói trong bản cài đặt).
+    File video chỉ lấy rãnh âm thanh đầu tiên. Ném AudioImportError với
+    thông báo tiếng Việt nêu rõ tên file nếu không đọc được.
+    """
+    name = os.path.basename(source_path)
+    ext = os.path.splitext(source_path)[1].lower() or "(không có đuôi)"
+    samples = _decode_to_mono16k(source_path)
+    if samples is None or samples.size == 0:
+        raise AudioImportError(
+            f"Không đọc được âm thanh trong file “{name}” (định dạng {ext}). "
+            "File có thể bị hỏng, bị khóa bản quyền (DRM), hoặc là video "
+            "không có rãnh tiếng. Hãy thử mở file bằng trình phát khác "
+            "để kiểm tra, hoặc xuất/chuyển file sang MP3/WAV rồi nhập lại.")
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+    tmp_path = dest_path + ".tmp"
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
+    with wave.open(tmp_path, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(pcm.tobytes())
+    os.replace(tmp_path, dest_path)
+    return samples.size / SAMPLE_RATE
+
+
+def _decode_to_mono16k(source_path: str) -> np.ndarray | None:
+    try:
+        import av
+    except ImportError:
+        av = None
+    if av is not None:
+        try:
+            chunks: list[np.ndarray] = []
+            with av.open(source_path) as container:
+                if not container.streams.audio:
+                    return None
+                stream = container.streams.audio[0]
+                resampler = av.AudioResampler(
+                    format="s16", layout="mono", rate=SAMPLE_RATE)
+                for frame in container.decode(stream):
+                    for out in resampler.resample(frame):
+                        chunks.append(
+                            out.to_ndarray().reshape(-1).astype(np.float32)
+                            / 32768.0)
+                for out in resampler.resample(None):
+                    chunks.append(
+                        out.to_ndarray().reshape(-1).astype(np.float32)
+                        / 32768.0)
+            if chunks:
+                return np.concatenate(chunks)
+            return None
+        except Exception:
+            pass  # thử đường dự phòng bên dưới
+    try:
+        from faster_whisper.audio import decode_audio
+
+        return np.asarray(
+            decode_audio(source_path, sampling_rate=SAMPLE_RATE),
+            dtype=np.float32)
+    except Exception:
+        return None
+
+
 def read_wav(path: str) -> tuple[np.ndarray, int]:
     """Đọc file WAV 16-bit mono/stereo thành float32 mono."""
     with wave.open(path, "rb") as wav:

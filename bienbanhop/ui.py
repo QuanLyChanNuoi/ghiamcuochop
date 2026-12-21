@@ -22,7 +22,15 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from . import ai_summary, exporter, local_ai, online_ai, updater
-from .audio import LevelMeter, Player, Recorder, list_input_devices
+from .audio import (
+    AudioImportError,
+    LevelMeter,
+    Player,
+    Recorder,
+    import_filetypes,
+    list_input_devices,
+    normalize_to_wav,
+)
 from .diarization import OnlineDiarizer
 from .display import compute_ui_layout, scaled_dialog_size
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
@@ -1646,39 +1654,44 @@ class MeetingApp:
                 "Đang bận", "Hãy chờ tác vụ hiện tại hoàn tất.")
             return
         path = filedialog.askopenfilename(
-            title="Chọn file ghi âm cuộc họp",
-            filetypes=[
-                ("File ghi âm", "*.wav *.mp3 *.m4a *.flac *.ogg *.opus *.webm"),
-                ("Tất cả", "*.*"),
-            ],
+            title="Chọn file ghi âm cuộc họp (điện thoại, PC, máy ghi âm...)",
+            filetypes=import_filetypes(),
         )
         if not path:
             return
         self.sync_form()
         previous = self.meeting
         meeting = Meeting(
-            title=os.path.splitext(os.path.basename(path))[0],
+            title=os.path.splitext(os.path.basename(path))[0] or "Cuộc họp nhập từ file",
             template=self.settings.template,
             chair=self.settings.default_chair,
             secretary=self.settings.default_secretary,
             participants=list(previous.participants),
         )
-        extension = os.path.splitext(path)[1].lower() or ".wav"
+        # Mọi định dạng đều được giải mã/chuẩn hóa về WAV 16 kHz mono để
+        # phát lại, tách người nói và chép lại cuối buổi hoạt động như
+        # bản ghi trực tiếp.
         stored_path = os.path.join(
-            self.store.audio_dir(), f"{meeting.id}{extension}")
-        try:
-            shutil.copyfile(path, stored_path)
-        except OSError as exc:
-            messagebox.showerror("Không sao chép được file", str(exc))
-            return
-        meeting.audio_path = stored_path
-        meeting.status = "recording"
-        meeting.started_at = time.time()
-        self.meeting = meeting
-        self.store.save_meeting(meeting)
-        self._show_meeting()
-        self.refresh_library()
-        self._transcribe_file_async(meeting, stored_path, replace=False)
+            self.store.audio_dir(), f"{meeting.id}.wav")
+        self.busy_file = True
+        self.record_status.configure(
+            text="Đang đọc và chuẩn hóa file ghi âm...", text_color=AMBER)
+        self.set_status(f"Đang nhập file: {os.path.basename(path)}")
+
+        def worker() -> None:
+            try:
+                duration = normalize_to_wav(path, stored_path)
+                self.events.put(
+                    ("import_ready", (meeting, stored_path, duration,
+                                      os.path.basename(path))))
+            except AudioImportError as exc:
+                self.events.put(("import_error", str(exc)))
+            except Exception as exc:
+                self.events.put((
+                    "import_error",
+                    f"Không nhập được file “{os.path.basename(path)}”: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def retranscribe_all(self) -> None:
         if self.recorder.recording or self.busy_file:
@@ -2306,6 +2319,26 @@ class MeetingApp:
             self.set_status(payload)
             if self._final_dialog_label is not None:
                 self._final_dialog_label.configure(text=payload)
+        elif kind == "import_ready":
+            meeting, stored_path, duration, original_name = payload
+            self.busy_file = False
+            meeting.audio_path = stored_path
+            meeting.duration_sec = duration
+            meeting.status = "recording"
+            meeting.started_at = time.time()
+            self.meeting = meeting
+            self.store.save_meeting(meeting)
+            self._show_meeting()
+            self.refresh_library()
+            self.set_status(
+                f"Đã nhập “{original_name}” "
+                f"({format_clock(duration)}), đang chép lời...")
+            self._transcribe_file_async(meeting, stored_path, replace=False)
+        elif kind == "import_error":
+            self.busy_file = False
+            self.record_status.configure(
+                text="Sẵn sàng ghi âm", text_color=ACCENT)
+            messagebox.showerror("Không nhập được file ghi âm", payload)
         elif kind == "file_done":
             meeting_id, segments, duration, replace = payload
             self.busy_file = False
