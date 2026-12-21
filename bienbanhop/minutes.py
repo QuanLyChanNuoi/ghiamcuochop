@@ -385,3 +385,55 @@ def render_minutes_text(
     lines.append("- Thành phần tham dự;")
     lines.append("- Lưu: VT.")
     return "\n".join(lines) + "\n"
+
+
+class RewriteCancelled(Exception):
+    """Người dùng hủy viết lại biên bản."""
+
+
+def chunk_transcript(meeting: Meeting,
+                     max_words: int = 400) -> list[str]:
+    """Chia transcript thành đoạn khoảng max_words từ, giữ nhãn người nói."""
+    chunks: list[str] = []
+    lines: list[str] = []
+    words = 0
+    current_speaker: Optional[str] = None
+    for seg in meeting.segments:
+        if seg.kind == "note" and seg.text.strip():
+            lines.append(f"(Ghi chú của thư ký: {seg.text.strip()})")
+            continue
+        if seg.kind != "speech" or not seg.text.strip():
+            continue
+        seg_words = len(seg.text.split())
+        if lines and words + seg_words > max_words:
+            chunks.append("\n".join(lines))
+            lines, words, current_speaker = [], 0, None
+        if seg.speaker != current_speaker:
+            current_speaker = seg.speaker
+            lines.append(f"{seg.speaker}: {seg.text.strip()}")
+        else:
+            lines.append(seg.text.strip())
+        words += seg_words
+    if lines:
+        chunks.append("\n".join(lines))
+    return chunks
+
+
+def build_chunk_prompt(meeting: Meeting, chunk: str,
+                       index: int, total: int) -> str:
+    return (
+        "Bạn là thư ký cuộc họp tại cơ quan hành chính Việt Nam. Dưới đây là "
+        f"phần {index}/{total} của bản chép lời cuộc họp \"{meeting.title}\". "
+        "Hãy viết lại phần này thành các đoạn văn biên bản mạch lạc, trang "
+        "trọng, đúng văn phong hành chính.\n"
+        "Yêu cầu bắt buộc:\n"
+        "- Giữ nguyên mọi số liệu, tên riêng, ngày tháng, tên cơ quan; tuyệt "
+        "đối không bịa thêm thông tin.\n"
+        "- Sửa lỗi chính tả do nhận diện giọng nói, bỏ từ đệm, câu lặp, "
+        "không đổi ý người phát biểu.\n"
+        "- Mỗi lượt phát biểu bắt đầu bằng \"- Tên người nói:\" rồi đến nội "
+        "dung đã viết lại.\n"
+        "- Chỉ trả về nội dung đã viết lại bằng tiếng Việt, không tiêu đề, "
+        "không giải thích, không trình bày quá trình suy nghĩ.\n\n"
+        f"Bản chép lời:\n{chunk}\n/no_think"
+    )

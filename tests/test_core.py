@@ -219,9 +219,9 @@ class _FakeResponse:
         return iter(self._lines)
 
 
-class TestLocalAI(unittest.TestCase):
+class TestChunkTranscript(unittest.TestCase):
     def test_chunk_transcript_keeps_speakers_and_splits(self):
-        from bienbanhop.local_ai import chunk_transcript
+        from bienbanhop.minutes import chunk_transcript
 
         meeting = sample_meeting()
         meeting.segments = [
@@ -232,55 +232,6 @@ class TestLocalAI(unittest.TestCase):
         chunks = chunk_transcript(meeting, max_words=400)
         self.assertGreaterEqual(len(chunks), 3)
         self.assertIn("Người 0:", chunks[0])
-
-    def test_rewrite_local_offline_flow(self):
-        import json as _json
-
-        from bienbanhop.local_ai import rewrite_minutes_local
-
-        calls = []
-
-        def fake_opener(request, timeout=None):
-            url = request.full_url
-            calls.append(url)
-            if url.endswith("/api/tags"):
-                body = _json.dumps(
-                    {"models": [{"name": "qwen3:4b"}]}).encode()
-                return _FakeResponse([body])
-            if url.endswith("/api/chat"):
-                payload = _json.loads(request.data.decode())
-                self.assertFalse(payload["think"])
-                self.assertEqual(payload["options"]["num_ctx"], 4096)
-                line = _json.dumps(
-                    {"message": {"content": "- Nguyễn Văn A: Nội dung đã "
-                                            "viết lại mạch lạc."},
-                     "done": True}).encode() + b"\n"
-                return _FakeResponse([line])
-            if url.endswith("/api/generate"):
-                return _FakeResponse([b"{}"])
-            raise AssertionError(url)
-
-        progress = []
-        text = rewrite_minutes_local(
-            sample_meeting(), organization="CHI CỤC CHĂN NUÔI VÀ THÚ Y",
-            opener=fake_opener,
-            progress=lambda d, t, m: progress.append((d, t)))
-        self.assertIn("Nội dung đã viết lại mạch lạc", text)
-        self.assertIn("KẾT LUẬN VÀ PHÂN CÔNG", text)
-        self.assertTrue(any(u.endswith("/api/generate") for u in calls))
-        self.assertTrue(progress)
-
-    def test_rewrite_local_missing_model(self):
-        import json as _json
-
-        from bienbanhop.local_ai import LocalAIError, rewrite_minutes_local
-
-        def fake_opener(request, timeout=None):
-            body = _json.dumps({"models": []}).encode()
-            return _FakeResponse([body])
-
-        with self.assertRaises(LocalAIError):
-            rewrite_minutes_local(sample_meeting(), opener=fake_opener)
 
 
 class TestOnlineAI(unittest.TestCase):
@@ -332,6 +283,51 @@ class TestOnlineAI(unittest.TestCase):
 
         text = online_ai.chat_groq("prompt", "gsk_test", opener=fake_opener)
         self.assertEqual(text, "- A: Nội dung.")
+
+    def test_shared_busy_409_and_client_header(self):
+        import io as _io
+        import urllib.error as _err
+
+        import numpy as _np
+
+        from bienbanhop import online_ai
+
+        seen = {}
+
+        def busy_opener(request, timeout=None):
+            seen["client"] = request.get_header("X-client-id")
+            raise _err.HTTPError(
+                request.full_url, 409, "Conflict", None,
+                _io.BytesIO(b'{"error":{"message":"shared_busy"}}'))
+
+        audio = _np.zeros(16000 * 3, dtype=_np.float32)
+        with self.assertRaises(online_ai.OnlineAIError) as ctx:
+            online_ai.transcribe_groq(
+                audio, "token", opener=busy_opener,
+                base_url="https://proxy.example/v1", client_id="may-2")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertTrue(ctx.exception.shared_busy)
+        self.assertIn("đang có người khác sử dụng", str(ctx.exception))
+        self.assertEqual(seen["client"], "may-2")
+
+    def test_personal_key_precedence_and_defaults(self):
+        from bienbanhop import online_ai
+        from bienbanhop.settings import DEFAULT_PROXY_URL, Settings
+
+        settings = Settings()
+        self.assertEqual(settings.proxy_url, DEFAULT_PROXY_URL)
+        self.assertTrue(settings.client_id)
+        settings.proxy_token = "ma-chung"
+        key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
+        self.assertTrue(using_proxy)
+        self.assertEqual(key, "ma-chung")
+        # Đã đăng ký khóa cá nhân: gọi thẳng Groq, bỏ máy chủ chung.
+        settings.groq_api_key = "gsk_ca_nhan"
+        settings.use_personal_api = True
+        key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
+        self.assertFalse(using_proxy)
+        self.assertEqual(key, "gsk_ca_nhan")
+        self.assertEqual(base_url, online_ai.GROQ_BASE)
 
     def test_map_time_and_online_fallback(self):
         import numpy as _np

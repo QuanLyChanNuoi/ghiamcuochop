@@ -35,15 +35,19 @@ lại bằng AI tùy chọn, mặc định tắt).
 - **Xuất Word đúng thể thức hành chính** (quốc hiệu, tiêu ngữ, bảng phân
   công, chữ ký thư ký/chủ trì), TXT, Markdown, phụ đề SRT, JSON, CSV việc
   cần làm.
-- **Lai online/offline tự chuyển đổi, chỉ dùng gói miễn phí**: có Wi-Fi
-  thì chép lời và viết lại bằng **Groq Free** (Whisper Large v3 Turbo +
-  Qwen) cho nhanh, nhẹ máy; mất mạng hoặc hết hạn mức miễn phí thì tự
-  quay về **offline trên máy** (Whisper + Ollama Qwen3-4B), không mất câu
-  nào và không phát sinh phí. Bật trong Cài đặt bằng khóa Groq miễn phí
-  tự tạo tại console.groq.com/keys (không cần thẻ thanh toán); mặc định
-  tắt, cuộc họp nhạy cảm nên để tắt. App tự đếm hạn mức miễn phí trong
-  ngày và chuyển offline trước khi chạm trần. Gemini vẫn là lựa chọn
-  thay thế bằng khóa API của người dùng.
+- **Groq Free online làm cả chép lời và viết lại, chỉ dùng gói miễn
+  phí**: có Wi-Fi thì chép lời và viết lại bằng **Groq Free** (Whisper
+  Large v3 Turbo + Qwen) cho nhanh, nhẹ máy cơ quan yếu (không chạy AI
+  cục bộ nữa). Địa chỉ máy chủ dùng chung của nhóm (3-5 người) và mã
+  truy cập được **điền sẵn khi cài app**, dùng ngay không phải nhập.
+  API dùng chung chỉ phục vụ **một máy tại một thời điểm** để không
+  tranh hạn mức: người thứ hai dùng cùng lúc sẽ thấy thông báo và khung
+  đăng ký khóa Groq cá nhân miễn phí (console.groq.com/keys, không cần
+  thẻ thanh toán); lưu khóa riêng xong app dùng khóa cá nhân đó, không
+  dùng chung nữa. Mất mạng/hết hạn mức thì chép lời tự về Whisper trên
+  máy và biên bản trực tiếp theo luật vẫn xuất Word được. App tự đếm
+  hạn mức miễn phí trong ngày. Gemini vẫn là lựa chọn thay thế bằng
+  khóa API của người dùng.
 - Giao diện sáng/tối, phím tắt, tự kiểm tra và cài đặt cập nhật từ GitHub
   Releases (bắt buộc đối chiếu SHA-256 trước khi cài).
 
@@ -65,8 +69,12 @@ lại bằng AI tùy chọn, mặc định tắt).
 
 - Thư viện, bản ghi âm, file xuất bản và cài đặt nằm tại
   `C:\Users\<tên người dùng>\BienBanHop\`.
-- Khóa API Gemini (nếu nhập) chỉ lưu trong `settings.json` trên máy này.
-  Không chia sẻ file này.
+- Khóa API (Groq cá nhân/Gemini, mã truy cập chung) lưu trong
+  `settings.json` trên máy này, mã hóa bằng DPAPI của Windows. Không
+  chia sẻ file này.
+- Mã truy cập máy chủ dùng chung điền sẵn trong bản cài lấy từ secret
+  `SHARED_APP_TOKEN` của repo GitHub lúc đóng gói (xem mục dưới), không
+  nằm trong mã nguồn công khai.
 
 ## Tải bản cài đặt
 
@@ -78,6 +86,17 @@ gói và phát hành phiên bản mới (dạng `1.0.x`) trên **GitHub Releases
 
 Ứng dụng tự kiểm tra phiên bản khi khởi động và cài đặt cập nhật sau khi
 đối chiếu mã SHA-256.
+
+## Đóng gói bản cài có sẵn mã truy cập dùng chung (làm một lần)
+
+Chủ repo vào GitHub → repo `ghiamcuochop` → **Settings → Secrets and
+variables → Actions → New repository secret**, tạo secret tên
+`SHARED_APP_TOKEN` với giá trị là mã truy cập chung (đúng mã `APP_TOKEN`
+đã đặt trên Cloudflare Worker). Từ đó mỗi bản đóng gói bằng GitHub
+Actions tự kèm mã này trong app, người cài không phải nhập. Chưa tạo
+secret thì app vẫn build/chạy bình thường, chỉ là ô mã truy cập trống.
+Đổi mã: sửa secret `APP_TOKEN` trên Cloudflare và `SHARED_APP_TOKEN`
+trên GitHub rồi đóng gói bản mới.
 
 ## Chạy từ mã nguồn (Windows)
 
@@ -104,7 +123,6 @@ iscc troly_bien_ban_hop.iss
 | `bienbanhop/storage.py` | Thư viện SQLite, tự lưu từng câu, khôi phục phiên ghi dở |
 | `bienbanhop/exporter.py` | Xuất Word hành chính, TXT/Markdown/SRT/JSON/CSV |
 | `bienbanhop/online_ai.py` | AI online miễn phí Groq Free (chép lời + viết lại), đếm hạn mức, tự về offline |
-| `bienbanhop/local_ai.py` | Viết lại biên bản bằng AI cục bộ offline (Ollama + Qwen3-4B, chia đoạn cho máy yếu) |
 | `bienbanhop/ai_summary.py` | Viết lại biên bản bằng Gemini (tùy chọn thay thế) |
 | `bienbanhop/updater.py` | Cập nhật tự động có kiểm tra SHA-256 |
 | `bienbanhop/ui.py` | Giao diện 3 cột CustomTkinter |

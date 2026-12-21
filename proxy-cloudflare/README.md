@@ -22,21 +22,28 @@ nhật ngay.
 
 ## Phát cho người dùng
 
-Trong app: **Cài đặt → bật AI online MIỄN PHÍ → dán địa chỉ máy chủ và
-mã truy cập chung → Kiểm tra → Lưu**. Người dùng không cần khóa Groq
-riêng và không thấy khóa của bạn.
+Bản cài chính thức đã **điền sẵn địa chỉ máy chủ + mã truy cập chung**
+(mã lấy từ secret `SHARED_APP_TOKEN` của repo GitHub lúc đóng gói,
+không nằm trong mã nguồn công khai): cài xong dùng ngay, không phải
+nhập gì. Nhóm 3-5 người dùng chung được, nhưng **một thời điểm chỉ một
+máy** dùng API chung (máy chủ nhận biết qua mã định danh từng máy app
+gửi kèm, cửa sổ 120 giây). Người thứ hai dùng cùng lúc nhận thông báo
+"API dùng chung đang có người sử dụng" kèm khung đăng ký khóa Groq cá
+nhân miễn phí; lưu khóa riêng xong app của người đó dùng khóa cá nhân,
+không dùng chung nữa. Người dùng không thấy khóa Groq của bạn.
 
 ## Đổi khóa / đổi mã
 
 - Đổi khóa Groq: sửa secret `GROQ_API_KEY` trên Cloudflare, xong.
   Mọi máy dùng tiếp bình thường, không cần làm gì thêm.
 - Đổi mã truy cập chung (khi mã bị phát tán ngoài ý muốn): sửa secret
-  `APP_TOKEN` rồi báo mã mới cho người dùng nhập lại trong Cài đặt.
+  `APP_TOKEN` trên Cloudflare và secret `SHARED_APP_TOKEN` trên GitHub
+  rồi đóng gói/phát hành bản app mới; người dùng cập nhật là có mã mới.
 
 ## Giới hạn miễn phí
 
 Cloudflare Workers Free cho 100.000 yêu cầu/ngày, thừa cho nhu cầu họp.
-Giới hạn thật nằm ở gói Groq Free dùng chung: khoảng 2 giờ chép lời và
-100 lượt viết lại mỗi ngày cho **tất cả** người dùng cộng lại; hết hạn
-mức app tự chuyển offline. Họp nhiều người cùng lúc thường xuyên thì
-mỗi người một khóa Groq riêng vẫn thoải mái hơn.
+Giới hạn thật nằm ở gói Groq Free dùng chung cho **tất cả** người dùng
+cộng lại; hết hạn mức app tự chuyển chép lời offline và giữ biên bản
+trực tiếp theo luật. Việc nhận biết "đang có người dùng" lưu trong bộ
+nhớ từng isolate của Cloudflare nên là xấp xỉ, đủ cho nhóm nhỏ.

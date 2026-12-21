@@ -4,9 +4,42 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
+import uuid
 from dataclasses import asdict, dataclass, field
 
 APP_HOME = os.path.join(os.path.expanduser("~"), "BienBanHop")
+
+# Máy chủ dùng chung của nhóm (3-5 người): địa chỉ điền sẵn khi cài app.
+# Mã truy cập chung KHÔNG nằm trong mã nguồn công khai; bản đóng gói
+# chính thức kèm file proxy_defaults.json sinh lúc build từ secret
+# SHARED_APP_TOKEN trên GitHub Actions (file này bị .gitignore).
+DEFAULT_PROXY_URL = "https://tro-ly-bien-ban-hop.qlcn.workers.dev"
+
+
+def bundled_proxy_token() -> str:
+    """Đọc mã truy cập chung đóng gói kèm bản cài (thiếu file -> rỗng)."""
+    candidates = []
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        candidates.append(os.path.join(bundle_dir, "proxy_defaults.json"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.abspath(sys.executable)),
+        "proxy_defaults.json"))
+    candidates.append(os.path.join(os.getcwd(), "proxy_defaults.json"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "proxy_defaults.json"))
+    for path in candidates:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+            token = str(data.get("proxy_token", "")).strip()
+            if token:
+                return token
+        except (OSError, ValueError, AttributeError):
+            continue
+    return ""
 
 APP_NAME = "Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi"
 COPYRIGHT_LINE = (
@@ -47,13 +80,9 @@ class Settings:
     # dòng chép lời. Bấm thẻ tên thành phần vẫn thắng và cụm giọng học
     # tên đó. Tắt thì quay về chọn người nói thủ công bằng thẻ tên.
     auto_diarization: bool = True
-    # Viết lại biên bản bằng AI. Mặc định dùng AI cục bộ qua Ollama
-    # (Qwen3-4B, chạy offline, tối ưu cho máy CPU yếu); Gemini là lựa chọn
-    # thay thế cần mạng và khóa API riêng, mặc định tắt.
-    ai_provider: str = "auto"  # auto | local | groq | gemini
-    local_model: str = "qwen3:4b"
-    ollama_host: str = "http://127.0.0.1:11434"
-    auto_offline_setup: bool = False  # tự cài ngầm Ollama + mô hình
+    # Viết lại biên bản bằng AI online miễn phí (Groq). Máy cơ quan yếu
+    # không chạy AI cục bộ nữa; Gemini là lựa chọn thay thế, mặc định tắt.
+    ai_provider: str = "auto"  # auto | groq | gemini ("local" cũ -> auto)
     ai_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
@@ -61,15 +90,26 @@ class Settings:
     # tắt: chỉ khi người dùng tự nhập khóa miễn phí và bật cho phép thì
     # âm thanh/nội dung mới được gửi ra ngoài khi có mạng. Hết hạn mức
     # miễn phí hoặc mất mạng, app tự quay về xử lý trên máy.
-    online_enabled: bool = False
+    online_enabled: bool = True  # điền sẵn máy chủ dùng chung khi cài
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_chat_model: str = "qwen/qwen3.8-27b"
     stt_mode: str = "auto"  # auto | offline | online
     # Máy chủ trung gian dùng chung (Cloudflare Worker): khóa Groq nằm
     # trên máy chủ, người dùng chỉ nhập địa chỉ + mã truy cập chung.
-    proxy_url: str = ""
+    proxy_url: str = DEFAULT_PROXY_URL
     proxy_token: str = ""
+
+    # API dùng chung chỉ phục vụ 1 máy tại một thời điểm: mỗi máy có một
+    # mã định danh ổn định để máy chủ nhận biết ai đang dùng.
+    client_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    # True khi người dùng đã đăng ký khóa Groq cá nhân (do API dùng chung
+    # đang bận): từ đó app gọi thẳng Groq bằng khóa riêng, bỏ máy chủ chung.
+    use_personal_api: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.use_personal_api and not self.proxy_token:
+            self.proxy_token = bundled_proxy_token()
 
     @property
     def beam_size(self) -> int:
@@ -143,6 +183,15 @@ def load_settings() -> Settings:
             setattr(settings, name, _unprotect_secret(getattr(settings, name)))
         # Nâng cấp một lần: máy đang dùng mặc định cũ "small" chuyển lên
         # large-v3-turbo cho chép lời chính xác hơn.
+        if settings.ai_provider not in ("auto", "groq", "gemini"):
+            settings.ai_provider = "auto"  # "local" (Ollama) đã bị gỡ bỏ
+        if not settings.client_id:
+            settings.client_id = str(uuid.uuid4())
+        if not settings.use_personal_api:
+            if not settings.proxy_url:
+                settings.proxy_url = DEFAULT_PROXY_URL
+            if not settings.proxy_token:
+                settings.proxy_token = bundled_proxy_token()
         if settings.model == "small" and not data.get("model_upgraded_v2"):
             settings.model = "large-v3-turbo"
         return settings

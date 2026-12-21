@@ -184,12 +184,15 @@ class StreamingTranscriber:
         on_status,
         on_error,
         speaker_provider,
+        on_shared_busy=None,
     ) -> None:
         self.models = models
         self.on_segment = on_segment
         self.on_status = on_status
         self.on_error = on_error
         self.speaker_provider = speaker_provider
+        self.on_shared_busy = on_shared_busy
+        self._shared_busy_notified = False
         self.model_name = "large-v3-turbo"
         self.device = "cpu"
         self.beam_size = 3
@@ -213,7 +216,14 @@ class StreamingTranscriber:
         self.glossary = glossary
         self.online_config = online_config
         self._online_cooldown_until = 0.0
+        self._shared_busy_notified = False
         self._buffer = []
+
+    def update_online_config(self, online_config: dict | None) -> None:
+        """Đổi đường online giữa buổi ghi (vd vừa lưu khóa cá nhân)."""
+        self.online_config = online_config
+        self._online_cooldown_until = 0.0
+        self._shared_busy_notified = False
 
     def flush(self) -> None:
         """Đẩy nốt đoạn đang gom online khi dừng ghi âm."""
@@ -297,15 +307,35 @@ class StreamingTranscriber:
         audio = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
         try:
             self.on_status("🌐 Đang chép lời online miễn phí (Groq)...")
+            base_url = cfg.get("base_url") or (
+                cfg.get("proxy_url", "").rstrip("/") + "/v1"
+                if cfg.get("proxy_url") else online_ai.GROQ_BASE)
             segments = online_ai.transcribe_groq(
                 audio,
                 api_key=cfg.get("proxy_token") or cfg.get("api_key", ""),
                 model=cfg.get("stt_model", online_ai.DEFAULT_GROQ_STT_MODEL),
                 prompt=self._initial_prompt(),
-                base_url=(cfg.get("proxy_url", "").rstrip("/") + "/v1"
-                          if cfg.get("proxy_url") else online_ai.GROQ_BASE),
+                base_url=base_url,
+                client_id=cfg.get("client_id", ""),
             )
         except Exception as exc:
+            if getattr(exc, "shared_busy", False):
+                # API dùng chung đang có người khác dùng: tạm dừng online
+                # 10 phút, báo giao diện MỘT lần để hiện khung đăng ký
+                # khóa cá nhân; đoạn đã gom vẫn chép offline để không
+                # mất chữ, các câu sau hiện rõ trạng thái chờ đăng ký.
+                self._online_cooldown_until = time.monotonic() + 600
+                self.on_status(
+                    "⚠ API dùng chung đang có người sử dụng. "
+                    "Hãy đăng ký khóa Groq cá nhân miễn phí trong khung "
+                    "hiện lên để chép lời online bằng khóa riêng.")
+                if not self._shared_busy_notified:
+                    self._shared_busy_notified = True
+                    if self.on_shared_busy is not None:
+                        self.on_shared_busy()
+                for utterance in buffered:
+                    self._transcribe_local(utterance)
+                return
             # Mất mạng / hết hạn mức free / lỗi khóa: nghỉ online một lúc
             # rồi chép lại chính đoạn này bằng mô hình trên máy.
             quota = getattr(exc, "quota_exhausted", False)

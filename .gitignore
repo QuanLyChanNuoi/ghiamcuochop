@@ -16,3 +16,4 @@ settings.json
 .env
 assets/icon.ico
 assets/icon.png
+proxy_defaults.json

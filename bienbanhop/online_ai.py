@@ -7,7 +7,7 @@ Nguyên tắc "chỉ dùng cái free":
   quay về xử lý offline trên máy.
 - Có bộ đếm hạn mức trong ngày ngay trong app (thấp hơn hạn mức Free của
   Groq) để chủ động chuyển offline trước khi chạm trần: chép lời tối đa
-  90 yêu cầu / 6.600 giây âm thanh mỗi ngày, viết lại tối đa 90 yêu cầu.
+  600 yêu cầu / 21.600 giây âm thanh mỗi ngày, viết lại tối đa 300 yêu cầu.
 - Âm thanh luôn được ghi xuống máy trước; online chỉ là đường tăng tốc,
   lỗi mạng không làm mất nội dung cuộc họp.
 """
@@ -29,8 +29,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .local_ai import LocalAICancelled, build_chunk_prompt, chunk_transcript
-from .minutes import render_minutes_text
+from .minutes import RewriteCancelled, build_chunk_prompt, chunk_transcript, render_minutes_text
 from .models import Meeting
 from .settings import APP_HOME
 
@@ -57,6 +56,33 @@ class OnlineAIError(RuntimeError):
     @property
     def quota_exhausted(self) -> bool:
         return self.status == 429
+
+    @property
+    def shared_busy(self) -> bool:
+        """API dùng chung đang có người khác sử dụng (máy chủ trả 409)."""
+        return self.status == 409
+
+
+SHARED_BUSY_MESSAGE = (
+    "API dùng chung đang có người khác sử dụng. Hãy tạo khóa Groq "
+    "miễn phí của riêng bạn để dùng cá nhân, không phải chờ người kia.")
+
+
+def resolve_endpoint(settings) -> tuple[str, str, bool]:
+    """Chọn đường gọi Groq: (khóa/mã, base_url, có dùng máy chủ chung?).
+
+    Khóa cá nhân đã đăng ký (use_personal_api) thắng máy chủ dùng chung.
+    Chưa đăng ký thì giữ nguyên hành vi cũ: ưu tiên máy chủ dùng chung
+    nếu đã cấu hình, không thì khóa riêng nhập trong Cài đặt.
+    """
+    personal = (getattr(settings, "groq_api_key", "") or "").strip()
+    if getattr(settings, "use_personal_api", False) and personal:
+        return personal, GROQ_BASE, False
+    proxy_url = (getattr(settings, "proxy_url", "") or "").strip()
+    if proxy_url:
+        token = (getattr(settings, "proxy_token", "") or "").strip()
+        return token, proxy_url.rstrip("/") + "/v1", True
+    return personal, GROQ_BASE, False
 
 
 # ----------------------------------------------------------------------
@@ -151,6 +177,8 @@ def _open(request, timeout: float, opener=None):
             detail = exc.read().decode("utf-8", "ignore")[:300]
         except Exception:
             pass
+        if exc.code == 409:
+            raise OnlineAIError(SHARED_BUSY_MESSAGE, status=409) from exc
         if exc.code == 429:
             raise OnlineAIError(
                 "Đã hết hạn mức miễn phí của Groq hôm nay, app chuyển "
@@ -167,11 +195,22 @@ def _open(request, timeout: float, opener=None):
             f"Không có kết nối tới Groq (mất mạng?): {exc}") from exc
 
 
+def _headers(api_key: str, client_id: str = "",
+             extra: dict | None = None) -> dict:
+    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    if client_id:
+        # Máy chủ dùng chung dùng mã này để biết máy nào đang dùng API.
+        headers["X-Client-Id"] = client_id
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def check_groq(api_key: str, timeout: float = 8, opener=None,
-               base_url: str = GROQ_BASE) -> list[str]:
+               base_url: str = GROQ_BASE, client_id: str = "") -> list[str]:
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}/models",
-        headers={"Authorization": f"Bearer {api_key.strip()}"},
+        headers=_headers(api_key, client_id),
         method="GET",
     )
     with _open(request, timeout, opener) as response:
@@ -218,6 +257,7 @@ def _transcribe_once(
     timeout: float = 60,
     opener=None,
     base_url: str = GROQ_BASE,
+    client_id: str = "",
 ) -> list[dict]:
     """Chép lời một đoạn âm thanh; trả về các đoạn {start, end, text}."""
     seconds = len(audio) / 16000.0
@@ -237,10 +277,8 @@ def _transcribe_once(
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}/audio/transcriptions",
         data=body,
-        headers={
-            "Authorization": f"Bearer {api_key.strip()}",
-            "Content-Type": content_type,
-        },
+        headers=_headers(api_key, client_id,
+                         {"Content-Type": content_type}),
         method="POST",
     )
     with _open(request, timeout, opener) as response:
@@ -267,12 +305,13 @@ STT_FALLBACK_MODEL = "whisper-large-v3"
 
 
 def transcribe_groq(audio, api_key, model=DEFAULT_GROQ_STT_MODEL, prompt="",
-                    timeout=60, opener=None, base_url=GROQ_BASE):
+                    timeout=60, opener=None, base_url=GROQ_BASE,
+                    client_id=""):
     """Chép lời online; mô hình chính hết hạn mức thì thử mô hình Whisper
     còn lại (hạn mức Free tính riêng theo từng mô hình) trước khi về offline."""
     try:
         return _transcribe_once(audio, api_key, model, prompt, timeout,
-                                opener, base_url)
+                                opener, base_url, client_id)
     except OnlineAIError as exc:
         if exc.status != 429 or model == STT_FALLBACK_MODEL:
             raise
@@ -281,7 +320,7 @@ def transcribe_groq(audio, api_key, model=DEFAULT_GROQ_STT_MODEL, prompt="",
         if "trần tự đặt" in str(exc):
             raise
         return _transcribe_once(audio, api_key, STT_FALLBACK_MODEL, prompt,
-                                timeout, opener, base_url)
+                                timeout, opener, base_url, client_id)
 
 
 def chat_groq(
@@ -291,6 +330,7 @@ def chat_groq(
     timeout: float = 120,
     opener=None,
     base_url: str = GROQ_BASE,
+    client_id: str = "",
 ) -> str:
     if not chat_quota_left():
         raise OnlineAIError(
@@ -304,10 +344,8 @@ def chat_groq(
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key.strip()}",
-            "Content-Type": "application/json",
-        },
+        headers=_headers(api_key, client_id,
+                         {"Content-Type": "application/json"}),
         method="POST",
     )
     with _open(request, timeout, opener) as response:
@@ -333,6 +371,7 @@ def rewrite_minutes_groq(
     cancel: Optional[threading.Event] = None,
     opener=None,
     base_url: str = GROQ_BASE,
+    client_id: str = "",
 ) -> str:
     """Viết lại biên bản bằng Groq Free, chia đoạn như bản offline."""
     if not api_key.strip():
@@ -345,7 +384,7 @@ def rewrite_minutes_groq(
     rewritten: list[str] = []
     for index, chunk in enumerate(chunks, 1):
         if cancel is not None and cancel.is_set():
-            raise LocalAICancelled("Đã hủy viết lại biên bản.")
+            raise RewriteCancelled("Đã hủy viết lại biên bản.")
         if progress is not None:
             progress(index - 1, len(chunks),
                      f"Đang viết lại đoạn {index}/{len(chunks)} "
@@ -353,7 +392,8 @@ def rewrite_minutes_groq(
         prompt = build_chunk_prompt(meeting, chunk, index, len(chunks))
         try:
             rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
-                                       base_url=base_url))
+                                       base_url=base_url,
+                                       client_id=client_id))
         except OnlineAIError as exc:
             if exc.status != 429 or "trần tự đặt" in str(exc):
                 raise
@@ -364,10 +404,11 @@ def rewrite_minutes_groq(
                          "chờ 20 giây rồi viết tiếp...")
             for _ in range(20):
                 if cancel is not None and cancel.is_set():
-                    raise LocalAICancelled("Đã hủy viết lại biên bản.")
+                    raise RewriteCancelled("Đã hủy viết lại biên bản.")
                 time.sleep(1)
             rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
-                                       base_url=base_url))
+                                       base_url=base_url,
+                                       client_id=client_id))
         if progress is not None:
             progress(index, len(chunks),
                      f"Đã viết xong đoạn {index}/{len(chunks)}.")

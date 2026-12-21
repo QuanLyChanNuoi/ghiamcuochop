@@ -19,6 +19,30 @@ const ALLOWED_CHAT_MODELS = new Set([
 const MAX_BODY_BYTES = 8 * 1024 * 1024; // đoạn 45 giây WAV khoảng 1,5 MB
 const MAX_CHAT_TOKENS = 2000;
 
+// API dùng chung chỉ phục vụ 1 máy tại một thời điểm (nhóm 3-5 người
+// dùng chung khóa của chủ máy chủ, nhưng không dùng đồng thời để khỏi
+// tranh hạn mức). App gửi header X-Client-Id (mã ổn định của từng máy);
+// máy khác gọi trong vòng 120 giây sau lần gọi gần nhất của máy đang
+// dùng sẽ nhận HTTP 409 {error:{message:"shared_busy"}} và app hiện
+// khung đăng ký khóa Groq cá nhân miễn phí cho người đó.
+// Lưu ý: bộ nhớ này nằm trong từng isolate của Cloudflare nên chỉ là
+// xấp xỉ (hai isolate khác nhau có thể không thấy nhau); đủ dùng cho
+// nhóm nhỏ, không phải khóa cứng tuyệt đối.
+const BUSY_WINDOW_MS = 120 * 1000;
+const activeClients = new Map(); // clientId -> lastSeen (ms)
+
+function sharedBusy(clientId, now = Date.now()) {
+  for (const [id, lastSeen] of activeClients) {
+    if (now - lastSeen > BUSY_WINDOW_MS) activeClients.delete(id);
+  }
+  if (!clientId) return false; // app cũ không gửi mã: cho qua như trước
+  for (const id of activeClients.keys()) {
+    if (id !== clientId) return true;
+  }
+  activeClients.set(clientId, now);
+  return false;
+}
+
 function jsonError(status, message) {
   return new Response(JSON.stringify({ error: { message } }), {
     status,
@@ -53,6 +77,14 @@ export default {
       request.method === "GET" && url.pathname === "/v1/models";
     if (!isTranscribe && !isChat && !isModels) {
       return jsonError(404, "Đường dẫn không được phép.");
+    }
+
+    // /health và /v1/models không tính là "đang dùng" (chỉ kiểm tra).
+    if (isTranscribe || isChat) {
+      const clientId = request.headers.get("X-Client-Id") || "";
+      if (sharedBusy(clientId)) {
+        return jsonError(409, "shared_busy");
+      }
     }
 
     const contentLength = Number(request.headers.get("Content-Length") || 0);

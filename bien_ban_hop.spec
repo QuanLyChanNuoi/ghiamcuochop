@@ -56,6 +56,12 @@ with open(_version_file, "w", encoding="utf-8") as _handle:
 datas = collect_data_files("faster_whisper") + collect_data_files("customtkinter")
 if _icon_ico and os.path.exists(_icon_ico):
     datas += [(_icon_ico, "assets"), (_icon_png, "assets")]
+# Mã truy cập máy chủ dùng chung: file sinh lúc build từ secret
+# SHARED_APP_TOKEN (không có trong repo). Thiếu file thì app vẫn chạy,
+# người dùng tự nhập mã trong Cài đặt hoặc dùng khóa cá nhân.
+_proxy_defaults = os.path.join(SPECPATH, "proxy_defaults.json")
+if os.path.exists(_proxy_defaults):
+    datas += [(_proxy_defaults, ".")]
 binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("av")
 
 a = Analysis(
@@ -82,6 +88,7 @@ a = Analysis(
         "bienbanhop.updater",
         "bienbanhop.ai_summary",
         "bienbanhop.settings",
+        "bienbanhop.online_ai",
         "bienbanhop.models",
         "bienbanhop.icon_art",
     ],
