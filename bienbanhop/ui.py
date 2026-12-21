@@ -43,12 +43,30 @@ try:
 except Exception:  # chạy thử ngoài thư mục gốc repo
     APP_VERSION = "1.0.0"
 
-ACCENT = "#2563EB"
-RECORD_RED = "#E5484D"
-GREEN = "#138A64"
+# Bảng màu hiện đại kiểu app ghi âm: nền navy/tím sâu, điểm nhấn tím
+# violet + teal, đỏ ghi âm ấm. Mọi màu là cặp (giao diện sáng, tối) để
+# CustomTkinter tự đổi theo chế độ; chữ luôn đủ tương phản để đọc rõ.
+BG = ("#EDF0F9", "#0B0F1F")            # nền cửa sổ
+CARD = ("#FFFFFF", "#151B31")          # thẻ chính
+CARD_ALT = ("#F4F6FD", "#1C2440")      # bề mặt phụ / ô nhập
+BORDER = ("#D9DFF2", "#2A3358")        # viền thẻ
+TEXT = ("#161E38", "#EDF0FF")          # chữ chính
+MUTED = ("#55607E", "#A7B0CC")         # chữ phụ
+BTN_SOFT = ("#E4E8F7", "#232C4E")      # nút phụ
+BTN_HOVER = ("#D3DAF2", "#2C3763")     # nút phụ khi rê chuột
+ACCENT = ("#5B3DF0", "#7C5CFC")        # tím violet chủ đạo
+ACCENT_HOVER = ("#4A2ED6", "#7A58F5")
+ACCENT_SOFT = ("#E7E1FF", "#2A2150")   # nền nhấn nhạt (huy hiệu, sóng âm)
+TEAL = ("#0B8A76", "#2DD4BF")          # điểm nhấn phụ
+RECORD_RED = "#F04452"                 # đỏ ghi âm ấm
+RECORD_HOVER = "#D92D3E"
+RECORD_RING = ("#FFD9DE", "#4A1F2E")    # vòng hào quang quanh nút ghi
+AMBER = ("#B45309", "#F5A524")         # cảnh báo / đánh dấu mốc
+AMBER_BG = ("#FFF3E0", "#3A2A10")
+GREEN = ("#0B7A55", "#34D399")         # hoàn tất / xử lý cục bộ
 SPEAKER_COLORS = [
-    "#2563EB", "#D97706", "#138A64", "#9333EA", "#DB2777",
-    "#0891B2", "#65A30D", "#DC2626", "#4F46E5", "#B45309",
+    "#5B3DF0", "#E8890C", "#0B8A76", "#C026D3", "#E11D63",
+    "#0284C7", "#65A30D", "#DC2626", "#4F46E5", "#B45309",
 ]
 QUALITY_LABELS = {"fast": "Nhanh", "balanced": "Cân bằng", "accurate": "Chính xác"}
 DEVICE_LABELS = {"cpu": "CPU", "cuda": "GPU (CUDA)"}
@@ -159,6 +177,7 @@ class MeetingApp:
     # Bố cục
     # ------------------------------------------------------------------
     def _build_layout(self) -> None:
+        self.root.configure(fg_color=BG)
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
         self._build_header()
@@ -182,37 +201,38 @@ class MeetingApp:
         title_block.pack(side="left")
         ctk.CTkLabel(
             title_block, text=f"🎙  {APP_NAME}",
-            font=_font(19, bold=True),
+            font=_font(19, bold=True), text_color=TEXT,
         ).pack(anchor="w")
         ctk.CTkLabel(
             title_block,
             text=f"{COPYRIGHT_LINE}  ·  {AUTHOR_LINE}",
-            font=_font(11), text_color=("gray40", "gray65"),
+            font=_font(11), text_color=MUTED,
         ).pack(anchor="w", pady=(1, 0))
         ctk.CTkLabel(
-            header, text="● XỬ LÝ CỤC BỘ",
+            header, text="  ● XỬ LÝ CỤC BỘ  ",
             font=_font(11, bold=True), text_color=GREEN,
+            fg_color=ACCENT_SOFT, corner_radius=10,
         ).pack(side="right", padx=(12, 0), pady=(6, 0))
         self.theme_button = ctk.CTkButton(
             header, text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
-            width=76, fg_color=("gray85", "gray25"),
-            text_color=("gray15", "gray90"), command=self._toggle_theme,
+            width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self._toggle_theme,
         )
         self.theme_button.pack(side="right", padx=(8, 0))
         ctk.CTkButton(
             header, text="⚙ Cài đặt", width=92,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.open_settings,
         ).pack(side="right", padx=(8, 0))
         self.update_button = ctk.CTkButton(
             header, text=f"Cập nhật · v{APP_VERSION}", width=150,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.check_updates(manual=True),
         )
         self.update_button.pack(side="right")
 
     def _build_left(self, main) -> None:
-        left = ctk.CTkFrame(main, corner_radius=14)
+        left = ctk.CTkFrame(main, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         left.grid_rowconfigure(3, weight=1)
         left.grid_columnconfigure(0, weight=1)
@@ -221,21 +241,22 @@ class MeetingApp:
         actions.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
         ctk.CTkButton(
             actions, text="＋ Cuộc họp mới", font=_font(13, bold=True),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=self.new_meeting,
         ).pack(side="left", expand=True, fill="x", padx=(0, 6))
         ctk.CTkButton(
-            actions, text="Nhập file ghi âm", fg_color=("gray85", "gray25"),
-            text_color=("gray15", "gray90"), command=self.import_audio,
+            actions, text="Nhập file ghi âm", fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self.import_audio,
         ).pack(side="left", expand=True, fill="x")
 
-        self.search_entry = ctk.CTkEntry(
-            left, placeholder_text="🔎 Tìm cuộc họp, nội dung, người nói..."
+        self.search_entry = ctk.CTkEntry(left, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
+             placeholder_text="🔎 Tìm cuộc họp, nội dung, người nói..."
         )
         self.search_entry.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.search_entry.bind("<KeyRelease>", self._on_search_typed)
 
         ctk.CTkLabel(left, text="THƯ VIỆN CUỘC HỌP", font=_font(11, bold=True),
-                     text_color=("gray40", "gray65")).grid(
+                     text_color=MUTED).grid(
             row=2, column=0, sticky="w", padx=14)
         self.library_frame = ctk.CTkScrollableFrame(left, fg_color="transparent")
         self.library_frame.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
@@ -245,13 +266,13 @@ class MeetingApp:
         info.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 12))
         info.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(info, text="THÔNG TIN BIÊN BẢN", font=_font(11, bold=True),
-                     text_color=("gray40", "gray65")).grid(
+                     text_color=MUTED).grid(
             row=0, column=0, sticky="w", pady=(0, 6))
 
         self.title_entry = self._form_entry(info, 1, "Tên cuộc họp")
         template_labels = [TEMPLATES[k]["label"] for k in TEMPLATES]
-        self.template_menu = ctk.CTkOptionMenu(
-            info, values=template_labels, command=self._on_template_changed)
+        self.template_menu = ctk.CTkOptionMenu(info, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=template_labels, command=self._on_template_changed)
         self.template_menu.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         self.location_entry = self._form_entry(info, 3, "Địa điểm họp")
         self.chair_entry = self._form_entry(info, 4, "Chủ trì (họ tên, chức vụ)")
@@ -262,11 +283,12 @@ class MeetingApp:
         add_row = ctk.CTkFrame(info, fg_color="transparent")
         add_row.grid(row=7, column=0, sticky="ew")
         add_row.grid_columnconfigure(0, weight=1)
-        self.participant_entry = ctk.CTkEntry(
-            add_row, placeholder_text="Họ tên / đơn vị, Enter để thêm")
+        self.participant_entry = ctk.CTkEntry(add_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
+             placeholder_text="Họ tên / đơn vị, Enter để thêm")
         self.participant_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.participant_entry.bind("<Return>", lambda _e: self.add_participant())
         ctk.CTkButton(add_row, text="Thêm", width=58,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_participant).grid(row=0, column=1)
         self.participants_frame = ctk.CTkFrame(info, fg_color="transparent")
         self.participants_frame.grid(row=8, column=0, sticky="ew", pady=(6, 0))
@@ -277,17 +299,18 @@ class MeetingApp:
         agenda_row = ctk.CTkFrame(info, fg_color="transparent")
         agenda_row.grid(row=10, column=0, sticky="ew")
         agenda_row.grid_columnconfigure(0, weight=1)
-        self.agenda_entry = ctk.CTkEntry(
-            agenda_row, placeholder_text="Nội dung chương trình, Enter để thêm")
+        self.agenda_entry = ctk.CTkEntry(agenda_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
+             placeholder_text="Nội dung chương trình, Enter để thêm")
         self.agenda_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.agenda_entry.bind("<Return>", lambda _e: self.add_agenda())
         ctk.CTkButton(agenda_row, text="Thêm", width=58,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_agenda).grid(row=0, column=1)
         self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
         self.agenda_frame.grid(row=11, column=0, sticky="ew", pady=(6, 0))
 
     def _form_entry(self, parent, row, placeholder):
-        entry = ctk.CTkEntry(parent, placeholder_text=placeholder)
+        entry = ctk.CTkEntry(parent, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder)
         entry.grid(row=row, column=0, sticky="ew", pady=(0, 6))
         entry.bind("<FocusOut>", lambda _e: self.sync_form())
         entry.bind("<Return>", lambda _e: self.sync_form())
@@ -299,13 +322,14 @@ class MeetingApp:
         center.grid_rowconfigure(2, weight=1)
         center.grid_columnconfigure(0, weight=1)
 
-        record_card = ctk.CTkFrame(center, corner_radius=14)
+        record_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         record_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         record_card.grid_columnconfigure(1, weight=1)
 
         self.record_button = ctk.CTkButton(
             record_card, text="●\nBắt đầu\nghi âm", width=118, height=104,
-            corner_radius=52, fg_color=RECORD_RED, hover_color="#C9363B",
+            corner_radius=52, fg_color=RECORD_RED, hover_color=RECORD_HOVER,
+            border_width=7, border_color=RECORD_RING, text_color="white",
             font=_font(14, bold=True), command=self.toggle_recording,
         )
         self.record_button.grid(row=0, column=0, rowspan=2, padx=16, pady=14)
@@ -322,7 +346,7 @@ class MeetingApp:
 
         self.waveform = tk.Canvas(
             record_card, height=74, highlightthickness=0, bd=0,
-            bg="#EEF3FD" if self.settings.theme != "dark" else "#1F2733")
+            bg="#E7E1FF" if self.settings.theme != "dark" else "#1C2440")
         self.waveform.grid(row=1, column=1, sticky="ew", padx=(0, 14))
         self.waveform.bind("<Configure>", lambda _e: self._draw_waveform())
 
@@ -331,27 +355,27 @@ class MeetingApp:
                       padx=14, pady=(10, 6))
         self.pause_button = ctk.CTkButton(
             controls, text="⏸ Tạm dừng", width=108, state="disabled",
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.toggle_pause)
         self.pause_button.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             controls, text="★ Đánh dấu mốc (Ctrl+M)", width=172,
-            fg_color="#D97706", hover_color="#B45309",
+            fg_color="#E8890C", hover_color="#C96F06",
             command=self.add_bookmark,
         ).pack(side="left", padx=(0, 12))
 
         ctk.CTkLabel(controls, text="Mô hình", font=_font(11)).pack(side="left")
-        self.model_menu = ctk.CTkOptionMenu(
-            controls, values=MODELS, width=118, command=self._on_model_changed)
+        self.model_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=MODELS, width=118, command=self._on_model_changed)
         self.model_menu.pack(side="left", padx=(4, 8))
         self.model_menu.set(self.settings.model)
-        self.device_menu = ctk.CTkOptionMenu(
-            controls, values=list(DEVICE_LABELS.values()), width=104,
+        self.device_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=list(DEVICE_LABELS.values()), width=104,
             command=self._on_device_changed)
         self.device_menu.pack(side="left", padx=(0, 8))
         self.device_menu.set(DEVICE_LABELS[self.settings.device])
-        self.quality_menu = ctk.CTkOptionMenu(
-            controls, values=list(QUALITY_LABELS.values()), width=104,
+        self.quality_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=list(QUALITY_LABELS.values()), width=104,
             command=self._on_quality_changed)
         self.quality_menu.pack(side="left", padx=(0, 8))
         self.quality_menu.set(QUALITY_LABELS[self.settings.quality])
@@ -362,26 +386,26 @@ class MeetingApp:
         ctk.CTkLabel(mic_row, text="🎤 Micro", font=_font(11)).pack(side="left")
         self.microphones = list_input_devices()
         mic_names = ["Micro mặc định"] + [d["name"] for d in self.microphones]
-        self.mic_menu = ctk.CTkOptionMenu(
-            mic_row, values=mic_names, width=320, command=self._on_mic_changed)
+        self.mic_menu = ctk.CTkOptionMenu(mic_row, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=mic_names, width=320, command=self._on_mic_changed)
         self.mic_menu.pack(side="left", padx=(6, 10))
         if self.settings.microphone in mic_names:
             self.mic_menu.set(self.settings.microphone)
         self.level_warning = ctk.CTkLabel(
-            mic_row, text="", font=_font(11, bold=True), text_color="#D97706")
+            mic_row, text="", font=_font(11, bold=True), text_color=AMBER)
         self.level_warning.pack(side="left")
 
-        speaker_card = ctk.CTkFrame(center, corner_radius=14)
+        speaker_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         speaker_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         ctk.CTkLabel(
             speaker_card,
             text="NGƯỜI ĐANG NÓI  (bấm tên hoặc phím 1-9 khi đổi người phát biểu)",
-            font=_font(11, bold=True), text_color=("gray40", "gray65"),
+            font=_font(11, bold=True), text_color=MUTED,
         ).pack(anchor="w", padx=14, pady=(10, 6))
         self.speaker_frame = ctk.CTkFrame(speaker_card, fg_color="transparent")
         self.speaker_frame.pack(fill="x", padx=12, pady=(0, 12))
 
-        transcript_card = ctk.CTkFrame(center, corner_radius=14)
+        transcript_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         transcript_card.grid(row=2, column=0, sticky="nsew")
         transcript_card.grid_rowconfigure(1, weight=1)
         transcript_card.grid_columnconfigure(0, weight=1)
@@ -390,16 +414,16 @@ class MeetingApp:
         ctk.CTkLabel(head, text="Bản chép lời trực tiếp",
                      font=_font(15, bold=True)).pack(side="left")
         self.live_status = ctk.CTkLabel(
-            head, text="", font=_font(11), text_color=("gray40", "gray65"))
+            head, text="", font=_font(11), text_color=MUTED)
         self.live_status.pack(side="left", padx=(10, 0))
         ctk.CTkButton(
             head, text="▶ Phát lại", width=86,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.play_from(0),
         ).pack(side="right", padx=(6, 0))
         ctk.CTkButton(
             head, text="■ Dừng phát", width=92,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.player.stop,
         ).pack(side="right")
         self.transcript_frame = ctk.CTkScrollableFrame(
@@ -411,17 +435,19 @@ class MeetingApp:
         note_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
         note_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
         note_row.grid_columnconfigure(0, weight=1)
-        self.note_entry = ctk.CTkEntry(
-            note_row, placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
+        self.note_entry = ctk.CTkEntry(note_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
+             placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
         self.note_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.note_entry.bind("<Return>", lambda _e: self.add_note())
         ctk.CTkButton(note_row, text="Chèn ghi chú", width=104,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_note).grid(row=0, column=1)
 
         export_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
         export_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
         ctk.CTkButton(
             export_row, text="📄 Xuất Word", font=_font(12, bold=True),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=lambda: self.export("docx"),
         ).pack(side="left", padx=(0, 6))
         for label, kind in [("TXT", "txt"), ("Markdown", "md"),
@@ -429,22 +455,28 @@ class MeetingApp:
                             ("CSV việc cần làm", "csv")]:
             ctk.CTkButton(
                 export_row, text=label, width=104 if len(label) > 5 else 58,
-                fg_color=("gray85", "gray25"),
-                text_color=("gray15", "gray90"),
+                fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+                text_color=TEXT,
                 command=lambda k=kind: self.export(k),
             ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             export_row, text="Chuyển lại toàn bộ (chính xác nhất)", width=224,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.retranscribe_all,
         ).pack(side="right")
 
     def _build_right(self, main) -> None:
-        right = ctk.CTkFrame(main, corner_radius=14)
+        right = ctk.CTkFrame(main, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         right.grid(row=0, column=2, sticky="nsew")
         right.grid_rowconfigure(0, weight=1)
         right.grid_columnconfigure(0, weight=1)
-        self.tabs = ctk.CTkTabview(right)
+        self.tabs = ctk.CTkTabview(
+            right, fg_color=CARD_ALT, segmented_button_fg_color=BTN_SOFT,
+            segmented_button_selected_color=ACCENT,
+            segmented_button_selected_hover_color=ACCENT_HOVER,
+            segmented_button_unselected_color=BTN_SOFT,
+            segmented_button_unselected_hover_color=BTN_HOVER,
+            text_color=TEXT)
         self.tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
 
         minutes_tab = self.tabs.add("Biên bản trực tiếp")
@@ -456,19 +488,21 @@ class MeetingApp:
         ctk.CTkSwitch(
             tools, text="Tự cập nhật khi đang họp",
             variable=self.auto_minutes_var, font=_font(11),
+            progress_color=ACCENT, text_color=TEXT,
         ).pack(side="left")
         ctk.CTkButton(
             tools, text="Lưu bản đã sửa", width=112,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.save_minutes_override,
         ).pack(side="right", padx=(6, 0))
         self.ai_button = ctk.CTkButton(
             tools, text="✨ Viết lại bằng AI", width=132,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=self.rewrite_with_ai,
         )
         self.ai_button.pack(side="right")
         self.minutes_text = ctk.CTkTextbox(
-            minutes_tab, wrap="word", font=_font(12))
+            minutes_tab, wrap="word", font=_font(12), fg_color=CARD_ALT, text_color=TEXT, border_width=1, border_color=BORDER)
         self.minutes_text.grid(row=1, column=0, sticky="nsew")
 
         actions_tab = self.tabs.add("Quyết định & Việc cần làm")
@@ -492,13 +526,13 @@ class MeetingApp:
         bar.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 10))
         self.status_label = ctk.CTkLabel(
             bar, text="Sẵn sàng", font=_font(11),
-            text_color=("gray35", "gray70"))
+            text_color=MUTED)
         self.status_label.pack(side="left")
         ctk.CTkLabel(
             bar,
             text="Phím tắt: Ctrl+R ghi/dừng · Ctrl+P tạm dừng · Ctrl+M đánh dấu · "
                  "Ctrl+S lưu · 1-9 đổi người nói",
-            font=_font(11), text_color=("gray45", "gray60"),
+            font=_font(11), text_color=MUTED,
         ).pack(side="right")
 
     # ------------------------------------------------------------------
@@ -513,7 +547,7 @@ class MeetingApp:
         self.theme_button.configure(
             text="☀ Sáng" if self.settings.theme == "dark" else "🌙 Tối")
         self.waveform.configure(
-            bg="#1F2733" if self.settings.theme == "dark" else "#EEF3FD")
+            bg="#1C2440" if self.settings.theme == "dark" else "#E7E1FF")
         save_settings(self.settings)
 
     # ------------------------------------------------------------------
@@ -551,7 +585,7 @@ class MeetingApp:
         if not meetings:
             ctk.CTkLabel(
                 self.library_frame, text="Chưa có cuộc họp nào.",
-                font=_font(11), text_color=("gray45", "gray60"),
+                font=_font(11), text_color=MUTED,
             ).grid(row=0, column=0, sticky="w", padx=6, pady=6)
             return
         status_labels = {
@@ -571,15 +605,15 @@ class MeetingApp:
                 text=f"{'▶ ' if active else ''}{item['title']}\n"
                      f"{when} · {duration} · {status_labels.get(item['status'], item['status'])}",
                 anchor="w", height=46, font=_font(11, bold=active),
-                fg_color=ACCENT if active else ("gray88", "gray24"),
-                text_color="white" if active else ("gray15", "gray90"),
+                fg_color=ACCENT if active else BTN_SOFT, hover_color=ACCENT_HOVER if active else BTN_HOVER,
+                text_color="white" if active else TEXT,
                 command=lambda mid=item["id"]: self.open_meeting(mid),
             )
             button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
             ctk.CTkButton(
                 frame, text="✕", width=30, height=46,
                 fg_color="transparent", text_color=RECORD_RED,
-                hover_color=("gray85", "gray28"),
+                hover_color=BTN_HOVER,
                 command=lambda mid=item["id"], title=item["title"]:
                     self.delete_meeting(mid, title),
             ).grid(row=0, column=1)
@@ -730,7 +764,7 @@ class MeetingApp:
                          anchor="w").grid(row=0, column=0, sticky="ew")
             ctk.CTkButton(
                 frame, text="✕", width=24, height=22, fg_color="transparent",
-                text_color=RECORD_RED, hover_color=("gray85", "gray28"),
+                text_color=RECORD_RED, hover_color=BTN_HOVER,
                 command=lambda n=name: self._remove_participant(n),
             ).grid(row=0, column=1)
 
@@ -763,7 +797,7 @@ class MeetingApp:
                 row=0, column=0, sticky="ew")
             ctk.CTkButton(
                 frame, text="✕", width=24, height=22, fg_color="transparent",
-                text_color=RECORD_RED, hover_color=("gray85", "gray28"),
+                text_color=RECORD_RED, hover_color=BTN_HOVER,
                 command=lambda i=row: self._remove_agenda(i),
             ).grid(row=0, column=1)
 
@@ -784,8 +818,8 @@ class MeetingApp:
                 self.speaker_frame,
                 text=f"{index + 1}. {name}" if index < 9 else name,
                 height=32, font=_font(12, bold=active),
-                fg_color=self._speaker_color(name) if active else ("gray88", "gray24"),
-                text_color="white" if active else ("gray15", "gray90"),
+                fg_color=self._speaker_color(name) if active else BTN_SOFT,
+                text_color="white" if active else TEXT,
                 command=lambda n=name: self.set_speaker(n),
             )
             button.grid(row=index // 4, column=index % 4, sticky="ew",
@@ -910,7 +944,7 @@ class MeetingApp:
             self.recorder.pause()
             self.pause_button.configure(text="▶ Tiếp tục ghi")
             self.record_status.configure(
-                text="Đã tạm dừng ghi âm", text_color="#D97706")
+                text="Đã tạm dừng ghi âm", text_color=AMBER)
 
     def stop_recording(self) -> None:
         duration = self.recorder.stop()
@@ -921,7 +955,7 @@ class MeetingApp:
         self.record_button.configure(text="●\nBắt đầu\nghi âm")
         self.pause_button.configure(state="disabled", text="⏸ Tạm dừng")
         self.record_status.configure(
-            text="Đang hoàn tất chuyển lời...", text_color="#D97706")
+            text="Đang hoàn tất chuyển lời...", text_color=AMBER)
         self.store.save_meeting(self.meeting)
         self._maybe_finalize()
 
@@ -995,7 +1029,7 @@ class MeetingApp:
                 text="Chưa có nội dung. Bấm “Bắt đầu ghi âm”, chọn người đang "
                      "nói rồi phát biểu - chữ sẽ hiện tại đây trong lúc họp, "
                      "biên bản bên phải tự cập nhật song song.",
-                font=_font(12), text_color=("gray45", "gray60"),
+                font=_font(12), text_color=MUTED,
                 wraplength=520, justify="left",
             ).grid(row=0, column=0, sticky="w", padx=8, pady=10)
             return
@@ -1010,7 +1044,7 @@ class MeetingApp:
         row = len(self._segment_rows)
         frame = ctk.CTkFrame(
             self.transcript_frame,
-            fg_color=("#FFF7E6", "#3A2E14") if segment.kind == "bookmark"
+            fg_color=AMBER_BG if segment.kind == "bookmark"
             else ("#EFF6FF", "#17263B") if segment.kind == "note"
             else "transparent",
             corner_radius=8,
@@ -1020,7 +1054,7 @@ class MeetingApp:
         ctk.CTkButton(
             frame, text=format_clock(segment.start), width=58, height=24,
             font=_font(10), fg_color="transparent",
-            text_color=ACCENT, hover_color=("gray88", "gray28"),
+            text_color=ACCENT, hover_color=BTN_HOVER,
             command=lambda s=segment: self.play_from(s.start),
         ).grid(row=0, column=0, sticky="n", padx=(2, 0), pady=4)
         speaker_label = (
@@ -1042,13 +1076,13 @@ class MeetingApp:
         ).grid(row=0, column=2, sticky="nw", pady=6)
         ctk.CTkButton(
             frame, text="✎", width=28, height=24, fg_color="transparent",
-            text_color=("gray40", "gray65"),
-            hover_color=("gray88", "gray28"),
+            text_color=MUTED,
+            hover_color=BTN_HOVER,
             command=lambda s=segment: self.edit_segment(s),
         ).grid(row=0, column=3, sticky="n", pady=4)
         ctk.CTkButton(
             frame, text="✕", width=28, height=24, fg_color="transparent",
-            text_color=RECORD_RED, hover_color=("gray88", "gray28"),
+            text_color=RECORD_RED, hover_color=BTN_HOVER,
             command=lambda s=segment: self.delete_segment(s),
         ).grid(row=0, column=4, sticky="n", pady=4)
         self._segment_rows[segment.id] = frame
@@ -1062,6 +1096,7 @@ class MeetingApp:
 
     def edit_segment(self, segment: Segment) -> None:
         dialog = ctk.CTkToplevel(self.root)
+        dialog.configure(fg_color=BG)
         dialog.title("Sửa nội dung phát biểu")
         _dw, _dh = scaled_dialog_size(620, 360, self.ui_scale, self.screen_width, self.screen_height)
         dialog.geometry(f"{_dw}x{_dh}")
@@ -1069,7 +1104,7 @@ class MeetingApp:
         dialog.grab_set()
         ctk.CTkLabel(dialog, text="Người nói", font=_font(12, bold=True)).pack(
             anchor="w", padx=16, pady=(14, 4))
-        speaker_entry = ctk.CTkEntry(dialog)
+        speaker_entry = ctk.CTkEntry(dialog, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT)
         speaker_entry.pack(fill="x", padx=16)
         speaker_entry.insert(0, segment.speaker)
         ctk.CTkLabel(dialog, text="Nội dung", font=_font(12, bold=True)).pack(
@@ -1098,8 +1133,8 @@ class MeetingApp:
 
         ctk.CTkButton(buttons, text="Lưu", command=save).pack(side="right")
         ctk.CTkButton(
-            buttons, text="Hủy", fg_color=("gray85", "gray25"),
-            text_color=("gray15", "gray90"), command=dialog.destroy,
+            buttons, text="Hủy", fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=dialog.destroy,
         ).pack(side="right", padx=(0, 8))
 
     def delete_segment(self, segment: Segment) -> None:
@@ -1449,6 +1484,7 @@ class MeetingApp:
 
     def _open_ai_progress(self, note: str = "") -> None:
         dialog = ctk.CTkToplevel(self.root)
+        dialog.configure(fg_color=BG)
         dialog.title("AI đang viết lại biên bản")
         _dw, _dh = scaled_dialog_size(520, 210, self.ui_scale, self.screen_width, self.screen_height)
         dialog.geometry(f"{_dw}x{_dh}")
@@ -1465,12 +1501,12 @@ class MeetingApp:
         self.ai_progress_label = ctk.CTkLabel(
             dialog, text="Đang chuẩn bị...", font=_font(12))
         self.ai_progress_label.pack(padx=20, anchor="w")
-        self.ai_progress_bar = ctk.CTkProgressBar(dialog, width=470)
+        self.ai_progress_bar = ctk.CTkProgressBar(dialog, width=470, progress_color=ACCENT, fg_color=BTN_SOFT)
         self.ai_progress_bar.set(0)
         self.ai_progress_bar.pack(padx=20, pady=12)
         ctk.CTkButton(
-            dialog, text="Hủy viết lại", fg_color=("gray85", "gray25"),
-            text_color=("gray15", "gray90"), command=self._cancel_ai,
+            dialog, text="Hủy viết lại", fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self._cancel_ai,
         ).pack(pady=(2, 16))
         self.ai_progress_dialog = dialog
 
@@ -1558,7 +1594,7 @@ class MeetingApp:
                                replace: bool) -> None:
         self.busy_file = True
         self.record_status.configure(
-            text="Đang chuyển file ghi âm...", text_color="#D97706")
+            text="Đang chuyển file ghi âm...", text_color=AMBER)
         old_speech = list(meeting.speech_segments)
         collected: list[Segment] = []
 
@@ -1713,6 +1749,7 @@ class MeetingApp:
 
     def open_settings(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
+        dialog.configure(fg_color=BG)
         dialog.title("Cài đặt")
         _dw, _dh = scaled_dialog_size(640, 720, self.ui_scale, self.screen_width, self.screen_height)
         dialog.geometry(f"{_dw}x{_dh}")
@@ -1727,7 +1764,7 @@ class MeetingApp:
                 row=row, column=0, sticky="w", pady=(10, 4))
 
         def entry(row, value, placeholder="", show=None):
-            widget = ctk.CTkEntry(body, placeholder_text=placeholder, show=show)
+            widget = ctk.CTkEntry(body, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder, show=show)
             widget.grid(row=row, column=0, sticky="ew")
             if value:
                 widget.insert(0, value)
@@ -1756,8 +1793,8 @@ class MeetingApp:
         provider_var = ctk.StringVar(
             value=provider_labels.get(
                 self.settings.ai_provider, provider_labels["auto"]))
-        ctk.CTkOptionMenu(
-            body, values=list(provider_labels.values()),
+        ctk.CTkOptionMenu(body, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=list(provider_labels.values()),
             variable=provider_var, font=_font(12),
         ).grid(row=11, column=0, sticky="ew")
         ctk.CTkLabel(
@@ -1766,7 +1803,7 @@ class MeetingApp:
                  "ngoài. Cần cài Ollama (ollama.com/download) và tải mô hình "
                  "một lần khoảng 2,5 GB; sau đó dùng offline hoàn toàn, "
                  "phù hợp máy CPU yếu.",
-            font=_font(11), text_color=("gray40", "gray65"),
+            font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
         ).grid(row=12, column=0, sticky="w", pady=(4, 0))
         label(13, "Mô hình AI cục bộ")
@@ -1775,7 +1812,7 @@ class MeetingApp:
         ollama_buttons.grid(row=15, column=0, sticky="ew", pady=(8, 2))
         ctk.CTkButton(
             ollama_buttons, text="Kiểm tra Ollama", width=150,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self._check_ollama(
                 local_model_entry.get().strip() or "qwen3:4b"),
         ).pack(side="left")
@@ -1786,7 +1823,7 @@ class MeetingApp:
         ).pack(side="left", padx=(8, 0))
         self.ollama_status_label = ctk.CTkLabel(
             body, text="", font=_font(11),
-            text_color=("gray40", "gray65"),
+            text_color=MUTED,
             wraplength=560, justify="left",
         )
         self.ollama_status_label.grid(row=16, column=0, sticky="w")
@@ -1806,7 +1843,7 @@ class MeetingApp:
                  "thanh/nội dung họp được gửi tới Groq lúc có mạng; hết "
                  "hạn mức miễn phí hoặc mất mạng, app tự quay về xử lý "
                  "offline trên máy. Cuộc họp nhạy cảm thì tắt mục này.",
-            font=_font(11), text_color=("gray40", "gray65"),
+            font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
         ).grid(row=18, column=0, sticky="w")
         label(19, "Khóa API Groq miễn phí")
@@ -1828,20 +1865,20 @@ class MeetingApp:
         }
         stt_var = ctk.StringVar(
             value=stt_labels.get(self.settings.stt_mode, stt_labels["auto"]))
-        ctk.CTkOptionMenu(
-            body, values=list(stt_labels.values()),
+        ctk.CTkOptionMenu(body, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+             values=list(stt_labels.values()),
             variable=stt_var, font=_font(12),
         ).grid(row=26, column=0, sticky="ew")
         groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
         groq_buttons.grid(row=27, column=0, sticky="ew", pady=(8, 2))
         ctk.CTkButton(
             groq_buttons, text="Kiểm tra khóa Groq", width=180,
-            fg_color=("gray85", "gray25"), text_color=("gray15", "gray90"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self._check_groq(groq_key_entry.get().strip()),
         ).pack(side="left")
         self.groq_status_label = ctk.CTkLabel(
             body, text=online_ai.usage_summary(), font=_font(11),
-            text_color=("gray40", "gray65"),
+            text_color=MUTED,
             wraplength=560, justify="left",
         )
         self.groq_status_label.grid(row=28, column=0, sticky="w")
@@ -1855,7 +1892,7 @@ class MeetingApp:
             body,
             text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
                  "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
-            font=_font(11), text_color=("gray40", "gray65"),
+            font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
         ).grid(row=30, column=0, sticky="w")
         label(31, "Khóa API Gemini")
@@ -1871,7 +1908,7 @@ class MeetingApp:
         ).grid(row=35, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
-            font=_font(11), text_color=("gray40", "gray65"),
+            font=_font(11), text_color=MUTED,
             justify="left",
         ).grid(row=36, column=0, sticky="w", pady=(18, 4))
 
@@ -1907,8 +1944,8 @@ class MeetingApp:
         buttons.pack(fill="x", padx=16, pady=(0, 14))
         ctk.CTkButton(buttons, text="Lưu cài đặt", command=save).pack(side="right")
         ctk.CTkButton(
-            buttons, text="Hủy", fg_color=("gray85", "gray25"),
-            text_color=("gray15", "gray90"), command=dialog.destroy,
+            buttons, text="Hủy", fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=dialog.destroy,
         ).pack(side="right", padx=(0, 8))
 
     # ------------------------------------------------------------------
@@ -2097,14 +2134,16 @@ class MeetingApp:
         height = max(canvas.winfo_height(), 2)
         canvas.delete("all")
         center = height / 2
-        canvas.create_line(10, center, width - 10, center, fill="#C7D6F2")
+        canvas.create_line(10, center, width - 10, center,
+                           fill="#3A4470" if ctk.get_appearance_mode() == "Dark" else "#C9BFF5")
         count = len(self.levels)
         slot = (width - 24) / count
         bar_width = max(2, min(5, slot * 0.55))
         for index, level in enumerate(self.levels):
             x = 12 + index * slot + slot / 2
             amplitude = min(center - 6, max(2, level * height * 3.4))
-            color = RECORD_RED if level > 0.45 else ACCENT if level > 0.02 else "#9DB8E8"
+            color = (RECORD_RED if level > 0.45 else "#0B8A76" if level > 0.18
+                     else "#5B3DF0" if level > 0.02 else "#B9A8F2")
             canvas.create_line(
                 x, center - amplitude, x, center + amplitude,
                 fill=color, width=bar_width, capstyle=tk.ROUND)
