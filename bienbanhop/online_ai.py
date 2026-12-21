@@ -184,9 +184,18 @@ def _open(request, timeout: float, opener=None):
                 "Đã hết hạn mức miễn phí của Groq hôm nay, app chuyển "
                 "về xử lý offline trên máy.", status=429) from exc
         if exc.code in (401, 403):
+            if "Mã truy cập" in detail:
+                raise OnlineAIError(
+                    "Mã truy cập chung không khớp với máy chủ. Kiểm tra "
+                    "mã trong Cài đặt có đúng mã APP_TOKEN trên "
+                    "Cloudflare không (không gửi mã qua chat).",
+                    status=exc.code) from exc
             raise OnlineAIError(
-                "Khóa API Groq không hợp lệ. Kiểm tra lại khóa trong "
-                "Cài đặt (tạo khóa miễn phí tại console.groq.com/keys).",
+                "Khóa API Groq không hợp lệ. Nếu dùng máy chủ chung, "
+                "khóa Groq trên Cloudflare có thể đã bị xóa/thay: tạo "
+                "khóa mới tại console.groq.com/keys và cập nhật secret "
+                "GROQ_API_KEY. Nếu dùng khóa riêng, kiểm tra khóa "
+                "trong Cài đặt.",
                 status=exc.code) from exc
         raise OnlineAIError(
             f"Groq báo lỗi {exc.code}: {detail}", status=exc.code) from exc
