@@ -1483,13 +1483,13 @@ class MeetingApp:
             self._rewrite_with_groq()
 
     def _rewrite_with_groq(self) -> None:
-        """Viết lại bằng Groq Free online (khóa cá nhân hoặc dùng chung)."""
+        """Viết lại bằng Cloudflare Workers AI miễn phí online (khóa cá nhân hoặc dùng chung)."""
         key, _base_url, _using_proxy = online_ai.resolve_endpoint(
             self.settings)
         if not self.settings.online_enabled or not key:
             messagebox.showinfo(
                 "Chưa bật AI online miễn phí",
-                "Vào Cài đặt, bật \"AI online miễn phí (Groq)\" và dán "
+                "Vào Cài đặt, bật \"AI online miễn phí (Cloudflare)\" và dán "
                 "khóa API miễn phí của bạn (tạo tại console.groq.com/keys, "
                 "không cần thẻ thanh toán), hoặc nhập địa chỉ + mã truy "
                 "cập máy chủ dùng chung. Máy cơ quan yếu không chạy AI "
@@ -1504,7 +1504,7 @@ class MeetingApp:
         self.ai_running = True
         self.ai_button.configure(state="disabled")
         self._open_ai_progress(
-            "Đang viết lại biên bản bằng AI online miễn phí (Groq)...")
+            "Đang viết lại biên bản bằng AI online miễn phí (Cloudflare)...")
         meeting = self.meeting
         settings = self.settings
         cancel = self.ai_cancel
@@ -1583,7 +1583,7 @@ class MeetingApp:
         ctk.CTkLabel(
             dialog,
             text=note or (
-                "Đang viết lại bằng AI online miễn phí (Groq), máy này "
+                "Đang viết lại bằng AI online miễn phí (Cloudflare), máy này "
                 "chỉ hiển thị kết quả nên không tốn sức máy."),
             font=_font(12), wraplength=470, justify="left",
         ).pack(padx=20, pady=(18, 8), anchor="w")
@@ -1798,10 +1798,10 @@ class MeetingApp:
         if not key:
             self.events.put((
                 "groq_status",
-                "Chưa dán khóa Groq. Tạo khóa miễn phí tại "
+                "Chưa có mã truy cập chung. Kiểm tra địa chỉ máy chủ và mã chung trong Cài đặt. ("
                 "console.groq.com/keys rồi dán vào ô trên."))
             return
-        self.events.put(("groq_status", "Đang kiểm tra khóa Groq..."))
+        self.events.put(("groq_status", "Đang kiểm tra kết nối online..."))
 
         def worker() -> None:
             try:
@@ -1822,7 +1822,7 @@ class MeetingApp:
             chat_ok = self.settings.groq_chat_model in models
             self.events.put((
                 "groq_status",
-                "Khóa Groq dùng được. "
+                "Kết nối online thành công. "
                 + ("Mô hình chép lời và viết lại đều có trong gói Free. "
                    if stt_ok and chat_ok else
                    f"Lưu ý: chép lời={'có' if stt_ok else 'không thấy'}, "
@@ -1888,7 +1888,7 @@ class MeetingApp:
         ).pack(padx=20, pady=(14, 8), anchor="w")
         key_entry = ctk.CTkEntry(
             dialog, fg_color=CARD_ALT, border_color=BORDER,
-            text_color=TEXT, placeholder_text="Dán khóa gsk_... của bạn",
+            text_color=TEXT, placeholder_text="Để trống khi dùng máy chủ chung",
             show="•", width=510)
         key_entry.pack(padx=20, anchor="w")
         status = ctk.CTkLabel(
@@ -1964,8 +1964,8 @@ class MeetingApp:
 
         label(10, "Viết lại biên bản bằng AI")
         provider_labels = {
-            "auto": "Tự động: Groq miễn phí online khi có Wi-Fi - khuyến nghị",
-            "groq": "Groq miễn phí online (cần Wi-Fi)",
+            "auto": "Tự động: Cloudflare Workers AI miễn phí online khi có Wi-Fi - khuyến nghị",
+            "groq": "Cloudflare Workers AI miễn phí online (cần Wi-Fi)",
             "gemini": "Gemini (cần mạng và khóa API)",
         }
         provider_var = ctk.StringVar(
@@ -1977,7 +1977,7 @@ class MeetingApp:
         ).grid(row=11, column=0, sticky="ew")
         ctk.CTkLabel(
             body,
-            text="Chép lời và viết lại đều do Groq miễn phí online làm "
+            text="Chép lời và viết lại đều do Cloudflare Workers AI miễn phí online làm "
                  "khi có Wi-Fi, máy cơ quan yếu không phải chạy AI cục "
                  "bộ. API dùng chung của nhóm chỉ phục vụ một máy tại "
                  "một thời điểm; nếu đang có người dùng, app hiện khung "
@@ -1991,24 +1991,24 @@ class MeetingApp:
         online_var = ctk.BooleanVar(value=self.settings.online_enabled)
         ctk.CTkSwitch(
             body,
-            text="Bật AI online MIỄN PHÍ (Groq) khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
+            text="Bật AI online MIỄN PHÍ (Cloudflare Workers AI) khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
             variable=online_var, font=_font(12, bold=True),
         ).grid(row=13, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
-            text="Chỉ dùng gói Free của Groq: chép lời Whisper Large v3 "
+            text="Dùng Cloudflare Workers AI miễn phí: chép lời Whisper Large v3 "
                  "Turbo và viết lại bằng Qwen, nhanh và nhẹ máy hơn. Tạo "
                  "khóa miễn phí tại console.groq.com/keys (không cần thẻ "
                  "thanh toán nên không thể phát sinh phí). Khi bật, âm "
-                 "thanh/nội dung họp được gửi tới Groq lúc có mạng; hết "
+                 "thanh/nội dung họp được gửi tới máy chủ Cloudflare lúc có mạng; hết "
                  "hạn mức miễn phí hoặc mất mạng, app tự quay về xử lý "
                  "offline trên máy. Cuộc họp nhạy cảm thì tắt mục này.",
             font=_font(11), text_color=MUTED,
             wraplength=560, justify="left",
         ).grid(row=14, column=0, sticky="w")
-        label(15, "Khóa API Groq miễn phí")
+        label(15, "Khóa API cá nhân dự phòng (không bắt buộc)")
         groq_key_entry = entry(16, self.settings.groq_api_key,
-                               "Dán khóa gsk_... của bạn", show="•")
+                               "Để trống khi dùng máy chủ chung", show="•")
         label(17, "Hoặc máy chủ trung gian dùng chung (không cần khóa riêng)")
         proxy_url_entry = entry(18, self.settings.proxy_url,
             "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
@@ -2031,7 +2031,7 @@ class MeetingApp:
         groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
         groq_buttons.grid(row=23, column=0, sticky="ew", pady=(8, 2))
         ctk.CTkButton(
-            groq_buttons, text="Kiểm tra khóa Groq", width=180,
+            groq_buttons, text="Kiểm tra kết nối online", width=180,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self._check_groq(groq_key_entry.get().strip()),
         ).pack(side="left")
@@ -2363,7 +2363,7 @@ class MeetingApp:
             messagebox.showerror("Không viết lại được biên bản", payload)
         elif kind == "groq_status":
             self.set_status(payload)
-            if payload.startswith("Khóa Groq dùng được"):
+            if payload.startswith("Kết nối online thành công"):
                 self._set_online_light("ok")
             elif payload.startswith("Đang kiểm tra"):
                 self._set_online_light("checking")
