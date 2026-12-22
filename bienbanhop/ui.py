@@ -8,6 +8,7 @@ Bố cục 3 cột phục vụ đúng luồng họp thật:
 """
 from __future__ import annotations
 
+import copy
 import os
 import queue
 import shutil
@@ -22,6 +23,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from . import ai_summary, exporter, online_ai, updater
+from .auto_rewrite import AutoRewriteState, should_auto_rewrite
 from .audio import (
     AudioImportError,
     LevelMeter,
@@ -152,6 +154,12 @@ class MeetingApp:
         self._final_dialog_label = None
         self.ai_cancel = threading.Event()
         self.ai_running = False
+        # Tự viết lại biên bản bằng AI trong lúc họp (debounce + backoff,
+        # khóa khi người dùng sửa tay để không ghi đè).
+        self._auto_ai = AutoRewriteState()
+        self._auto_ai_text = ""
+        self._auto_ai_meeting_id = ""
+        self._last_minutes_rendered = ""
         self.ai_progress_dialog = None
         self.ai_progress_bar = None
         self.ai_progress_label = None
@@ -570,25 +578,36 @@ class MeetingApp:
         minutes_tab = self.tabs.add("Biên bản trực tiếp")
         minutes_tab.grid_rowconfigure(1, weight=1)
         minutes_tab.grid_columnconfigure(0, weight=1)
+        # Hàng 1 của panel phải là thanh tab (Biên bản trực tiếp / Quyết
+        # định & Việc cần làm / Tóm tắt & Thống kê) do CTkTabview vẽ;
+        # hàng 2 là cụm điều khiển, tách thành 2 dòng cho thoáng:
+        # dòng trên công tắc tự viết lại, dòng dưới hai nút bấm.
         tools = ctk.CTkFrame(minutes_tab, fg_color="transparent")
         tools.grid(row=0, column=0, sticky="ew", pady=(4, 8))
+        tools.grid_columnconfigure(0, weight=1)
+        tools.grid_columnconfigure(1, weight=1)
         self.auto_minutes_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
-            tools, text="Tự cập nhật khi đang họp",
+            tools, text="Tự viết lại bằng AI khi đang họp",
             variable=self.auto_minutes_var, font=_font(11),
             progress_color=ACCENT, text_color=TEXT,
-        ).pack(side="left")
-        ctk.CTkButton(
-            tools, text="Lưu bản đã sửa", width=112,
-            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
-            command=self.save_minutes_override,
-        ).pack(side="right", padx=(6, 0))
+            command=self._on_auto_minutes_toggled,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self.ai_button = ctk.CTkButton(
-            tools, text="✨ Viết lại bằng AI", width=132,
+            tools, text="✨ Viết lại bằng AI",
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=self.rewrite_with_ai,
         )
-        self.ai_button.pack(side="right")
+        self.ai_button.grid(row=1, column=0, sticky="ew", padx=(0, 3))
+        ctk.CTkButton(
+            tools, text="Lưu bản đã sửa",
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=self.save_minutes_override,
+        ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
+        self.auto_ai_status = ctk.CTkLabel(
+            tools, text="", font=_font(10), text_color=MUTED, anchor="w")
+        self.auto_ai_status.grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.minutes_text = ctk.CTkTextbox(
             minutes_tab, wrap="word", font=_font(12), fg_color=CARD_ALT, text_color=TEXT, border_width=1, border_color=BORDER)
         self.minutes_text.grid(row=1, column=0, sticky="nsew")
@@ -782,6 +801,12 @@ class MeetingApp:
         self.set_status("Đã tạo cuộc họp mới")
 
     def _show_meeting(self) -> None:
+        # Cuộc họp khác: bỏ bản AI/khóa sửa tay của cuộc họp trước.
+        self._auto_ai.reset()
+        self._auto_ai_text = ""
+        self._auto_ai_meeting_id = ""
+        self._last_minutes_rendered = ""
+        self._set_auto_ai_status("")
         meeting = self.meeting
         for entry, value in [
             (self.title_entry, meeting.title),
@@ -1028,6 +1053,12 @@ class MeetingApp:
                 "Windows (Cài đặt > Quyền riêng tư > Micro).")
             return
         self.transcriber.start()
+        self._auto_ai.reset(now=time.time())
+        self._auto_ai_text = ""
+        self._auto_ai_meeting_id = self.meeting.id
+        self._set_auto_ai_status(
+            "Biên bản sẽ tự viết lại bằng AI khi có đủ nội dung mới."
+            if self.auto_minutes_var.get() else "")
         self.meeting.audio_path = audio_path
         self.meeting.started_at = time.time()
         self.meeting.ended_at = None
@@ -1330,14 +1361,137 @@ class MeetingApp:
     # ------------------------------------------------------------------
     # Biên bản trực tiếp / quyết định / thống kê
     # ------------------------------------------------------------------
+    def _minutes_user_edited(self) -> bool:
+        """Người dùng đã gõ sửa trực tiếp vào ô biên bản chưa?"""
+        if not self._last_minutes_rendered:
+            return False
+        current = self.minutes_text.get("1.0", "end").strip()
+        return current != self._last_minutes_rendered.strip()
+
+    def _set_minutes_text(self, content: str) -> None:
+        self.minutes_text.delete("1.0", "end")
+        self.minutes_text.insert("1.0", content)
+        self._last_minutes_rendered = content
+
+    def _set_auto_ai_status(self, text: str) -> None:
+        label = getattr(self, "auto_ai_status", None)
+        if label is not None:
+            label.configure(text=text)
+
     def refresh_minutes_panels(self, force: bool = False) -> None:
+        # Sửa tay thì khóa tự động: không ghi đè bản người dùng đang sửa.
+        if self._minutes_user_edited() and not self._auto_ai.manual_lock:
+            self._auto_ai.manual_lock = True
+            self._set_auto_ai_status(
+                "Bạn đang sửa tay: tự viết lại bằng AI tạm dừng để "
+                "không ghi đè. Bấm “Lưu bản đã sửa” để giữ bản này.")
         if force or self.auto_minutes_var.get():
-            content = render_minutes_text(
-                self.meeting, self.settings.organization, self.settings.place)
-            self.minutes_text.delete("1.0", "end")
-            self.minutes_text.insert("1.0", content)
+            if not self._auto_ai.manual_lock:
+                if (self._auto_ai_text
+                        and self._auto_ai_meeting_id == self.meeting.id
+                        and not self.meeting.summary_override.strip()):
+                    # Giữ bản AI gần nhất tới khi lượt tự viết lại kế
+                    # tiếp xong, thay vì nhảy về bản theo luật.
+                    content = self._auto_ai_text
+                else:
+                    content = render_minutes_text(
+                        self.meeting, self.settings.organization,
+                        self.settings.place)
+                if content.strip() != self._last_minutes_rendered.strip():
+                    self._set_minutes_text(content)
         self._refresh_actions_panel()
         self._refresh_stats_panel()
+
+    # ------------------------------------------------------------------
+    # Tự viết lại biên bản bằng AI theo thời gian thực
+    # ------------------------------------------------------------------
+    def _on_auto_minutes_toggled(self) -> None:
+        if self.auto_minutes_var.get():
+            # Bật lại: bỏ khóa sửa tay chỉ khi nội dung hiện tại đúng là
+            # bản app vừa hiển thị (chưa bị sửa dở).
+            if not self._minutes_user_edited():
+                self._auto_ai.manual_lock = False
+            self._maybe_auto_rewrite()
+        else:
+            self._set_auto_ai_status(
+                "Đã tắt tự viết lại bằng AI; biên bản theo luật vẫn "
+                "cập nhật, hoặc bấm “Viết lại bằng AI” khi cần.")
+
+    def _auto_ai_online_ready(self) -> bool:
+        if self.settings.ai_provider == "gemini":
+            return bool(self.settings.ai_enabled
+                        and self.settings.gemini_api_key)
+        key, _base, _proxy = online_ai.resolve_endpoint(self.settings)
+        return bool(self.settings.online_enabled and key)
+
+    def _maybe_auto_rewrite(self) -> None:
+        """Gọi định kỳ (poll/câu mới): chạy lượt tự viết lại nếu đủ điều kiện."""
+        if self.ai_running:
+            return
+        if self._minutes_user_edited():
+            if not self._auto_ai.manual_lock:
+                self._auto_ai.manual_lock = True
+                self._set_auto_ai_status(
+                    "Bạn đang sửa tay: tự viết lại bằng AI tạm dừng để "
+                    "không ghi đè.")
+            return
+        ready = self._auto_ai_online_ready()
+        quota = True
+        if ready and self.settings.ai_provider != "gemini":
+            quota = online_ai.chat_quota_left()
+        if not should_auto_rewrite(
+                self._auto_ai,
+                now=time.time(),
+                segment_count=len(self.meeting.speech_segments),
+                word_count=self.meeting.word_count,
+                recording=self.recorder.recording,
+                enabled=bool(self.auto_minutes_var.get()),
+                online_ready=ready,
+                quota_left=quota):
+            if (self.recorder.recording and self.auto_minutes_var.get()
+                    and ready and not quota
+                    and not self._auto_ai.manual_lock):
+                self._set_auto_ai_status(
+                    "Đã chạm trần lượt viết lại miễn phí hôm nay: giữ "
+                    "biên bản theo luật, không gọi AI nữa.")
+            return
+        self._start_auto_rewrite()
+
+    def _start_auto_rewrite(self) -> None:
+        meeting_snapshot = copy.deepcopy(self.meeting)
+        meeting_id = self.meeting.id
+        segment_count = len(self.meeting.speech_segments)
+        self._auto_ai.mark_started(time.time(), segment_count)
+        self.ai_running = True
+        self._set_auto_ai_status("Đang viết lại biên bản bằng AI...")
+        self._set_online_light("sending")
+        settings = self.settings
+        if settings.ai_provider == "gemini":
+            def worker() -> None:
+                try:
+                    text = ai_summary.rewrite_minutes_with_gemini(
+                        meeting_snapshot, settings.organization,
+                        settings.gemini_api_key, settings.gemini_model)
+                    self.events.put(("auto_ai_done", (meeting_id, text)))
+                except Exception as exc:
+                    self.events.put(("auto_ai_error", str(exc)))
+        else:
+            key, base_url, _proxy = online_ai.resolve_endpoint(settings)
+
+            def worker() -> None:
+                try:
+                    text = online_ai.rewrite_minutes_groq(
+                        meeting_snapshot,
+                        organization=settings.organization,
+                        place=settings.place,
+                        api_key=key,
+                        model=settings.groq_chat_model,
+                        base_url=base_url,
+                        client_id=settings.client_id)
+                    self.events.put(("auto_ai_done", (meeting_id, text)))
+                except Exception as exc:
+                    self.events.put(("auto_ai_error", str(exc)))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_actions_panel(self) -> None:
         for child in self.actions_frame.winfo_children():
@@ -1462,10 +1616,14 @@ class MeetingApp:
         if not content:
             return
         self.meeting.summary_override = content
+        self._auto_ai.manual_lock = True
+        self._last_minutes_rendered = content
         self.auto_minutes_var.set(False)
+        self._set_auto_ai_status(
+            "Đã khóa bản bạn sửa: AI sẽ không tự ghi đè bản này.")
         self.store.save_meeting(self.meeting)
         self.set_status(
-            "Đã lưu bản biên bản bạn sửa; tắt “Tự cập nhật” để không bị ghi đè. "
+            "Đã lưu bản biên bản bạn sửa; AI sẽ không tự ghi đè bản này. "
             "Xuất Word sẽ dùng bản này.")
 
     def rewrite_with_ai(self) -> None:
@@ -1474,10 +1632,30 @@ class MeetingApp:
                 "Đang viết lại", "AI đang viết lại biên bản, hãy chờ hoặc bấm Hủy.")
             return
         if self.recorder.recording:
-            messagebox.showinfo(
-                "Đang ghi âm",
-                "Hãy dừng ghi âm rồi mới viết lại biên bản bằng AI để lấy "
-                "toàn bộ nội dung cuộc họp.")
+            # Đang họp: viết lại ngay theo chép lời tới thời điểm này,
+            # không mở hộp thoại chờ; các lượt tự động vẫn tiếp tục sau.
+            if self._auto_ai.manual_lock or self._minutes_user_edited():
+                self._auto_ai.manual_lock = True
+                messagebox.showinfo(
+                    "Bạn đang sửa tay",
+                    "Biên bản đang có bản sửa tay nên AI không ghi đè. "
+                    "Bấm “Lưu bản đã sửa” để giữ, hoặc tắt/bật lại công "
+                    "tắc tự viết lại sau khi hoàn tất sửa.")
+                return
+            if not self._auto_ai_online_ready():
+                messagebox.showinfo(
+                    "Chưa sẵn sàng AI online",
+                    "Hãy bật AI online và cấu hình nguồn API trong Cài "
+                    "đặt để viết lại biên bản trong lúc họp.")
+                self.open_settings()
+                return
+            if not self.meeting.speech_segments:
+                messagebox.showwarning(
+                    "Chưa có nội dung",
+                    "Cuộc họp chưa có nội dung phát biểu.")
+                return
+            self.sync_form()
+            self._start_auto_rewrite()
             return
         if not self.meeting.speech_segments:
             messagebox.showwarning(
@@ -2392,6 +2570,7 @@ class MeetingApp:
                 break
             self._handle_event(kind, payload)
         self._maybe_finalize()
+        self._maybe_auto_rewrite()
         self.root.after(120, self._poll)
 
     def _handle_event(self, kind: str, payload) -> None:
@@ -2447,6 +2626,12 @@ class MeetingApp:
                     "bản chép trực tiếp.")
             elif meeting_id == self.meeting.id:
                 kept = [s for s in self.meeting.segments if s.kind != "speech"]
+                if (replace and self._auto_ai_text
+                        and self.meeting.summary_override
+                        == self._auto_ai_text):
+                    # Chép lời đã được lượt cuối sửa: bỏ biên bản AI
+                    # viết từ bản realtime, tránh lệch nội dung.
+                    self.meeting.summary_override = ""
                 self.meeting.segments = sorted(
                     kept + segments, key=lambda s: (s.start, s.created_at))
                 self.meeting.duration_sec = duration
@@ -2501,12 +2686,48 @@ class MeetingApp:
             self._set_online_light("ok")
             self._close_ai_progress()
             self.meeting.summary_override = payload
+            self._auto_ai.manual_lock = False
+            self._auto_ai_text = ""
             self.auto_minutes_var.set(False)
             self.store.save_meeting(self.meeting)
             self.refresh_minutes_panels(force=True)
             self.tabs.set("Biên bản trực tiếp")
             self.set_status(
                 "AI đã viết lại biên bản. Hãy rà soát số liệu trước khi xuất Word.")
+        elif kind == "auto_ai_done":
+            meeting_id, text = payload
+            self.ai_running = False
+            self._auto_ai.mark_success()
+            self._set_online_light("ok")
+            if meeting_id == self.meeting.id and text.strip():
+                if self._auto_ai.manual_lock or self._minutes_user_edited():
+                    # Người dùng sửa tay trong lúc AI chạy: giữ bản sửa.
+                    self._auto_ai.manual_lock = True
+                    self._set_auto_ai_status(
+                        "AI đã viết xong nhưng bạn đang sửa tay nên "
+                        "không ghi đè bản của bạn.")
+                else:
+                    self._auto_ai_text = text
+                    self._auto_ai_meeting_id = meeting_id
+                    # Bản AI là biên bản chính thức hiện tại: lưu để
+                    # xuất Word dùng đúng bản này; lượt tự động sau vẫn
+                    # cập nhật tiếp khi có nội dung mới.
+                    self.meeting.summary_override = text
+                    self.store.save_meeting(self.meeting)
+                    self._set_minutes_text(text)
+                    self._set_auto_ai_status(
+                        "Đã cập nhật biên bản bằng AI lúc "
+                        + datetime.now().strftime("%H:%M")
+                        + "; nội dung mới sẽ tự viết lại tiếp.")
+        elif kind == "auto_ai_error":
+            self.ai_running = False
+            wait = self._auto_ai.mark_failure(time.time())
+            self._set_online_light("error")
+            # Giữ nguyên biên bản hiện tại (AI gần nhất hoặc theo luật),
+            # chờ backoff rồi mới thử lại, không báo lỗi dồn dập.
+            self._set_auto_ai_status(
+                "AI online chưa viết lại được (mạng/hạn mức): giữ biên "
+                f"bản hiện tại, tự thử lại sau khoảng {int(wait)} giây.")
         elif kind == "ai_cancelled":
             self._close_ai_progress()
             self.set_status("Đã hủy viết lại biên bản bằng AI.")
