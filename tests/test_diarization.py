@@ -99,6 +99,58 @@ class TestOnlineDiarizer(unittest.TestCase):
         self.assertEqual(fresh.label, "Người nói 1")
 
 
+class TestHysteresisAndAmbiguousZone(unittest.TestCase):
+    """Chống tách một người thành nhiều nhãn / nhảy nhãn vì câu ngắn."""
+
+    def _diarizer_with(self, *centroids):
+        diarizer = OnlineDiarizer()
+        with diarizer._lock:
+            for centroid in centroids:
+                cluster = diarizer._new_cluster_locked(
+                    np.asarray(centroid, dtype=float))
+                diarizer._remember_locked(cluster, 1.0)
+        return diarizer
+
+    def _assign(self, diarizer, embedding, duration):
+        with diarizer._lock:
+            return diarizer._assign_locked(
+                np.asarray(embedding, dtype=float), duration)
+
+    def test_ambiguous_short_utterance_does_not_split_speaker(self):
+        diarizer = self._diarizer_with((1.0, 0.0, 0.0))
+        # Độ giống 0,65 (dưới ngưỡng 0,72) nhưng câu ngắn: giữ cụm cũ.
+        result = self._assign(diarizer, (0.65, 0.76, 0.0), duration=1.0)
+        self.assertEqual(result.label, "Người nói 1")
+        self.assertEqual(len(diarizer.speakers), 1)
+        self.assertFalse(result.reliable)
+
+    def test_long_clearly_different_voice_creates_new_speaker(self):
+        diarizer = self._diarizer_with((1.0, 0.0, 0.0))
+        result = self._assign(diarizer, (0.65, 0.76, 0.0), duration=3.0)
+        self.assertEqual(result.label, "Người nói 2")
+        self.assertTrue(result.is_new)
+
+    def test_hysteresis_keeps_current_speaker_on_small_margin(self):
+        diarizer = self._diarizer_with((0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
+        # Người đang nói là cụm 2 (trục x); câu mới giống cụm 1 hơn
+        # chỉ 0,04: chưa đủ rõ để nhảy nhãn.
+        result = self._assign(diarizer, (0.68, 0.72, 0.14), duration=1.0)
+        self.assertEqual(result.label, "Người nói 2")
+
+    def test_clear_switch_still_changes_speaker(self):
+        diarizer = self._diarizer_with((0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
+        result = self._assign(diarizer, (0.55, 0.83, 0.09), duration=2.0)
+        self.assertEqual(result.label, "Người nói 1")
+
+    def test_manual_override_still_wins_over_hysteresis(self):
+        diarizer = OnlineDiarizer()
+        diarizer.identify(synthetic_voice(*VOICE_A, seed=1))
+        named = diarizer.identify(
+            synthetic_voice(*VOICE_B, seed=3, dur=1.0),
+            manual_name="Chị Lan")
+        self.assertEqual(named.label, "Chị Lan")
+
+
 class TestSettingsDefault(unittest.TestCase):
     def test_auto_diarization_default_on(self):
         self.assertTrue(Settings().auto_diarization)

@@ -38,6 +38,21 @@ UNKNOWN_LABEL = "Chưa xác định"
 # người thường > 0,8; hai người khác nhau thường < 0,65.
 SIMILARITY_THRESHOLD = 0.72
 MIN_RELIABLE_SEC = 0.6
+# Vùng mờ quanh ngưỡng: câu ngắn/ồn của cùng một người dễ rơi xuống
+# 0,62-0,72. Trước đây rơi dưới ngưỡng là tạo "Người nói" mới ngay
+# nên một người bị tách thành hai ba nhãn. Nay câu trong vùng mờ
+# gán cho cụm gần nhất (không học vào tâm cụm) trừ khi câu đủ dài
+# và đủ khác hẳn mới tạo người mới.
+AMBIGUOUS_FLOOR = 0.62
+NEW_SPEAKER_MIN_SEC = 2.5
+NEW_SPEAKER_MAX_SIM = 0.68
+# Hysteresis đổi người: cụm khác phải giống hơn cụm người đang nói
+# một khoảng rõ ràng mới chuyển nhãn; câu ngắn thì khoảng này lớn
+# hơn, tránh một tiếng "dạ/ừ" của người khác làm nhảy nhãn rồi nhảy
+# lại. Thẻ tên thủ công luôn thắng, không qua hysteresis.
+SWITCH_MARGIN = 0.06
+SHORT_UTTERANCE_SEC = 1.5
+SHORT_SWITCH_MARGIN = 0.12
 
 
 def _mel_filterbank(sr: int, n_fft: int, n_filters: int = 26,
@@ -147,9 +162,15 @@ def voice_embedding(audio: np.ndarray, sr: int = 16000) -> np.ndarray | None:
     # trừ trung bình toàn cục của câu: giữ hình dạng phổ trung bình.
     raw_mean = (log_mel @ _DCT.T)[:, 1:].mean(axis=0)
     raw_mean = raw_mean - raw_mean.mean()
+    # Delta MFCC (tốc độ biến thiên phổ theo thời gian) giúp phân
+    # biệt giọng có hình dạng phổ trung bình giống nhau nhưng cách
+    # phát âm/nhịp điệu khác nhau, nhất là tiếng Việt nhiều thanh.
+    delta = np.diff(mfcc, axis=0)
     parts = [
         raw_mean / (np.linalg.norm(raw_mean) + 1e-8) * 1.2,
         mfcc.std(axis=0) * 0.3,
+        (np.abs(delta).mean(axis=0) * 0.35
+         if len(delta) else np.zeros(mfcc.shape[1])),
     ]
     # Cao độ: lấy mẫu tối đa 40 khung để nhẹ máy.
     f0s = []
@@ -159,11 +180,17 @@ def voice_embedding(audio: np.ndarray, sr: int = 16000) -> np.ndarray | None:
         if f0 > 0:
             f0s.append(f0)
     if len(f0s) >= 5:
-        log_f0 = np.log(np.median(f0s) / 150.0)
-        parts.append(np.array([log_f0 * 3.0,
-                               float(np.std(np.log(f0s))) * 0.5]))
+        log_f0s = np.log(np.asarray(f0s) / 150.0)
+        # Trung vị + tứ phân vị cao độ: khoảng cao độ ổn định theo
+        # người nói hơn một giá trị trung vị đơn lẻ.
+        parts.append(np.array([
+            float(np.median(log_f0s)) * 3.0,
+            float(np.std(log_f0s)) * 0.5,
+            float(np.percentile(log_f0s, 25)) * 1.2,
+            float(np.percentile(log_f0s, 75)) * 1.2,
+        ]))
     else:
-        parts.append(np.zeros(2))
+        parts.append(np.zeros(4))
     embedding = np.concatenate(parts).astype(np.float64)
     norm = float(np.linalg.norm(embedding))
     if norm < 1e-8:
@@ -284,14 +311,48 @@ class OnlineDiarizer:
                     return self._remember_locked(best, best_sim)
                 return self._remember_locked(cluster, 1.0, is_new=True)
 
-            if best is not None and best_sim >= self.threshold:
-                self._update_locked(best, embedding)
-                return self._remember_locked(best, best_sim)
+            duration = float(np.asarray(audio).size) / max(sr, 1)
+            return self._assign_locked(embedding, duration)
+
+    def _assign_locked(self, embedding: np.ndarray,
+                       duration_sec: float) -> SpeakerAssignment:
+        """Gán cụm tự động: hysteresis + vùng mờ chống tách/gộp nhầm."""
+        best, best_sim = self._nearest_locked(embedding)
+        if best is None:
             cluster = self._new_cluster_locked(embedding)
-            if cluster is None:  # chạm trần: gán vào cụm gần nhất
-                self._update_locked(best, embedding)
-                return self._remember_locked(best, best_sim)
-            return self._remember_locked(cluster, best_sim, is_new=True)
+            return self._remember_locked(cluster, 1.0, is_new=True)
+        last_cluster = None
+        if self._last is not None:
+            for cluster in self._clusters:
+                if cluster.cluster_id == self._last.cluster_id:
+                    last_cluster = cluster
+                    break
+        if last_cluster is not None and best is not last_cluster:
+            last_sim = float(np.dot(embedding, last_cluster.centroid))
+            margin = (SHORT_SWITCH_MARGIN
+                      if duration_sec < SHORT_UTTERANCE_SEC
+                      else SWITCH_MARGIN)
+            # Cụm khác chưa giống hơn rõ ràng: giữ người đang nói,
+            # không học câu mờ này vào tâm cụm nào.
+            if best_sim - last_sim < margin:
+                return self._remember_locked(
+                    last_cluster, last_sim, reliable=False)
+        if best_sim >= self.threshold:
+            self._update_locked(best, embedding)
+            return self._remember_locked(best, best_sim)
+        # Dưới ngưỡng: chỉ tạo người mới khi câu đủ dài và khác hẳn;
+        # câu ngắn/trong vùng mờ gán cụm gần nhất, không học vào tâm
+        # để một câu nhiễu không kéo lệch giọng đã học.
+        if (best_sim >= NEW_SPEAKER_MAX_SIM
+                or (duration_sec < NEW_SPEAKER_MIN_SEC
+                    and best_sim >= AMBIGUOUS_FLOOR)):
+            return self._remember_locked(
+                best, best_sim, reliable=False)
+        cluster = self._new_cluster_locked(embedding)
+        if cluster is None:  # chạm trần: gán vào cụm gần nhất
+            return self._remember_locked(
+                best, best_sim, reliable=False)
+        return self._remember_locked(cluster, best_sim, is_new=True)
 
     # -- nội bộ (đã giữ khóa) -------------------------------------------
     def _nearest_locked(self, embedding: np.ndarray):
@@ -333,7 +394,7 @@ class OnlineDiarizer:
                        embedding: np.ndarray) -> None:
         # Trung bình trượt: cụm học dần giọng, nhưng câu đầu vẫn có
         # trọng số để không bị một câu nhiễu kéo lệch hẳn.
-        alpha = 1.0 / min(cluster.count + 1, 8)
+        alpha = 1.0 / min(cluster.count + 1, 12)
         centroid = (1.0 - alpha) * cluster.centroid + alpha * embedding
         norm = float(np.linalg.norm(centroid))
         if norm > 1e-8:
