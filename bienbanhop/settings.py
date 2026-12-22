@@ -75,6 +75,14 @@ class Settings:
     # realtime (giữ tên người nói theo mốc thời gian). Tắt được trong
     # Cài đặt; hủy giữa chừng thì giữ nguyên bản realtime.
     auto_final_transcribe: bool = True
+    # Tự viết lại biên bản bằng AI trong lúc họp (công tắc ở cột phải
+    # đồng bộ với mục 3 trong Cài đặt).
+    auto_rewrite_minutes: bool = True
+    # Dừng ghi là tự xuất ngay file Word biên bản vào Documents/
+    # BienBanHop (hoặc thư mục tự chọn ở export_folder) để họp xong
+    # có file dùng luôn, không phải bấm Xuất Word nữa.
+    auto_export_word: bool = True
+    export_folder: str = ""  # rỗng = Documents/BienBanHop
     # Tự nhận diện người phát biểu theo giọng (offline, chỉ numpy):
     # mỗi người một nhãn "Người nói N" và một màu riêng cho sóng âm +
     # dòng chép lời. Bấm thẻ tên thành phần vẫn thắng và cụm giọng học

@@ -686,6 +686,29 @@ def build_chunk_prompt(meeting: Meeting, chunk: str,
     )
 
 
+def build_incremental_prompt(meeting: Meeting, current_minutes: str,
+                             new_text: str) -> str:
+    """Prompt cập nhật tăng dần: biên bản hiện tại + chỉ câu mới.
+
+    Thay vì gửi lại toàn bộ chép lời mỗi lượt tự viết lại (chậm, tốn
+    hạn mức), AI nhận bản biên bản đang có và phần phát biểu mới nhất,
+    trả về bản diễn biến/kết luận đã cập nhật đầy đủ theo cùng dấu mốc
+    ===DIEN_BIEN===/===KET_LUAN=== để app thay vào cột phải ngay.
+    """
+    return (
+        "Bạn là thư ký cuộc họp tại cơ quan hành chính Việt Nam. Dưới "
+        f"đây là biên bản đang viết dở của cuộc họp \"{meeting.title}\" "
+        "và phần phát biểu MỚI NHẤT vừa diễn ra. Hãy cập nhật biên bản: "
+        "gộp ý mới vào đúng mục (ý chính, ý kiến theo từng người, kết "
+        "luận/phân công), giữ nguyên mọi nội dung đúng đã có, không lặp "
+        "ý, không chép nguyên văn câu mới.\n"
+        + _REWRITE_RULES
+        + _DISCUSSION_FORMAT
+        + f"\nBiên bản hiện tại:\n{current_minutes.strip()}\n"
+        + f"\nPhần phát biểu mới:\n{new_text.strip()}\n/no_think"
+    )
+
+
 def split_rewrite_output(text: str) -> tuple[str, str]:
     """Tách kết quả AI thành (diễn biến, kết luận) theo dấu mốc.
 

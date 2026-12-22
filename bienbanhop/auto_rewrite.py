@@ -10,18 +10,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# Ít nhất chừng này câu mới mới đáng một lượt viết lại.
-MIN_NEW_SEGMENTS = 3
+# Ít nhất chừng này câu mới mới đáng một lượt viết lại. Nhịp đã rút
+# ngắn (35 giây, dồn 4 câu thì 20 giây) và mỗi lượt chỉ gửi phần câu
+# mới + biên bản hiện tại (tăng dần) nên tốn ít token, biên bản bám
+# sát cuộc họp hơn hẳn nhịp 60-180 giây gửi toàn bộ như trước.
+MIN_NEW_SEGMENTS = 2
 # Nhiều câu mới dồn dập thì cho phép sớm hơn một chút.
-BURST_NEW_SEGMENTS = 8
+BURST_NEW_SEGMENTS = 4
 # Giãn cách tối thiểu giữa hai lượt (giây). Họp dài (>1500 từ, AI phải
 # chắt lọc nhiều đoạn = nhiều yêu cầu) giãn cách dài hơn để giữ hạn mức.
-MIN_INTERVAL_SEC = 60.0
-BURST_INTERVAL_SEC = 45.0
+MIN_INTERVAL_SEC = 35.0
+BURST_INTERVAL_SEC = 20.0
 LONG_MEETING_WORDS = 1500
-LONG_INTERVAL_SEC = 180.0
+LONG_INTERVAL_SEC = 90.0
 # Trần số lượt tự viết lại cho một cuộc họp.
-MAX_AUTO_REWRITES = 30
+MAX_AUTO_REWRITES = 60
 # Backoff khi lỗi: 60s, 120s, 240s... tối đa 5 phút.
 BACKOFF_BASE_SEC = 60.0
 BACKOFF_MAX_SEC = 300.0

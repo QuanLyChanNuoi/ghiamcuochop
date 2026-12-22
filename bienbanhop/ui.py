@@ -21,7 +21,8 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import ai_summary, exporter, gemini_live, gemini_models, online_ai, updater
+from . import (ai_summary, exporter, finalize, gemini_live,
+               gemini_models, online_ai, updater)
 from .auto_rewrite import AutoRewriteState, should_auto_rewrite
 from .audio import (
     AudioImportError,
@@ -139,6 +140,14 @@ class MeetingApp:
         # từng câu dự phòng (Groq/Cloudflare/offline).
         self._gemini_streamer = None
         self._gemini_fallback = False
+        # Câu VAD trong lúc streaming: đệm lại, streaming chết thì
+        # phát lại qua đường dự phòng để không mất chữ đầu buổi.
+        self._gemini_utterance_buffer: deque = deque(maxlen=30)
+        self._stopping_since = 0.0
+        self._auto_exported_path = ""
+        self._final_pass_active = False
+        self._minutes_refresh_at = 0.0
+        self._minutes_refresh_pending = False
         self._gemini_started_elapsed = 0.0
         self.transcriber = StreamingTranscriber(
             models=self.models,
@@ -625,26 +634,39 @@ class MeetingApp:
                       command=self.add_note).grid(row=0, column=1)
 
         export_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
-        export_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
+        export_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
         ctk.CTkButton(
             export_row, text="📄 Xuất Word", font=_font(12, bold=True),
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=lambda: self.export("docx"),
         ).pack(side="left", padx=(0, 6))
         for label, kind in [("TXT", "txt"), ("Markdown", "md"),
-                            ("Phụ đề SRT", "srt"), ("JSON", "json"),
-                            ("CSV việc cần làm", "csv")]:
+                            ("Phụ đề SRT", "srt")]:
             ctk.CTkButton(
                 export_row, text=label, width=104 if len(label) > 5 else 58,
                 fg_color=BTN_SOFT, hover_color=BTN_HOVER,
                 text_color=TEXT,
                 command=lambda k=kind: self.export(k),
             ).pack(side="left", padx=(0, 6))
+        # Hàng thứ hai: cửa sổ hẹp (50% màn hình) không còn cắt chữ
+        # nút hay đè lên ô ghi chú như ảnh v1.0.69.
+        export_row2 = ctk.CTkFrame(transcript_card, fg_color="transparent")
+        export_row2.grid(row=5, column=0, sticky="ew", padx=14,
+                         pady=(0, 12))
+        for label, kind in [("JSON", "json"),
+                            ("CSV việc cần làm", "csv")]:
+            ctk.CTkButton(
+                export_row2, text=label,
+                width=140 if len(label) > 5 else 64,
+                fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+                text_color=TEXT,
+                command=lambda k=kind: self.export(k),
+            ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            export_row, text="Chuyển lại toàn bộ (chính xác nhất)", width=224,
+            export_row2, text="Chuyển lại toàn bộ (chính xác nhất)",
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.retranscribe_all,
-        ).pack(side="right")
+        ).pack(side="left")
 
     def _build_right(self, main) -> None:
         right = ctk.CTkFrame(main, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
@@ -671,7 +693,8 @@ class MeetingApp:
         tools.grid(row=0, column=0, sticky="ew", pady=(4, 8))
         tools.grid_columnconfigure(0, weight=1)
         tools.grid_columnconfigure(1, weight=1)
-        self.auto_minutes_var = ctk.BooleanVar(value=True)
+        self.auto_minutes_var = ctk.BooleanVar(
+            value=self.settings.auto_rewrite_minutes)
         ctk.CTkSwitch(
             tools, text="Tự viết lại bằng AI khi đang họp",
             variable=self.auto_minutes_var, font=_font(11),
@@ -690,7 +713,8 @@ class MeetingApp:
             command=self.save_minutes_override,
         ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
         self.auto_ai_status = ctk.CTkLabel(
-            tools, text="", font=_font(10), text_color=MUTED, anchor="w")
+            tools, text="", font=_font(10), text_color=MUTED, anchor="w",
+            wraplength=340, justify="left")
         self.auto_ai_status.grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.minutes_text = ctk.CTkTextbox(
@@ -1222,6 +1246,9 @@ class MeetingApp:
         self.meeting.duration_sec = duration
         self.meeting.ended_at = time.time()
         self.stopping = True
+        self._stopping_since = time.monotonic()
+        self._auto_exported_path = ""
+        self.sync_form()
         self.record_button.configure(text="●\nBắt đầu\nghi âm")
         self.pause_button.configure(state="disabled", text="⏸ Tạm dừng")
         self.record_status.configure(
@@ -1230,13 +1257,72 @@ class MeetingApp:
         self._maybe_finalize()
 
     def _maybe_finalize(self) -> None:
-        if not self.stopping or self.transcriber.pending > 0:
+        if not self.stopping:
+            return
+        # Xả hàng đợi chép lời với hạn chờ ngắn: câu cuối chưa về
+        # sau 8 giây thì không chờ nữa, xuất Word ngay (bản ghi âm
+        # vẫn còn cho lượt chép lại chính xác nền).
+        if self.transcriber.pending > 0 and \
+                time.monotonic() - self._stopping_since < 8.0:
             return
         self.stopping = False
-        # Lượt chép lại cuối buổi ở độ chính xác cao nhất (beam 5) trên
-        # toàn bộ WAV: bản realtime chỉ để xem trong lúc họp, bản cuối
-        # mới quyết định chất lượng biên bản. Giữ nguyên bản realtime
-        # cho tới khi lượt cuối xong hẳn; hủy/lỗi thì không mất chữ.
+        if (self.settings.auto_export_word
+                and self.meeting.speech_segments
+                and not self._auto_exported_path):
+            self._finalize_export_async()
+            return
+        self._maybe_final_pass()
+
+    def _final_rewrite_fn(self, snapshot):
+        """Hàm viết lại AI cho lượt chốt họp, None nếu không sẵn sàng."""
+        if (self._auto_ai.manual_lock or self._minutes_user_edited()
+                or not self.auto_minutes_var.get()
+                or not self._auto_ai_online_ready()):
+            return None
+        settings = self.settings
+        if self._rewrite_via_gemini():
+            return lambda: ai_summary.rewrite_minutes_with_gemini(
+                snapshot, settings.organization,
+                settings.gemini_api_key, settings.gemini_model,
+                timeout=25,
+                on_model_used=lambda m: self.events.put(
+                    ("gemini_model_resolved", m)))
+        key, base_url, _proxy = online_ai.resolve_endpoint(settings)
+        return lambda: online_ai.rewrite_minutes_groq(
+            snapshot, organization=settings.organization,
+            place=settings.place, api_key=key,
+            model=settings.groq_chat_model, base_url=base_url,
+            client_id=settings.client_id)
+
+    def _finalize_export_async(self) -> None:
+        """Họp xong xuất Word ngay: AI tối đa 20s, lỗi vẫn xuất."""
+        snapshot = copy.deepcopy(self.meeting)
+        meeting_id = self.meeting.id
+        settings = self.settings
+        rewrite_fn = self._final_rewrite_fn(snapshot)
+        self.record_status.configure(
+            text="Đang chốt biên bản và xuất Word...", text_color=AMBER)
+        self.set_status(
+            "Đang chốt biên bản: AI viết lại tối đa 20 giây rồi xuất "
+            "Word ngay vào thư mục Documents/BienBanHop...")
+
+        def worker() -> None:
+            try:
+                result = finalize.finalize_and_export(
+                    snapshot, settings.organization, settings.place,
+                    folder=settings.export_folder,
+                    rewrite_fn=rewrite_fn)
+                self.events.put(("final_export_done", (
+                    meeting_id, result.path, result.used_ai,
+                    result.note, snapshot.summary_override)))
+            except Exception as exc:
+                self.events.put(("final_export_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _maybe_final_pass(self) -> None:
+        # Lượt chép lại chính xác cuối buổi (beam 5) chạy nền SAU khi
+        # đã xuất Word đầu tiên, không trì hoãn file biên bản.
         path = self.meeting.audio_path
         if (self.settings.auto_final_transcribe and path
                 and os.path.exists(path)
@@ -1255,7 +1341,9 @@ class MeetingApp:
             self.meeting.status = "done"
             self.store.save_meeting(self.meeting)
             self.record_status.configure(
-                text="Đang chép lại chính xác cuối buổi...", text_color=AMBER)
+                text="Đang chép lại chính xác cuối buổi (nền)...",
+                text_color=AMBER)
+            self._final_pass_active = True
             self._transcribe_file_async(
                 self.meeting, path, replace=True, final_pass=True)
             return
@@ -1287,8 +1375,11 @@ class MeetingApp:
                     self._manual_speaker_override = ""
                 self.events.put(("speaker_detected", assignment))
         if self._gemini_streamer is not None and not self._gemini_fallback:
-            # Streaming thật đang chép: câu VAD chỉ dùng để nhận diện
-            # người nói/màu sóng âm, không gửi chép lần hai.
+            # Streaming thật đang chép: câu VAD chỉ dùng nhận diện
+            # người nói/màu sóng âm, không gửi chép lần hai. Nhưng
+            # vẫn đệm lại: streaming không trả chữ (lỗi v1.0.69) thì
+            # phát lại qua dự phòng, không mất phần đầu buổi.
+            self._gemini_utterance_buffer.append(utterance)
             return
         self.transcriber.submit(utterance)
 
@@ -1562,6 +1653,16 @@ class MeetingApp:
             label.configure(text=text)
 
     def refresh_minutes_panels(self, force: bool = False) -> None:
+        # Vẽ lại 3 panel phải (dựng lại toàn bộ widget quyết định/
+        # thống kê) tối đa ~1 lần/giây trong lúc họp để giao diện
+        # không giật khi câu đến dồn dập; vòng poll sẽ vẽ nốt phần
+        # đang chờ. force=True (dừng họp, sửa tay...) vẽ ngay.
+        now = time.monotonic()
+        if not force and now - self._minutes_refresh_at < 1.0:
+            self._minutes_refresh_pending = True
+            return
+        self._minutes_refresh_at = now
+        self._minutes_refresh_pending = False
         # Sửa tay thì khóa tự động: không ghi đè bản người dùng đang sửa.
         if self._minutes_user_edited() and not self._auto_ai.manual_lock:
             self._auto_ai.manual_lock = True
@@ -1589,6 +1690,9 @@ class MeetingApp:
     # Tự viết lại biên bản bằng AI theo thời gian thực
     # ------------------------------------------------------------------
     def _on_auto_minutes_toggled(self) -> None:
+        self.settings.auto_rewrite_minutes = bool(
+            self.auto_minutes_var.get())
+        save_settings(self.settings)
         if self.auto_minutes_var.get():
             # Bật lại: bỏ khóa sửa tay chỉ khi nội dung hiện tại đúng là
             # bản app vừa hiển thị (chưa bị sửa dở).
@@ -1649,7 +1753,19 @@ class MeetingApp:
     def _start_auto_rewrite(self) -> None:
         meeting_snapshot = copy.deepcopy(self.meeting)
         meeting_id = self.meeting.id
-        segment_count = len(self.meeting.speech_segments)
+        speech = self.meeting.speech_segments
+        segment_count = len(speech)
+        # Tăng dần: đã có bản AI của cuộc họp này thì chỉ gửi biên
+        # bản hiện tại + câu mới từ lượt trước, không gửi lại toàn bộ.
+        covered = self._auto_ai.covered_segments
+        current_minutes = (self._auto_ai_text
+                           if self._auto_ai_meeting_id == meeting_id
+                           else "")
+        new_segments = (copy.deepcopy(speech[covered:])
+                        if current_minutes and 0 < covered < segment_count
+                        else None)
+        if not new_segments:
+            current_minutes = ""
         self._auto_ai.mark_started(time.time(), segment_count)
         self.ai_running = True
         self._set_auto_ai_status("Đang viết lại biên bản bằng AI...")
@@ -1662,7 +1778,9 @@ class MeetingApp:
                         meeting_snapshot, settings.organization,
                         settings.gemini_api_key, settings.gemini_model,
                         on_model_used=lambda m: self.events.put(
-                            ("gemini_model_resolved", m)))
+                            ("gemini_model_resolved", m)),
+                        current_minutes=current_minutes,
+                        new_segments=new_segments)
                     self.events.put(("auto_ai_done", (meeting_id, text)))
                 except Exception as exc:
                     self.events.put(("auto_ai_error", str(exc)))
@@ -1678,7 +1796,9 @@ class MeetingApp:
                         api_key=key,
                         model=settings.groq_chat_model,
                         base_url=base_url,
-                        client_id=settings.client_id)
+                        client_id=settings.client_id,
+                        current_minutes=current_minutes,
+                        new_segments=new_segments)
                     self.events.put(("auto_ai_done", (meeting_id, text)))
                 except Exception as exc:
                     self.events.put(("auto_ai_error", str(exc)))
@@ -2368,409 +2488,500 @@ class MeetingApp:
             command=close).pack(side="right", padx=(0, 8))
 
     def open_settings(self) -> None:
+        """Cài đặt 5 mục đánh số, ngôn ngữ plain cho cán bộ không rành kỹ thuật.
+
+        1 Nguồn chép lời online · 2 Chép lời offline · 3 Biên bản tự
+        động · 4 Âm thanh/micro · 5 Khác. Mỗi ô có một dòng giải
+        thích dùng để làm gì/khi nào cần; trường ít dùng nằm trong
+        "Nâng cao" gập lại. Không mất cài đặt nào của bản cũ.
+        """
         dialog = ctk.CTkToplevel(self.root)
         dialog.configure(fg_color=BG)
         dialog.title("Cài đặt")
-        _dw, _dh = scaled_dialog_size(640, 720, self.ui_scale, self.screen_width, self.screen_height)
+        _dw, _dh = scaled_dialog_size(
+            680, 760, self.ui_scale, self.screen_width, self.screen_height)
         dialog.geometry(f"{_dw}x{_dh}")
         dialog.transient(self.root)
         dialog.grab_set()
         body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=16, pady=12)
         body.grid_columnconfigure(0, weight=1)
+        settings = self.settings
 
-        def label(row, text):
-            ctk.CTkLabel(body, text=text, font=_font(12, bold=True)).grid(
-                row=row, column=0, sticky="w", pady=(10, 4))
-
-        def entry(row, value, placeholder="", show=None):
-            widget = ctk.CTkEntry(body, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder, show=show)
-            widget.grid(row=row, column=0, sticky="ew")
-            if value:
-                widget.insert(0, value)
-            return widget
-
-        label(0, "Tên cơ quan (hiện trên biên bản Word)")
-        org_entry = entry(1, self.settings.organization)
-        label(2, "Địa danh ký biên bản")
-        place_entry = entry(3, self.settings.place)
-        label(4, "Chủ trì mặc định")
-        chair_entry = entry(5, self.settings.default_chair)
-        label(6, "Thư ký mặc định")
-        secretary_entry = entry(7, self.settings.default_secretary)
-        label(8, "Từ điển thuật ngữ (giúp nhận diện đúng tên riêng, viết tắt)")
-        glossary_box = ctk.CTkTextbox(body, wrap="word", font=_font(12), height=90)
-        glossary_box.grid(row=9, column=0, sticky="ew")
-        glossary_box.insert("1.0", self.settings.glossary)
-
-        label(10, "Viết lại biên bản bằng AI")
-        provider_labels = {
-            "auto": "Tự động: AI online miễn phí (Cloudflare/Groq) khi có Wi-Fi - khuyến nghị",
-            "groq": "AI online miễn phí theo nguồn đã chọn ở dưới (cần Wi-Fi)",
-            "gemini": "Gemini (cần mạng và khóa API)",
-        }
-        provider_var = ctk.StringVar(
-            value=provider_labels.get(
-                self.settings.ai_provider, provider_labels["auto"]))
-        ctk.CTkOptionMenu(body, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-             values=list(provider_labels.values()),
-            variable=provider_var, font=_font(12),
-        ).grid(row=11, column=0, sticky="ew")
+        ctk.CTkLabel(
+            body, text="Cài đặt — chỉ cần chỉnh mục 1 là dùng được",
+            font=_font(16, bold=True), text_color=TEXT,
+        ).pack(anchor="w", pady=(0, 2))
         ctk.CTkLabel(
             body,
-            text="Chép lời và viết lại đều do AI online miễn phí làm khi "
-                 "có Wi-Fi, máy cơ quan yếu không phải chạy AI cục bộ. "
-                 "Có ba nguồn miễn phí để chuyển qua lại ở dòng \"Nguồn "
-                 "API online\" bên dưới: Cloudflare Workers AI (máy chủ "
-                 "chung của nhóm), Groq (khóa cá nhân) và Gemini "
-                 "Transcribe Live (streaming thật). Mất mạng thì biên bản "
-                 "trực tiếp theo luật ở cột phải vẫn dùng và xuất Word "
-                 "được.",
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left",
-        ).grid(row=12, column=0, sticky="w", pady=(4, 0))
+            text="Mặc định app đã điền sẵn máy chủ chung miễn phí. "
+                 "Các mục còn lại để nguyên cũng họp và xuất biên bản "
+                 "được; chỉ sửa khi có nhu cầu riêng.",
+            font=_font(11), text_color=MUTED, wraplength=600,
+            justify="left").pack(anchor="w", pady=(0, 10))
 
-        online_var = ctk.BooleanVar(value=self.settings.online_enabled)
-        ctk.CTkSwitch(
-            body,
-            text="Bật AI online MIỄN PHÍ khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
-            variable=online_var, font=_font(12, bold=True),
-        ).grid(row=13, column=0, sticky="w", pady=(16, 4))
-        ctk.CTkLabel(
-            body,
-            text="Các nguồn đều miễn phí: Cloudflare/Groq chép lời "
-                 "Whisper Large v3 Turbo và viết lại bằng Qwen; Gemini "
-                 "Transcribe Live hiện chữ ngay khi đang nói. "
-                 "Khóa Groq cá nhân tạo tại console.groq.com/keys "
-                 "(không cần thẻ thanh toán nên không thể phát sinh "
-                 "phí). Khi bật, âm thanh/nội dung họp được gửi tới "
-                 "nguồn API đang chọn lúc có mạng; hết hạn mức miễn phí "
-                 "hoặc mất mạng, app tự quay về xử lý offline trên máy. "
-                 "Cuộc họp nhạy cảm thì tắt mục này.",
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left",
-        ).grid(row=14, column=0, sticky="w")
-        label(15, "Nguồn API online miễn phí (chuyển qua lại tại đây)")
-        source_labels = online_ai.ONLINE_SOURCE_LABELS
-        source_var = ctk.StringVar(
-            value=source_labels[online_ai.online_source_of(self.settings)])
-        source_hint = ctk.CTkLabel(
-            body, text="", font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left")
+        def section(number: int, title: str, subtitle: str):
+            frame = ctk.CTkFrame(
+                body, fg_color=CARD, corner_radius=12,
+                border_width=1, border_color=BORDER)
+            frame.pack(fill="x", pady=(0, 12))
+            inner = ctk.CTkFrame(frame, fg_color="transparent")
+            inner.pack(fill="x", padx=14, pady=12)
+            ctk.CTkLabel(
+                inner, text=f"{number}. {title}",
+                font=_font(14, bold=True), text_color=ACCENT,
+            ).pack(anchor="w")
+            ctk.CTkLabel(
+                inner, text=subtitle, font=_font(11), text_color=MUTED,
+                wraplength=580, justify="left").pack(
+                    anchor="w", pady=(2, 8))
+            return inner
 
-        def selected_source() -> str:
-            return next(
-                (key for key, value in source_labels.items()
-                 if value == source_var.get()), "cloudflare")
-
-        def refresh_source_hint(_value=None) -> None:
-            if selected_source() == "gemini_live":
-                text = (
-                    "Đang dùng Gemini Transcribe Live: chữ hiện ngay "
-                    "khi đang nói (streaming thật), phiên tự nối mỗi "
-                    "10 phút. Dùng khóa Gemini dùng chung ở mục ngay "
-                    "dưới. Lưu ý dữ liệu "
-                    "gói miễn phí có thể được Google dùng để cải "
-                    "thiện sản phẩm; họp nhạy cảm cân nhắc. Lỗi/mất "
-                    "mạng app tự về đường chép dự phòng.")
-            elif selected_source() == "groq":
-                text = (
-                    "Đang dùng Groq bằng khóa cá nhân ở ô dưới. Địa chỉ "
-                    "+ mã máy chủ chung Cloudflare vẫn được giữ nguyên, "
-                    "chuyển lại là dùng ngay. Bấm \"Kiểm tra kết nối "
-                    "online\" để thử đúng nguồn Groq.")
-            else:
-                text = (
-                    "Đang dùng máy chủ chung Cloudflare Workers AI "
-                    "(địa chỉ + mã truy cập điền sẵn ở dưới, không cần "
-                    "khóa riêng). Khóa Groq cá nhân nếu đã dán vẫn được "
-                    "giữ nguyên. Bấm \"Kiểm tra kết nối online\" để thử "
-                    "đúng nguồn Cloudflare.")
-            source_hint.configure(text=text)
-            # Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại;
-            # giá trị đã nhập vẫn nằm trong widget nên không mất.
-            if self.groq_status_label is not None:
-                try:
-                    self.groq_status_label.configure(
-                        text=online_ai.usage_summary(selected_source()))
-                except Exception:
-                    pass  # nhãn của hộp thoại Cài đặt lần trước đã đóng
-            visible = online_ai.source_fields_visible(selected_source())
-            for name, frame in source_frames.items():
-                if visible[name]:
-                    frame.grid(row=18, column=0, sticky="ew")
-                else:
-                    frame.grid_remove()
-
-        ctk.CTkSegmentedButton(
-            body, values=list(source_labels.values()),
-            variable=source_var, font=_font(11),
-            fg_color=BTN_SOFT, selected_color=ACCENT,
-            selected_hover_color=ACCENT_HOVER,
-            unselected_color=BTN_SOFT, unselected_hover_color=BTN_HOVER,
-            text_color=TEXT, command=refresh_source_hint,
-        ).grid(row=16, column=0, sticky="ew")
-        source_hint.grid(row=17, column=0, sticky="w", pady=(4, 0))
-
-        def source_frame() -> ctk.CTkFrame:
-            frame = ctk.CTkFrame(body, fg_color="transparent")
-            frame.grid_columnconfigure(0, weight=1)
-            return frame
-
-        def frame_label(frame, text):
-            ctk.CTkLabel(frame, text=text,
-                         font=_font(12, bold=True)).pack(
-                             fill="x", anchor="w", pady=(10, 4))
-
-        def frame_entry(frame, value, placeholder="", show=None):
+        def field(parent, label_text, hint, value="",
+                  placeholder="", show=None):
+            ctk.CTkLabel(
+                parent, text=label_text, font=_font(12, bold=True),
+                text_color=TEXT).pack(anchor="w", pady=(8, 2))
             widget = ctk.CTkEntry(
-                frame, fg_color=CARD_ALT, border_color=BORDER,
+                parent, fg_color=CARD_ALT, border_color=BORDER,
                 text_color=TEXT, placeholder_text=placeholder, show=show)
             widget.pack(fill="x")
             if value:
                 widget.insert(0, value)
+            ctk.CTkLabel(
+                parent, text=hint, font=_font(11), text_color=MUTED,
+                wraplength=580, justify="left").pack(
+                    anchor="w", pady=(2, 0))
             return widget
 
-        def frame_hint(frame, text):
+        def switch(parent, text, hint, value):
+            var = ctk.BooleanVar(value=value)
+            ctk.CTkSwitch(
+                parent, text=text, variable=var, font=_font(12, bold=True),
+                progress_color=ACCENT, text_color=TEXT,
+            ).pack(anchor="w", pady=(10, 2))
             ctk.CTkLabel(
-                frame, text=text, font=_font(11), text_color=MUTED,
-                wraplength=560, justify="left").pack(
-                    fill="x", anchor="w", pady=(4, 0))
+                parent, text=hint, font=_font(11), text_color=MUTED,
+                wraplength=580, justify="left").pack(anchor="w")
+            return var
 
-        # Khung Groq: chỉ hiện khi chọn nguồn Groq.
-        groq_frame = source_frame()
-        frame_label(groq_frame, "Khóa API Groq cá nhân")
-        groq_key_entry = frame_entry(
-            groq_frame, self.settings.groq_api_key,
-            "Dán khóa Groq miễn phí (gsk_...)", show="•")
-        frame_hint(
-            groq_frame,
-            "Chưa có khóa? Tạo khóa miễn phí tại "
-            "console.groq.com/keys (không cần thẻ thanh toán) rồi dán "
-            "vào ô trên. Khóa chỉ lưu trên máy này.")
-        # Khung Cloudflare: chỉ hiện khi chọn nguồn Cloudflare.
-        cloudflare_frame = source_frame()
-        frame_label(cloudflare_frame, "Địa chỉ máy chủ chung Cloudflare")
-        proxy_url_entry = frame_entry(
-            cloudflare_frame, self.settings.proxy_url,
+        def option(parent, label_text, hint, labels: dict, current: str):
+            ctk.CTkLabel(
+                parent, text=label_text, font=_font(12, bold=True),
+                text_color=TEXT).pack(anchor="w", pady=(8, 2))
+            var = ctk.StringVar(
+                value=labels.get(current, next(iter(labels.values()))))
+            ctk.CTkOptionMenu(
+                parent, fg_color=BTN_SOFT, button_color=ACCENT,
+                button_hover_color=ACCENT_HOVER, text_color=TEXT,
+                dropdown_fg_color=CARD, dropdown_text_color=TEXT,
+                dropdown_hover_color=BTN_HOVER,
+                values=list(labels.values()), variable=var,
+                font=_font(12)).pack(fill="x")
+            ctk.CTkLabel(
+                parent, text=hint, font=_font(11), text_color=MUTED,
+                wraplength=580, justify="left").pack(
+                    anchor="w", pady=(2, 0))
+            return var
+
+        def chosen(labels: dict, var, fallback: str) -> str:
+            return next((key for key, value in labels.items()
+                         if value == var.get()), fallback)
+
+        # ---------- 1. Nguồn chép lời online ----------
+        sec1 = section(
+            1, "Nguồn chép lời online (miễn phí)",
+            "Có Wi-Fi thì app gửi âm thanh lên nguồn này để chép lời "
+            "nhanh và viết lại biên bản; mất mạng/hết hạn mức app tự "
+            "chuyển về chép offline trên máy, không mất nội dung.")
+        online_var = switch(
+            sec1, "Bật chép lời online khi có Wi-Fi",
+            "Tắt khi họp nội dung nhạy cảm không được gửi ra ngoài: "
+            "app chép hoàn toàn trên máy này.",
+            settings.online_enabled)
+        source_var = ctk.StringVar(
+            value=online_ai.online_source_of(settings))
+        source_cards = {
+            "cloudflare": (
+                "Cloudflare Workers AI (máy chủ chung) — khuyên dùng",
+                "Đã điền sẵn địa chỉ + mã chung, không cần khóa riêng. "
+                "Chép từng câu, chữ hiện sau mỗi câu nói."),
+            "groq": (
+                "Groq (khóa cá nhân)",
+                "Dùng khóa Groq miễn phí của riêng bạn, không phải "
+                "chờ máy chủ chung. Tạo khóa tại console.groq.com/keys."),
+            "gemini_live": (
+                "Gemini Transcribe Live (streaming thật)",
+                "Chữ hiện dần ngay khi đang nói như phụ đề. Cần khóa "
+                "Gemini ở ô dùng chung bên dưới."),
+        }
+        source_frames = {}
+        for key, (title, desc) in source_cards.items():
+            card = ctk.CTkFrame(
+                sec1, fg_color=CARD_ALT, corner_radius=10,
+                border_width=1, border_color=BORDER)
+            card.pack(fill="x", pady=(8, 0))
+            ctk.CTkRadioButton(
+                card, text=title, variable=source_var, value=key,
+                font=_font(12, bold=True), text_color=TEXT,
+                fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                command=lambda: refresh_source(),
+            ).pack(anchor="w", padx=12, pady=(10, 0))
+            ctk.CTkLabel(
+                card, text=desc, font=_font(11), text_color=MUTED,
+                wraplength=540, justify="left").pack(
+                    anchor="w", padx=12, pady=(2, 4))
+            holder = ctk.CTkFrame(card, fg_color="transparent")
+            holder.pack(fill="x", padx=12, pady=(0, 10))
+            source_frames[key] = holder
+
+        groq_key_entry = field(
+            source_frames["groq"], "Khóa API Groq cá nhân",
+            "Dán khóa tạo tại console.groq.com/keys (không cần thẻ "
+            "thanh toán). Khóa chỉ lưu trên máy này.",
+            settings.groq_api_key, "Dán khóa Groq miễn phí (gsk_...)",
+            show="•")
+        proxy_url_entry = field(
+            source_frames["cloudflare"], "Địa chỉ máy chủ chung",
+            "Đã điền sẵn khi cài app. Chỉ sửa khi người quản trị cấp "
+            "địa chỉ mới.", settings.proxy_url,
             "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
-        frame_label(cloudflare_frame,
-                    "Mã truy cập chung của máy chủ Cloudflare")
-        proxy_token_entry = frame_entry(
-            cloudflare_frame, self.settings.proxy_token,
+        proxy_token_entry = field(
+            source_frames["cloudflare"], "Mã truy cập chung",
+            "Đã điền sẵn khi cài app. Chỉ sửa khi người quản trị cấp "
+            "mã mới.", settings.proxy_token,
             "Mã do người quản trị máy chủ cấp", show="•")
-        frame_hint(
-            cloudflare_frame,
-            "Địa chỉ + mã truy cập đã điền sẵn khi cài app, không cần "
-            "khóa riêng. Chỉ sửa khi người quản trị máy chủ cấp mã mới.")
-        # Khung Gemini Live: chỉ hiện khi chọn nguồn streaming thật.
-        # Không có ô khóa riêng ở đây: streaming và viết lại biên bản
-        # dùng chung một khóa Gemini ở mục ngay bên dưới.
-        gemini_live_frame = source_frame()
-        frame_label(gemini_live_frame,
-                    "Gemini Transcribe Live (streaming thật)")
-        frame_hint(
-            gemini_live_frame,
-            "Nguồn này dùng khóa Gemini dùng chung ở mục ngay dưới "
-            "đây. Cùng một khóa đó cũng dùng để viết lại biên bản "
-            "bằng Gemini, không cần nhập hai lần.")
-        source_frames = {"groq": groq_frame,
-                         "cloudflare": cloudflare_frame,
-                         "gemini_live": gemini_live_frame}
-        refresh_source_hint()
-        # Một khóa Gemini duy nhất, luôn hiện để dùng cho cả streaming
-        # chép lời lẫn viết lại biên bản; chọn Cloudflare/Groq thì đây
-        # là mục tùy chọn cho phần viết lại bằng Gemini.
-        gemini_shared_frame = source_frame()
-        gemini_shared_frame.grid(row=19, column=0, sticky="ew")
-        frame_label(gemini_shared_frame, "Khóa API Gemini dùng chung")
-        gemini_key_entry = frame_entry(
-            gemini_shared_frame, self.settings.gemini_api_key,
-            "Dán khóa API Gemini miễn phí", show="•")
-        frame_hint(
-            gemini_shared_frame,
+        ctk.CTkLabel(
+            source_frames["gemini_live"],
+            text="Nguồn này dùng khóa Gemini dùng chung ở ngay dưới "
+                 "đây — cùng một khóa cũng viết lại biên bản, không "
+                 "nhập hai lần. Dữ liệu gói miễn phí có thể được "
+                 "Google dùng để cải thiện sản phẩm; họp nhạy cảm "
+                 "cân nhắc.",
+            font=_font(11), text_color=MUTED, wraplength=540,
+            justify="left").pack(anchor="w", pady=(4, 0))
+
+        def refresh_source() -> None:
+            visible = online_ai.source_fields_visible(source_var.get())
+            for name, holder in source_frames.items():
+                if visible[name]:
+                    holder.pack(fill="x", padx=12, pady=(0, 10))
+                else:
+                    holder.pack_forget()
+            if self.groq_status_label is not None:
+                try:
+                    self.groq_status_label.configure(
+                        text=online_ai.usage_summary(source_var.get()))
+                except Exception:
+                    pass
+
+        gemini_key_entry = field(
+            sec1, "Khóa API Gemini dùng chung",
             "Một khóa duy nhất dùng cho cả Gemini Transcribe Live "
-            "(streaming chép lời) và Gemini viết lại biên bản. Chưa "
-            "có khóa? Tạo miễn phí tại aistudio.google.com/apikey. "
-            "Khóa chỉ lưu trên máy này; dữ liệu gói miễn phí có thể "
-            "được Google dùng để cải thiện sản phẩm.")
-        frame_label(gemini_shared_frame,
-                    "Mô hình Gemini viết lại biên bản")
+            "biên bản bằng Gemini. Chưa có thì tạo miễn phí tại "
+            "aistudio.google.com/apikey. Để trống nếu chỉ dùng "
+            "Cloudflare/Groq.",
+            settings.gemini_api_key, "Dán khóa API Gemini miễn phí",
+            show="•")
         model_mode_labels = {
             "auto": "Tự động (khuyên dùng): chọn mô hình Flash "
                     "miễn phí tốt nhất",
             "manual": "Tự nhập tên mô hình",
         }
-        model_mode_var = ctk.StringVar(
-            value=model_mode_labels[
-                "auto" if gemini_models.is_auto(
-                    self.settings.gemini_model) else "manual"])
-        model_entry = frame_entry(
-            gemini_shared_frame,
-            "" if gemini_models.is_auto(self.settings.gemini_model)
-            else self.settings.gemini_model,
-            "Ví dụ: gemini-2.5-flash")
-        model_resolved_label = ctk.CTkLabel(
-            gemini_shared_frame,
-            text=gemini_models.resolved_label(self.settings),
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left")
+        model_mode_var = option(
+            sec1, "Mô hình Gemini viết lại biên bản",
+            "Tự động: app tự chọn mô hình miễn phí tốt nhất khóa "
+            "dùng được, lỗi thì tự lùi mô hình kế tiếp — không phải "
+            "sửa tay khi Google đổi tên mô hình.",
+            model_mode_labels,
+            "auto" if gemini_models.is_auto(settings.gemini_model)
+            else "manual")
+        model_entry = field(
+            sec1, "Tên mô hình (chỉ khi tự nhập)",
+            gemini_models.resolved_label(settings),
+            "" if gemini_models.is_auto(settings.gemini_model)
+            else settings.gemini_model, "Ví dụ: gemini-2.5-flash")
 
-        def refresh_model_mode(_value=None) -> None:
-            auto = model_mode_var.get() == model_mode_labels["auto"]
+        def refresh_model_mode(*_args) -> None:
+            auto = chosen(model_mode_labels, model_mode_var,
+                          "auto") == "auto"
             model_entry.configure(
                 state="disabled" if auto else "normal")
-            model_resolved_label.configure(
-                text=(gemini_models.resolved_label(self.settings)
-                      if auto else
-                      "Đang dùng: "
-                      + (model_entry.get().strip()
-                         or "chưa nhập tên mô hình")
-                      + " (tự nhập)"))
 
-        ctk.CTkOptionMenu(
-            gemini_shared_frame, fg_color=BTN_SOFT,
-            button_color=ACCENT, button_hover_color=ACCENT_HOVER,
-            text_color=TEXT, dropdown_fg_color=CARD,
-            dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-            values=list(model_mode_labels.values()),
-            variable=model_mode_var, font=_font(12),
-            command=refresh_model_mode,
-        ).pack(fill="x", before=model_entry)
-        model_resolved_label.pack(fill="x", anchor="w", pady=(4, 0))
-        frame_hint(
-            gemini_shared_frame,
-            "Tự động: app hỏi danh sách mô hình khóa của bạn dùng "
-            "được, chọn mô hình Flash miễn phí mới/tốt nhất; mô "
-            "hình đó lỗi hoặc hết hạn mức thì tự lùi mô hình kế "
-            "tiếp, không phải sửa tay khi Google đổi tên mô hình.")
+        model_mode_var.trace_add("write", refresh_model_mode)
         refresh_model_mode()
-        label(24, "Chép lời khi ghi âm")
         stt_labels = {
-            "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
+            "auto": "Tự động: online khi có Wi-Fi, lỗi tự về offline",
             "offline": "Luôn offline trên máy (riêng tư nhất)",
-            "online": "Ưu tiên online miễn phí (vẫn tự về offline khi lỗi)",
+            "online": "Ưu tiên online (vẫn tự về offline khi lỗi)",
         }
-        stt_var = ctk.StringVar(
-            value=stt_labels.get(self.settings.stt_mode, stt_labels["auto"]))
-        ctk.CTkOptionMenu(body, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-             values=list(stt_labels.values()),
-            variable=stt_var, font=_font(12),
-        ).grid(row=25, column=0, sticky="ew")
-        groq_buttons = ctk.CTkFrame(body, fg_color="transparent")
-        groq_buttons.grid(row=26, column=0, sticky="ew", pady=(8, 2))
+        stt_var = option(
+            sec1, "Cách chép lời khi ghi âm",
+            "Để Tự động là hợp lý nhất cho hầu hết cuộc họp.",
+            stt_labels, settings.stt_mode)
         ctk.CTkButton(
-            groq_buttons, text="Kiểm tra kết nối online", width=180,
-            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            sec1, text="🔍 Kiểm tra kết nối online", height=40,
+            font=_font(13, bold=True), fg_color=ACCENT,
+            hover_color=ACCENT_HOVER, text_color="white",
             command=lambda: self._check_groq(
-                selected_source(), groq_key_entry.get(),
+                source_var.get(), groq_key_entry.get(),
                 proxy_url_entry.get(), proxy_token_entry.get(),
                 gemini_key_entry.get()),
-        ).pack(side="left")
+        ).pack(fill="x", pady=(14, 6))
         self.groq_status_label = ctk.CTkLabel(
-            body,
+            sec1,
             text=online_ai.usage_summary(
-                online_ai.online_source_of(self.settings)),
-            font=_font(11),
-            text_color=MUTED,
-            wraplength=560, justify="left",
-        )
-        self.groq_status_label.grid(row=27, column=0, sticky="w")
+                online_ai.online_source_of(settings)),
+            font=_font(11), text_color=MUTED, wraplength=580,
+            justify="left")
+        self.groq_status_label.pack(anchor="w")
+        refresh_source()
 
-        final_var = ctk.BooleanVar(
-            value=self.settings.auto_final_transcribe)
-        ctk.CTkSwitch(
-            body,
-            text="Tự chép lại chính xác cuối buổi (beam 5) sau khi dừng ghi",
-            variable=final_var, font=_font(12, bold=True),
-        ).grid(row=34, column=0, sticky="w", pady=(16, 4))
+        # ---------- 2. Chép lời offline ----------
+        sec2 = section(
+            2, "Chép lời offline (trên máy này)",
+            "Dùng khi không có mạng hoặc họp nhạy cảm. Máy yếu nên "
+            "để chất lượng Cân bằng; bản chép chính xác nhất sẽ chạy "
+            "nền sau khi họp xong.")
+        model_labels = {name: name for name in MODELS}
+        model_var = option(
+            sec2, "Mô hình chép lời offline",
+            "large-v3-turbo chính xác nhất (tải một lần khoảng "
+            "1,6 GB). Máy rất yếu có thể chọn small cho nhẹ.",
+            model_labels, settings.model)
+        quality_var = option(
+            sec2, "Chất lượng chép trực tiếp",
+            "Nhanh: chữ ra sớm hơn. Cân bằng: khuyên dùng. Chính "
+            "xác: chậm hơn, hợp máy mạnh.", QUALITY_LABELS,
+            settings.quality)
+        final_var = switch(
+            sec2, "Chép lại chính xác cuối buổi (chạy nền)",
+            "Dừng ghi và xuất Word xong, app chép lại toàn bộ ở độ "
+            "chính xác cao nhất ở nền rồi mời xuất lại bản tốt hơn. "
+            "Không làm chậm file Word đầu tiên.",
+            settings.auto_final_transcribe)
+        diar_var = switch(
+            sec2, "Tự nhận diện người phát biểu (mỗi người một màu)",
+            "App tự tách giọng từng người ngay trên máy. Bấm thẻ tên "
+            "khi người đó nói để app học tên thật.",
+            settings.auto_diarization)
+
+        # ---------- 3. Biên bản tự động ----------
+        sec3 = section(
+            3, "Biên bản tự động & xuất Word",
+            "Trong lúc họp biên bản cột phải tự cập nhật; bấm Dừng "
+            "là app chốt và xuất ngay file Word để dùng luôn.")
+        auto_rewrite_var = switch(
+            sec3, "Tự viết lại biên bản bằng AI khi đang họp",
+            "Cứ khoảng nửa phút có nội dung mới, AI cập nhật biên "
+            "bản một lần. Bạn sửa tay thì AI tạm dừng, không ghi đè.",
+            settings.auto_rewrite_minutes)
+        auto_export_var = switch(
+            sec3, "Tự xuất Word khi kết thúc cuộc họp",
+            "Dừng ghi là xuất ngay vào thư mục Documents/BienBanHop "
+            "và báo đường dẫn file. AI chậm/lỗi vẫn xuất bản hiện "
+            "tại, không chờ.",
+            settings.auto_export_word)
+        template_labels = {
+            key: value["label"] for key, value in TEMPLATES.items()}
+        template_var = option(
+            sec3, "Mẫu biên bản mặc định",
+            "Mẫu áp dụng cho cuộc họp mới; đổi riêng từng cuộc họp "
+            "ở cột trái.", template_labels, settings.template)
+        org_entry = field(
+            sec3, "Tên cơ quan (in trên biên bản Word)",
+            "Hiện ở góc trái đầu văn bản.", settings.organization)
+        place_entry = field(
+            sec3, "Địa danh ký biên bản",
+            "Ví dụ: TP. Hồ Chí Minh.", settings.place)
+        chair_entry = field(
+            sec3, "Chủ trì mặc định",
+            "Điền sẵn cho cuộc họp mới, sửa được từng cuộc họp.",
+            settings.default_chair)
+        secretary_entry = field(
+            sec3, "Thư ký mặc định",
+            "Điền sẵn cho cuộc họp mới, sửa được từng cuộc họp.",
+            settings.default_secretary)
+
+        # ---------- 4. Âm thanh / micro ----------
+        sec4 = section(
+            4, "Âm thanh / micro",
+            "Chọn micro thu rõ nhất trong phòng họp. Nói gần micro "
+            "quan trọng hơn mọi cài đặt khác cho độ chính xác.")
+        self.microphones = list_input_devices()
+        mic_names = ["Micro mặc định"] + [
+            d["name"] for d in self.microphones]
+        mic_labels = {name: name for name in mic_names}
+        mic_var = option(
+            sec4, "Micro ghi âm",
+            "Để Micro mặc định nếu chỉ có một micro. Đổi micro giữa "
+            "buổi họp cần dừng ghi rồi bắt đầu lại.",
+            mic_labels,
+            settings.microphone if settings.microphone in mic_names
+            else "Micro mặc định")
+
+        # ---------- 5. Khác ----------
+        sec5 = section(
+            5, "Khác",
+            "Giao diện và cập nhật. Không ảnh hưởng nội dung biên bản.")
+        theme_labels = {"light": "Sáng", "dark": "Tối",
+                        "system": "Theo hệ thống"}
+        theme_var = option(
+            sec5, "Giao diện sáng / tối",
+            "Áp dụng ngay khi bấm Lưu.", theme_labels, settings.theme)
+        update_var = switch(
+            sec5, "Tự kiểm tra bản cập nhật khi mở app",
+            "Có bản mới app sẽ hỏi trước khi tải, không tự cài.",
+            settings.auto_check_update)
+
+        # ---------- Nâng cao (gập lại) ----------
+        adv_toggle = ctk.CTkButton(
+            body, text="▸ Nâng cao (ít khi cần chỉnh)",
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            font=_font(12, bold=True))
+        adv_toggle.pack(fill="x", pady=(0, 12))
+        adv = ctk.CTkFrame(
+            body, fg_color=CARD, corner_radius=12, border_width=1,
+            border_color=BORDER)
+        adv_inner = ctk.CTkFrame(adv, fg_color="transparent")
+        adv_inner.pack(fill="x", padx=14, pady=12)
+        provider_labels = {
+            "auto": "Tự động theo nguồn chép lời ở mục 1 (khuyên dùng)",
+            "groq": "Luôn Cloudflare/Groq theo nguồn đã chọn",
+            "gemini": "Luôn Gemini (khóa dùng chung ở mục 1)",
+        }
+        provider_var = option(
+            adv_inner, "AI viết lại biên bản dùng nguồn nào",
+            "Để Tự động: chọn nguồn streaming Gemini thì viết lại "
+            "bằng Gemini, còn lại dùng Cloudflare/Groq.",
+            provider_labels, settings.ai_provider)
+        device_var = option(
+            adv_inner, "Thiết bị chép offline",
+            "CPU cho mọi máy. GPU (CUDA) chỉ khi máy có card NVIDIA "
+            "và đã cài driver phù hợp.", DEVICE_LABELS, settings.device)
+        groq_stt_entry = field(
+            adv_inner, "Mô hình Groq chép lời",
+            "Chỉ sửa khi Groq đổi tên mô hình.",
+            settings.groq_stt_model)
+        groq_chat_entry = field(
+            adv_inner, "Mô hình Groq/Cloudflare viết lại",
+            "Chỉ sửa khi nhà cung cấp đổi tên mô hình.",
+            settings.groq_chat_model)
+        export_folder_entry = field(
+            adv_inner, "Thư mục tự xuất Word",
+            "Để trống = Documents/BienBanHop. Điền đường dẫn nếu "
+            "muốn lưu chỗ khác.", settings.export_folder,
+            "Để trống dùng Documents/BienBanHop")
         ctk.CTkLabel(
-            body,
-            text="Khuyên bật trên máy yếu: lúc họp app chép nhanh để xem "
-                 "trực tiếp, dừng ghi xong app chép lại toàn bộ bản ghi "
-                 "ở độ chính xác cao nhất rồi mới thay bản chữ (giữ tên "
-                 "người nói). Hủy giữa chừng không mất bản trực tiếp.",
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left",
-        ).grid(row=35, column=0, sticky="w")
-        diar_var = ctk.BooleanVar(value=self.settings.auto_diarization)
-        ctk.CTkSwitch(
-            body,
-            text="Tự nhận diện người phát biểu (mỗi người một màu)",
-            variable=diar_var, font=_font(12, bold=True),
-        ).grid(row=36, column=0, sticky="w", pady=(16, 4))
+            adv_inner, text="Từ điển thuật ngữ",
+            font=_font(12, bold=True), text_color=TEXT).pack(
+                anchor="w", pady=(8, 2))
+        glossary_box = ctk.CTkTextbox(
+            adv_inner, wrap="word", font=_font(12), height=90,
+            fg_color=CARD_ALT, text_color=TEXT, border_width=1,
+            border_color=BORDER)
+        glossary_box.pack(fill="x")
+        glossary_box.insert("1.0", settings.glossary)
         ctk.CTkLabel(
-            body,
-            text="App tự tách giọng từng người ngay trên máy (không gửi "
-                 "đi đâu): người mới được gán nhãn Người nói 1, 2... kèm "
-                 "màu riêng cho sóng âm và dòng chép lời. Bấm thẻ tên "
-                 "thành phần khi người đó nói để app học tên. Tắt mục "
-                 "này nếu muốn chọn người nói thủ công như trước.",
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left",
-        ).grid(row=37, column=0, sticky="w")
-        update_var = ctk.BooleanVar(value=self.settings.auto_check_update)
-        ctk.CTkSwitch(
-            body, text="Tự kiểm tra bản cập nhật khi mở app",
-            variable=update_var, font=_font(12),
-        ).grid(row=38, column=0, sticky="w", pady=(16, 4))
+            adv_inner,
+            text="Tên riêng, viết tắt hay gặp trong họp (cách nhau "
+                 "bằng dấu phẩy) giúp app nhận diện đúng hơn.",
+            font=_font(11), text_color=MUTED, wraplength=580,
+            justify="left").pack(anchor="w", pady=(2, 0))
         ctk.CTkLabel(
-            body, text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
-            font=_font(11), text_color=MUTED,
-            justify="left",
-        ).grid(row=39, column=0, sticky="w", pady=(18, 4))
+            adv_inner,
+            text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
+            font=_font(11), text_color=MUTED, justify="left").pack(
+                anchor="w", pady=(14, 0))
+        adv_open = {"value": False}
+
+        def toggle_advanced() -> None:
+            adv_open["value"] = not adv_open["value"]
+            if adv_open["value"]:
+                adv.pack(fill="x", pady=(0, 12), after=adv_toggle)
+                adv_toggle.configure(text="▾ Nâng cao (ít khi cần chỉnh)")
+            else:
+                adv.pack_forget()
+                adv_toggle.configure(text="▸ Nâng cao (ít khi cần chỉnh)")
+
+        adv_toggle.configure(command=toggle_advanced)
 
         def save() -> None:
-            self.settings.organization = org_entry.get().strip()
-            self.settings.place = place_entry.get().strip() or "TP. Hồ Chí Minh"
-            self.settings.default_chair = chair_entry.get().strip()
-            self.settings.default_secretary = secretary_entry.get().strip()
-            self.settings.glossary = glossary_box.get("1.0", "end").strip()
-            self.settings.ai_provider = next(
-                (key for key, value in provider_labels.items()
-                 if value == provider_var.get()), "auto")
-            self.settings.online_enabled = bool(online_var.get())
-            # Nguồn API đang chọn; thông tin của các nguồn đều được
-            # lưu lại, chuyển qua lại không mất khóa/mã đã nhập.
-            self.settings.online_source = selected_source()
-            self.settings.use_personal_api = (
-                self.settings.online_source == "groq")
-            self.settings.groq_api_key = groq_key_entry.get().strip()
-            self.settings.proxy_url = proxy_url_entry.get().strip()
-            self.settings.proxy_token = proxy_token_entry.get().strip()
-            self.settings.stt_mode = next(
-                (key for key, value in stt_labels.items()
-                 if value == stt_var.get()), "auto")
-            # Một khóa Gemini dùng chung; có khóa là Gemini sẵn sàng
-            # cho cả streaming lẫn viết lại, không cần công tắc riêng.
-            self.settings.gemini_api_key = gemini_key_entry.get().strip()
-            self.settings.ai_enabled = bool(self.settings.gemini_api_key)
-            self.settings.gemini_model = (
-                "auto" if model_mode_var.get()
-                == model_mode_labels["auto"]
+            settings.online_enabled = bool(online_var.get())
+            settings.online_source = source_var.get()
+            settings.use_personal_api = (
+                settings.online_source == "groq")
+            settings.groq_api_key = groq_key_entry.get().strip()
+            settings.proxy_url = proxy_url_entry.get().strip()
+            settings.proxy_token = proxy_token_entry.get().strip()
+            settings.gemini_api_key = gemini_key_entry.get().strip()
+            settings.ai_enabled = bool(settings.gemini_api_key)
+            settings.gemini_model = (
+                "auto" if chosen(model_mode_labels, model_mode_var,
+                                 "auto") == "auto"
                 else model_entry.get().strip() or "auto")
-            self.settings.auto_final_transcribe = bool(final_var.get())
-            self.settings.auto_diarization = bool(diar_var.get())
-            self.settings.auto_check_update = bool(update_var.get())
-            save_settings(self.settings)
+            settings.stt_mode = chosen(stt_labels, stt_var, "auto")
+            settings.model = chosen(
+                model_labels, model_var, settings.model)
+            settings.quality = chosen(
+                QUALITY_LABELS, quality_var, settings.quality)
+            settings.auto_final_transcribe = bool(final_var.get())
+            settings.auto_diarization = bool(diar_var.get())
+            settings.auto_rewrite_minutes = bool(auto_rewrite_var.get())
+            settings.auto_export_word = bool(auto_export_var.get())
+            settings.template = chosen(
+                template_labels, template_var, settings.template)
+            settings.organization = org_entry.get().strip()
+            settings.place = place_entry.get().strip() or "TP. Hồ Chí Minh"
+            settings.default_chair = chair_entry.get().strip()
+            settings.default_secretary = secretary_entry.get().strip()
+            mic = chosen(mic_labels, mic_var, "Micro mặc định")
+            settings.microphone = "" if mic == "Micro mặc định" else mic
+            settings.theme = chosen(theme_labels, theme_var, "light")
+            settings.auto_check_update = bool(update_var.get())
+            settings.ai_provider = chosen(
+                provider_labels, provider_var, "auto")
+            settings.device = chosen(DEVICE_LABELS, device_var, "cpu")
+            settings.groq_stt_model = (
+                groq_stt_entry.get().strip() or settings.groq_stt_model)
+            settings.groq_chat_model = (
+                groq_chat_entry.get().strip() or settings.groq_chat_model)
+            settings.export_folder = export_folder_entry.get().strip()
+            settings.glossary = glossary_box.get("1.0", "end").strip()
+            save_settings(settings)
             dialog.destroy()
-            # Đang ghi âm mà đổi nguồn API thì áp dụng ngay.
+            # Áp dụng ngay: nguồn API, công tắc tự viết lại, giao
+            # diện, mô hình/chất lượng/micro ở màn hình chính.
             self.transcriber.update_online_config(self._online_config())
             self._gemini_fallback = False
+            self._gemini_utterance_buffer.clear()
             self._sync_gemini_streamer()
+            self.auto_minutes_var.set(settings.auto_rewrite_minutes)
+            ctk.set_appearance_mode(settings.theme)
+            self.theme_button.configure(
+                text="☀ Sáng" if settings.theme == "dark" else "🌙 Tối")
+            self.model_menu.set(settings.model)
+            self.device_menu.set(DEVICE_LABELS[settings.device])
+            self.quality_menu.set(QUALITY_LABELS[settings.quality])
+            if settings.microphone in mic_names:
+                self.mic_menu.set(settings.microphone)
             self._refresh_mode_badge()
             self.refresh_minutes_panels(force=True)
             self.set_status(
                 "Đã lưu cài đặt. Nguồn API online: "
-                + online_ai.online_source_label(self.settings))
+                + online_ai.online_source_label(settings))
 
         buttons = ctk.CTkFrame(dialog, fg_color="transparent")
         buttons.pack(fill="x", padx=16, pady=(0, 14))
-        ctk.CTkButton(buttons, text="Lưu cài đặt", command=save).pack(side="right")
         ctk.CTkButton(
-            buttons, text="Hủy", fg_color=BTN_SOFT, hover_color=BTN_HOVER,
-            text_color=TEXT, command=dialog.destroy,
-        ).pack(side="right", padx=(0, 8))
+            buttons, text="Lưu cài đặt", font=_font(13, bold=True),
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
+            command=save).pack(side="right")
+        ctk.CTkButton(
+            buttons, text="Hủy", fg_color=BTN_SOFT,
+            hover_color=BTN_HOVER, text_color=TEXT,
+            command=dialog.destroy).pack(side="right", padx=(0, 8))
+
 
     # ------------------------------------------------------------------
     # Cập nhật tự động
@@ -2885,6 +3096,8 @@ class MeetingApp:
                 break
             self._handle_event(kind, payload)
         self._maybe_finalize()
+        if self._minutes_refresh_pending:
+            self.refresh_minutes_panels()
         self._maybe_auto_rewrite()
         self.root.after(120, self._poll)
 
@@ -2905,6 +3118,7 @@ class MeetingApp:
             self._set_online_light("sending")
         elif kind == "gemini_final":
             text, start, end = payload
+            self._gemini_utterance_buffer.clear()
             self._set_partial_text("")
             self._insert_segment(Segment(
                 start=start, end=max(end, start),
@@ -2919,9 +3133,39 @@ class MeetingApp:
             self._gemini_streamer = None
             self._set_partial_text("")
             self._set_online_light("error")
+            buffered = list(self._gemini_utterance_buffer)
+            self._gemini_utterance_buffer.clear()
+            for utterance in buffered:
+                self.transcriber.submit(utterance)
             self.set_status(
-                f"⚠ {payload} App đã chuyển về chép lời dự phòng "
-                "từng câu, âm thanh vẫn ghi đầy đủ.")
+                f"⚠ {payload} Đã phát lại {len(buffered)} câu đã nói "
+                "qua đường dự phòng, chữ sẽ hiện ngay.")
+        elif kind == "final_export_done":
+            meeting_id, path, used_ai, note, override = payload
+            self._auto_exported_path = path
+            if meeting_id == self.meeting.id and override.strip():
+                self.meeting.summary_override = override
+                self._auto_ai_text = override
+                self._auto_ai_meeting_id = meeting_id
+            self.meeting.status = "done"
+            self.store.save_meeting(self.meeting)
+            self.refresh_minutes_panels(force=True)
+            self.record_status.configure(
+                text="Đã hoàn tất cuộc họp", text_color=GREEN)
+            self.set_status(f"✅ Đã xuất biên bản Word: {path}"
+                            + (f" {note}" if note else ""))
+            if messagebox.askyesno(
+                    "Đã xuất biên bản Word",
+                    f"Đã xuất biên bản Word:\n{path}\n"
+                    + (f"\n{note}\n" if note else "")
+                    + "\nMở thư mục chứa file?"):
+                self._open_folder(os.path.dirname(path))
+            self._maybe_final_pass()
+        elif kind == "final_export_error":
+            self.set_status(
+                f"Chưa tự xuất được Word ({payload}); bấm Xuất Word "
+                "để xuất thủ công.")
+            self._maybe_final_pass()
         elif kind == "status":
             self.set_status(payload)
         elif kind == "online_self_test_failed":
@@ -2986,6 +3230,24 @@ class MeetingApp:
                     f"Đã chuyển xong file ghi âm: {len(segments)} câu, "
                     f"{self.meeting.word_count} từ. Hãy gán tên người nói "
                     "bằng nút sửa ở từng câu nếu cần.")
+                if self._final_pass_active and self._auto_exported_path:
+                    self._final_pass_active = False
+                    if messagebox.askyesno(
+                            "Đã chép lại chính xác xong",
+                            "Lượt chép lại chính xác cuối buổi đã xong. "
+                            "Xuất lại file Word bản chính xác hơn vào "
+                            "cùng thư mục?"):
+                        try:
+                            path = finalize.export_word_now(
+                                self.meeting, self.settings.organization,
+                                self.settings.place,
+                                self.settings.export_folder)
+                            self._auto_exported_path = path
+                            self.set_status(
+                                f"✅ Đã xuất lại biên bản Word: {path}")
+                        except Exception as exc:
+                            messagebox.showerror(
+                                "Xuất lại thất bại", str(exc))
         elif kind == "file_cancelled":
             self.busy_file = False
             self._close_final_dialog()

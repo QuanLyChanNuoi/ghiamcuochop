@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 from . import gemini_models
-from .minutes import TEMPLATES, build_live_minutes
+from .minutes import TEMPLATES, build_incremental_prompt, build_live_minutes
 from .models import Meeting
 
 _API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -63,6 +63,20 @@ def build_prompt(meeting: Meeting, organization: str) -> str:
         f"Việc cần làm đã bóc tách sơ bộ:\n{actions or '- (chưa có)'}\n\n"
         f"Bản chép lời:\n{transcript}"
     )
+
+
+def build_incremental_gemini_prompt(meeting: Meeting, organization: str,
+                                    current_minutes: str,
+                                    new_segments) -> str:
+    """Prompt tăng dần cho Gemini: biên bản hiện tại + câu mới nhất."""
+    new_text = "\n".join(
+        f"{seg.speaker}: {seg.text}" for seg in new_segments)
+    return (
+        build_incremental_prompt(meeting, current_minutes, new_text)
+        + "\nTrả về TOÀN BỘ biên bản đã cập nhật (đủ thể thức, gồm "
+          "thông tin cuộc họp, diễn biến, kết luận/phân công, chữ ký "
+          "thư ký và chủ trì), không chỉ phần mới. Cơ quan: "
+        + organization)
 
 
 def _google_error_detail(exc: Exception) -> str:
@@ -118,6 +132,8 @@ def rewrite_minutes_with_gemini(
     opener=None,
     on_model_used=None,
     cache_path: str | None = None,
+    current_minutes: str = "",
+    new_segments=None,
 ) -> str:
     """Viết lại biên bản bằng Gemini.
 
@@ -131,7 +147,13 @@ def rewrite_minutes_with_gemini(
         raise ValueError("Chưa nhập khóa API Gemini trong Cài đặt.")
     if not meeting.speech_segments:
         raise ValueError("Chưa có nội dung phát biểu để viết biên bản.")
-    prompt = build_prompt(meeting, organization)
+    if current_minutes.strip() and new_segments:
+        # Lượt tăng dần trong lúc họp: chỉ gửi biên bản hiện tại +
+        # câu mới, nhanh và ít token hơn gửi toàn bộ chép lời.
+        prompt = build_incremental_gemini_prompt(
+            meeting, organization, current_minutes, new_segments)
+    else:
+        prompt = build_prompt(meeting, organization)
     candidates = gemini_models.resolve_candidates(
         api_key, model, opener=opener, cache_path=cache_path)[:3]
     errors: list[str] = []

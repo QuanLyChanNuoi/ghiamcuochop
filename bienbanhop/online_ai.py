@@ -33,6 +33,7 @@ from .minutes import (
     RewriteCancelled,
     build_chunk_prompt,
     build_discussion_prompt,
+    build_incremental_prompt,
     chunk_transcript,
     render_minutes_text,
     split_rewrite_output,
@@ -590,6 +591,8 @@ def rewrite_minutes_groq(
     opener=None,
     base_url: str = GROQ_BASE,
     client_id: str = "",
+    current_minutes: str = "",
+    new_segments=None,
 ) -> str:
     """Viết lại biên bản bằng AI online miễn phí (Cloudflare hoặc Groq).
 
@@ -604,6 +607,20 @@ def rewrite_minutes_groq(
             "trong Cài đặt.")
     if not meeting.speech_segments:
         raise OnlineAIError("Chưa có nội dung phát biểu để viết biên bản.")
+    if current_minutes.strip() and new_segments:
+        # Lượt tăng dần: một yêu cầu duy nhất với biên bản hiện tại +
+        # câu mới nhất, thay vì chắt lọc lại toàn bộ cuộc họp.
+        new_text = "\n".join(
+            f"{seg.speaker}: {seg.text}" for seg in new_segments)
+        output = chat_groq(
+            build_incremental_prompt(meeting, current_minutes, new_text),
+            api_key, model, opener=opener, base_url=base_url,
+            client_id=client_id)
+        discussion, conclusion = split_rewrite_output(output)
+        return render_minutes_text(
+            meeting, organization=organization, place=place,
+            discussion_override=discussion,
+            conclusion_override=conclusion)
     chunks = chunk_transcript(meeting, max_words=1500)  # online: đoạn lớn, ít yêu cầu
     total_steps = len(chunks) if len(chunks) == 1 else len(chunks) + 1
 

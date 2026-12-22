@@ -19,17 +19,17 @@ def _check(state, **over):
 class TestAutoRewriteTrigger(unittest.TestCase):
     def test_first_run_needs_enough_new_segments(self):
         state = AutoRewriteState()
-        self.assertFalse(_check(state, segment_count=2))
-        self.assertTrue(_check(state, segment_count=3))
+        self.assertFalse(_check(state, segment_count=1))
+        self.assertTrue(_check(state, segment_count=2))
 
     def test_debounce_between_runs(self):
         state = AutoRewriteState()
         state.mark_started(1000.0, 5)
         state.mark_success()
-        # 30 giây sau, thêm 3 câu: chưa đủ giãn cách 60 giây.
+        # 30 giây sau, thêm 3 câu: chưa đủ giãn cách 35 giây.
         self.assertFalse(_check(state, now=1030.0, segment_count=8))
-        # Đủ 60 giây và đủ câu mới: chạy.
-        self.assertTrue(_check(state, now=1061.0, segment_count=8))
+        # Đủ 35 giây và đủ câu mới: chạy.
+        self.assertTrue(_check(state, now=1036.0, segment_count=8))
         # Đủ thời gian nhưng chỉ 1 câu mới: không chạy.
         self.assertFalse(_check(state, now=1200.0, segment_count=6))
 
@@ -37,16 +37,16 @@ class TestAutoRewriteTrigger(unittest.TestCase):
         state = AutoRewriteState()
         state.mark_started(1000.0, 5)
         state.mark_success()
-        self.assertTrue(_check(state, now=1046.0, segment_count=13))
+        self.assertTrue(_check(state, now=1021.0, segment_count=9))
 
     def test_long_meeting_waits_longer(self):
-        self.assertEqual(required_interval(2000, 20), 180.0)
+        self.assertEqual(required_interval(2000, 20), 90.0)
         state = AutoRewriteState()
         state.mark_started(1000.0, 50)
         state.mark_success()
-        self.assertFalse(_check(state, now=1100.0, segment_count=70,
+        self.assertFalse(_check(state, now=1080.0, segment_count=70,
                                 word_count=2000))
-        self.assertTrue(_check(state, now=1181.0, segment_count=70,
+        self.assertTrue(_check(state, now=1091.0, segment_count=70,
                                word_count=2000))
 
     def test_gates(self):
