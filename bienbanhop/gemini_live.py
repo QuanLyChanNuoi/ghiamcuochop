@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import queue
 import threading
 import time
@@ -58,9 +59,72 @@ CONNECT_TIMEOUT_SEC = 10.0
 # Có tiếng nói thật mà quá chừng này giây không nhận được chữ nào thì
 # coi như streaming không trả chữ: báo chẩn đoán và chuyển dự phòng
 # thay vì để panel chép lời trống im lặng (lỗi v1.0.69).
-NO_TEXT_TIMEOUT_SEC = 10.0
+NO_TEXT_TIMEOUT_SEC = 8.0
 SPEECH_RMS = 0.01          # ngưỡng coi là có tiếng nói trong khối 100ms
 SPEECH_SECONDS_NEEDED = 1.0
+
+
+
+def debug_log_path() -> str:
+    """Đường dẫn nhật ký chẩn đoán streaming (không chứa khóa/chữ)."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "TroLyBienBanHop",
+                        "gemini-live-debug.log")
+
+
+def slice_speech_utterances(audio, start_sec: float = 0.0,
+                            sample_rate: int = SAMPLE_RATE):
+    """Cắt PCM đệm thành câu theo năng lượng (dự phòng khi VAD trống).
+
+    Trả về [(audio_float32, start, end)]: gộp khoảng lặng ngắn,
+    câu tối thiểu 0,4 giây, tối đa 15 giây.
+    """
+    data = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if data.size == 0:
+        return []
+    frame = sample_rate // 10
+    frames = [data[i:i + frame] for i in range(0, data.size, frame)]
+    rms = [float(np.sqrt(np.mean(np.square(f)))) if f.size else 0.0
+           for f in frames]
+    peak = max(rms) if rms else 0.0
+    threshold = max(0.004, peak * 0.12)
+    speech = [r >= threshold for r in rms]
+    if not any(speech):
+        return []
+    spans, i = [], 0
+    while i < len(frames):
+        if not speech[i]:
+            i += 1
+            continue
+        j, gap = i, 0
+        while j + 1 < len(frames):
+            if speech[j + 1]:
+                j += 1
+                gap = 0
+            elif gap < 7:      # lặng < 0,7 giây vẫn cùng một câu
+                j += 1
+                gap += 1
+            else:
+                break
+        end = j - gap
+        if end - i + 1 >= 4:    # tối thiểu 0,4 giây
+            spans.append((i, end))
+        i = j + 1
+    out = []
+    for a, b in spans:
+        seg_start = a * frame
+        seg_end = min(data.size, (b + 1) * frame)
+        while seg_end - seg_start > 15 * sample_rate:
+            cut = seg_start + 15 * sample_rate
+            out.append((data[seg_start:cut].copy(),
+                        start_sec + seg_start / sample_rate,
+                        start_sec + cut / sample_rate))
+            seg_start = cut
+        out.append((data[seg_start:seg_end].copy(),
+                    start_sec + seg_start / sample_rate,
+                    start_sec + seg_end / sample_rate))
+    return out
 
 
 class GeminiLiveError(Exception):
@@ -77,11 +141,14 @@ def build_setup_message(model: str, resumption_handle: str = "") -> dict:
             "responseModalities": (
                 ["AUDIO"] if model == "gemini-4-live" else ["TEXT"]),
         },
-        "inputAudioTranscription": {"languageCodes": ["vi-VN"]},
-        "realtimeInputConfig": {
-            "automaticActivityDetection": {"disabled": False},
-            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
-        },
+        # Đúng dạng dây đã kiểm chứng của mô hình transcribe-live:
+        # inputAudioTranscription nằm ở cấp setup (không lồng trong
+        # generationConfig), mode VERBATIM để chữ chốt là từng câu
+        # riêng (SMART trả bản tích lũy cả phiên, dễ nhân đôi).
+        # Không gửi realtimeInputConfig/activityHandling: dạng lạ có
+        # thể khiến máy chủ im lặng không trả chữ.
+        "inputAudioTranscription": {
+            "languageCodes": ["vi-VN"], "mode": "VERBATIM"},
         "sessionResumption": (
             {"handle": resumption_handle} if resumption_handle else {}),
     }
@@ -157,14 +224,26 @@ def parse_server_message(message: dict) -> list[tuple[str, object]]:
         events.append(("error", error))
 
     content = _get(message, "serverContent", "server_content") or {}
+    # Chữ tạm khi đang nói nằm ở interimInputTranscription — trường
+    # bản cũ không đọc, nên panel trống suốt lúc phát biểu. Chữ chốt
+    # cả câu nằm ở inputTranscription, kèm generationComplete.
+    interim, _ = _transcription_text(_get(
+        content, "interimInputTranscription",
+        "interim_input_transcription"))
+    if interim:
+        events.append(("interim", interim))
     texts: list[tuple[str, bool]] = []
-    for node in (
-            _get(content, "inputTranscription", "input_transcription"),
-            _get(message, "inputTranscription", "input_transcription"),
-            _get(content, "outputTranscription", "output_transcription")):
+    for node, is_input in (
+            (_get(content, "inputTranscription",
+                  "input_transcription"), True),
+            (_get(message, "inputTranscription",
+                  "input_transcription"), True),
+            (_get(content, "outputTranscription",
+                  "output_transcription"), False)):
         text, finished = _transcription_text(node)
         if text:
-            texts.append((text, finished))
+            # inputTranscription là bản chốt cả câu, không phải mảnh.
+            texts.append((text, True if is_input else finished))
             break  # một nguồn chữ là đủ, tránh nhân đôi cùng câu
     if not texts:
         turn = _get(content, "modelTurn", "model_turn") or {}
@@ -297,7 +376,9 @@ class GeminiLiveStreamer:
 
     def __init__(self, api_key: str, *, on_partial, on_final,
                  on_status, on_fallback, clock, connect_fn=None,
-                 rotate_sec: float = SESSION_ROTATE_SEC) -> None:
+                 rotate_sec: float = SESSION_ROTATE_SEC,
+                 on_fallback_audio=None, log_path: str | None = None
+                 ) -> None:
         self.api_key = (api_key or "").strip()
         self.on_partial = on_partial
         self.on_final = on_final
@@ -325,6 +406,55 @@ class GeminiLiveStreamer:
         self._last_text_at = 0.0       # mốc monotonic chữ gần nhất
         self._no_text_reported = False
         self._dead = False  # fallback hẳn: không tự nối lại nữa
+        self.on_fallback_audio = on_fallback_audio
+        self.log_path = log_path or debug_log_path()
+        # Bộ đếm chẩn đoán hiện trực tiếp trên dòng trạng thái.
+        self.sent_seconds = 0.0
+        self.received_messages = 0
+        self.message_types: dict[str, int] = {}
+        self.partial_chars = 0
+        self.final_count = 0
+        self.last_rms = 0.0
+        self.last_peak = 0.0
+        self._gain = 1.0
+        # Đệm PCM đã khuếch đại (tối đa 90 giây) để cắt câu dự
+        # phòng nếu streaming không trả chữ mà VAD cũng không có câu.
+        self._ring = np.zeros(0, dtype=np.float32)
+        self._ring_start_sec = 0.0
+        self._log("session_start")
+
+    # -- chẩn đoán --------------------------------------------------
+    def _log(self, event: str, **fields) -> None:
+        """Ghi nhật ký chẩn đoán: không khóa API, không nội dung chữ."""
+        try:
+            os.makedirs(os.path.dirname(self.log_path) or ".",
+                        exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            detail = " ".join(f"{k}={v}" for k, v in fields.items())
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{stamp} {event} {detail}\n")
+        except Exception:
+            pass
+
+    def stats(self) -> dict:
+        return {
+            "model": self.model,
+            "sent_seconds": round(self.sent_seconds, 1),
+            "received_messages": self.received_messages,
+            "message_types": dict(self.message_types),
+            "partial_chars": self.partial_chars,
+            "final_count": self.final_count,
+            "gain": round(self._gain, 2),
+            "rms": round(self.last_rms, 4),
+            "peak": round(self.last_peak, 4),
+            "log_path": self.log_path,
+        }
+
+    def status_text(self) -> str:
+        return (f"Gemini Live: đã gửi {self.sent_seconds:.0f} giây "
+                f"âm thanh · nhận {self.received_messages} tin · "
+                f"chữ tạm {self.partial_chars} ký tự · "
+                f"chốt {self.final_count} câu")
 
     # -- phía micro -------------------------------------------------
     def feed(self, block) -> None:
@@ -336,10 +466,34 @@ class GeminiLiveStreamer:
             return
         self._pending = np.concatenate([self._pending, audio])
         while self._pending.size >= CHUNK_SAMPLES:
-            chunk = self._pending[:CHUNK_SAMPLES]
+            raw = self._pending[:CHUNK_SAMPLES]
             self._pending = self._pending[CHUNK_SAMPLES:]
+            # Khuếch đại riêng cho đường gửi Gemini: micro rất nhỏ
+            # (đỉnh dưới ngưỡng 0,02 của bộ ghi) vẫn được nâng tới
+            # đỉnh ~0,6, tối đa 20 lần, hạ nhanh khi tiếng to.
+            raw_peak = float(np.max(np.abs(raw))) if raw.size else 0.0
+            if raw_peak > 0.003:
+                target = min(20.0, max(1.0, 0.6 / raw_peak))
+                if target < self._gain:
+                    self._gain = max(target, self._gain * 0.6)
+                else:
+                    self._gain = min(target, self._gain * 1.25 + 0.1)
+            chunk = np.clip(raw * self._gain, -1.0, 1.0)
+            self.last_peak = float(np.max(np.abs(chunk))) \
+                if chunk.size else 0.0
             rms = float(np.sqrt(np.mean(np.square(chunk)))) \
                 if chunk.size else 0.0
+            self.last_rms = rms
+            if self._ring.size == 0:
+                self._ring_start_sec = max(
+                    0.0, float(self.clock())
+                    - CHUNK_SAMPLES / SAMPLE_RATE)
+            self._ring = np.concatenate([self._ring, chunk])
+            cap = 90 * SAMPLE_RATE
+            if self._ring.size > cap:
+                drop = self._ring.size - cap
+                self._ring = self._ring[drop:]
+                self._ring_start_sec += drop / SAMPLE_RATE
             if rms >= SPEECH_RMS:
                 self._speech_seconds += CHUNK_SAMPLES / SAMPLE_RATE
                 if not self._first_speech_at:
@@ -391,6 +545,7 @@ class GeminiLiveStreamer:
                            resumption_handle=self._resumption_handle)
                 self.model = model
                 self._session_started = time.monotonic()
+                self._log("setup_complete", model=model)
                 return ws
             except GeminiLiveError as exc:
                 last_error = exc
@@ -472,6 +627,7 @@ class GeminiLiveStreamer:
             except queue.Empty:
                 continue
             ws.send(json.dumps(build_audio_message(chunk)))
+            self.sent_seconds += CHUNK_SAMPLES / SAMPLE_RATE
 
     def _check_no_text_watchdog(self) -> bool:
         """True nếu streaming có tiếng mà không trả chữ: chuyển dự phòng."""
@@ -486,6 +642,22 @@ class GeminiLiveStreamer:
         self._no_text_reported = True
         self._dead = True
         self.healthy = False
+        self._log("watchdog_no_text", model=self.model,
+                  sent_seconds=round(self.sent_seconds, 1),
+                  received=self.received_messages,
+                  types=self.message_types,
+                  gain=round(self._gain, 2),
+                  rms=round(self.last_rms, 4),
+                  peak=round(self.last_peak, 4))
+        if self.on_fallback_audio is not None:
+            try:
+                utterances = slice_speech_utterances(
+                    self._ring, self._ring_start_sec)
+                self._log("fallback_slice", utterances=len(utterances))
+                if utterances:
+                    self.on_fallback_audio(utterances)
+            except Exception:
+                pass
         self.on_fallback(
             "Gemini Live đã kết nối và nhận tiếng nói nhưng "
             f"{NO_TEXT_TIMEOUT_SEC:.0f} giây không trả chữ nào "
@@ -506,8 +678,13 @@ class GeminiLiveStreamer:
                 message = json.loads(raw)
             except ValueError:
                 continue
+            self.received_messages += 1
             for kind, data in parse_server_message(message):
-                if kind == "partial":
+                self.message_types[kind] = \
+                    self.message_types.get(kind, 0) + 1
+                if kind == "interim":
+                    self._set_interim(str(data))
+                elif kind == "partial":
                     self._append_partial(str(data))
                 elif kind == "final":
                     self._append_partial(str(data))
@@ -525,13 +702,31 @@ class GeminiLiveStreamer:
                         pass
                     return
                 elif kind == "error":
+                    server_text = json.dumps(
+                        data, ensure_ascii=False)[:300]
+                    self._log("server_error", detail=server_text)
                     self.on_status(
-                        "Gemini Live báo lỗi: "
-                        + _friendly_error(Exception(
-                            json.dumps(data, ensure_ascii=False))))
+                        "Gemini Live báo lỗi từ máy chủ: "
+                        + _friendly_error(Exception(server_text)))
+
+    def _set_interim(self, text: str) -> None:
+        """Chữ tạm interim: bản sửa mới nhất thay bản cũ, không nối."""
+        self._last_text_at = time.monotonic()
+        with self._lock:
+            if not self._partial_text:
+                self._partial_start = float(self.clock())
+            self._partial_text = text
+            start = self._partial_start
+        self.partial_chars = max(self.partial_chars, len(text.strip()))
+        if text.strip():
+            self.on_partial(text.strip(), start)
 
     def _append_partial(self, fragment: str) -> None:
+        if not self._last_text_at:
+            self._log("first_text", chars=len(fragment),
+                      sent_seconds=round(self.sent_seconds, 1))
         self._last_text_at = time.monotonic()
+        self.partial_chars = max(self.partial_chars, len(fragment))
         with self._lock:
             if not self._partial_text:
                 self._partial_start = float(self.clock())
@@ -552,4 +747,7 @@ class GeminiLiveStreamer:
             start = self._partial_start
             self._partial_text = ""
         if text:
+            self.final_count += 1
+            self.partial_chars = 0
+            self._log("final", chars=len(text))
             self.on_final(text, start, float(self.clock()))

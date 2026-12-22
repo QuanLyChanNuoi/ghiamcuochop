@@ -77,6 +77,9 @@ class ProtocolShapeTest(unittest.TestCase):
         self.assertEqual(
             setup["inputAudioTranscription"]["languageCodes"], ["vi-VN"])
         self.assertIn("sessionResumption", setup)
+        self.assertEqual(
+            setup["inputAudioTranscription"]["mode"], "VERBATIM")
+        self.assertNotIn("realtimeInputConfig", setup)
 
     def test_setup_with_resumption_handle(self):
         msg = gemini_live.build_setup_message(
@@ -93,15 +96,20 @@ class ProtocolShapeTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(audio["data"]), pcm)
 
     def test_parse_partial_final_turn_complete(self):
+        # Chữ tạm thật của Live API: interimInputTranscription.
         events = gemini_live.parse_server_message(
             {"serverContent": {
-                "inputTranscription": {"text": "Xin chào"}}})
-        self.assertEqual(events, [("partial", "Xin chào")])
+                "interimInputTranscription": {"text": "Xin chào"}}})
+        self.assertEqual(events, [("interim", "Xin chào")])
+        events = gemini_live.parse_server_message(
+            {"server_content": {
+                "interim_input_transcription": {"text": "Xin chào"}}})
+        self.assertEqual(events, [("interim", "Xin chào")])
+        # Chữ chốt cả câu + generationComplete (không phải turnComplete).
         events = gemini_live.parse_server_message(
             {"serverContent": {
-                "inputTranscription": {"text": "Xin chào các đồng chí",
-                                       "finished": True},
-                "turnComplete": True}})
+                "inputTranscription": {"text": "Xin chào các đồng chí"},
+                "generationComplete": True}})
         self.assertIn(("final", "Xin chào các đồng chí"), events)
         self.assertIn(("turn_complete", None), events)
 
@@ -149,10 +157,10 @@ class StreamerTest(unittest.TestCase):
     def test_partial_then_final_commit(self):
         messages = [
             json.dumps({"serverContent": {
-                "inputTranscription": {"text": "Tổng đàn heo"}}}),
+                "interimInputTranscription": {"text": "Tổng đàn heo"}}}),
             json.dumps({"serverContent": {
                 "inputTranscription": {"text": "Tổng đàn heo tăng"},
-                "turnComplete": True}}),
+                "generationComplete": True}}),
         ]
         ws = FakeWS(server_messages=messages)
         streamer = self._streamer(lambda key, timeout: ws)
@@ -215,6 +223,63 @@ class SourceIntegrationTest(unittest.TestCase):
             {"gemini_live_seconds": 600}, source="gemini_live")
         self.assertIn("10 phút", text)
         self.assertIn("cải thiện sản phẩm", text)
+
+
+class GainCountersWatchdogTest(unittest.TestCase):
+    def _make(self, tmp, **kw):
+        self.partials, self.finals, self.fallbacks = [], [], []
+        self.sliced = []
+        return gemini_live.GeminiLiveStreamer(
+            "fake-key",
+            on_partial=lambda t, s: self.partials.append(t),
+            on_final=lambda t, s, e: self.finals.append(t),
+            on_status=lambda t: None,
+            on_fallback=lambda r: self.fallbacks.append(r),
+            on_fallback_audio=lambda u: self.sliced.extend(u),
+            clock=lambda: 5.0,
+            connect_fn=lambda key, timeout: FakeWS(),
+            log_path=tmp, **kw)
+
+    def test_quiet_mic_gain_and_counters(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            log = os.path.join(td, "debug.log")
+            streamer = self._make(log)
+            quiet = (0.01 * np.sin(
+                np.linspace(0, 40, 16000))).astype(np.float32)
+            for _ in range(10):
+                streamer.feed(quiet)
+            stats = streamer.stats()
+            self.assertGreater(stats["gain"], 5)
+            self.assertGreater(stats["peak"], 0.15)
+            self.assertIn("đã gửi", streamer.status_text())
+            self.assertIn("nhận", streamer.status_text())
+            content = open(log, encoding="utf-8").read()
+            self.assertIn("session_start", content)
+            self.assertNotIn("fake-key", content)
+
+    def test_watchdog_slices_buffered_audio(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            streamer = self._make(os.path.join(td, "d.log"))
+            loud = (0.3 * np.sin(
+                np.linspace(0, 80, 16000 * 2))).astype(np.float32)
+            streamer.feed(loud)
+            streamer._speech_seconds = 2.0
+            streamer._first_speech_at = time.monotonic() - 9
+            self.assertTrue(streamer._check_no_text_watchdog())
+            self.assertTrue(self.fallbacks)
+            self.assertTrue(self.sliced)
+            audio, start, end = self.sliced[0]
+            self.assertGreater(end, start)
+            self.assertGreater(len(audio), 0)
+
+    def test_slice_speech_utterances_energy(self):
+        audio = np.zeros(16000 * 3, dtype=np.float32)
+        audio[16000:32000] = 0.3
+        spans = gemini_live.slice_speech_utterances(audio, 10.0)
+        self.assertEqual(len(spans), 1)
+        self.assertAlmostEqual(spans[0][1], 11.0, places=1)
 
 
 if __name__ == "__main__":

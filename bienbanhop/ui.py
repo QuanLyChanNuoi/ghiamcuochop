@@ -29,6 +29,7 @@ from .audio import (
     LevelMeter,
     Player,
     Recorder,
+    Utterance,
     import_filetypes,
     list_input_devices,
     normalize_to_wav,
@@ -143,6 +144,8 @@ class MeetingApp:
         # Câu VAD trong lúc streaming: đệm lại, streaming chết thì
         # phát lại qua đường dự phòng để không mất chữ đầu buổi.
         self._gemini_utterance_buffer: deque = deque(maxlen=30)
+        self._gemini_sliced_fallback: list = []
+        self._gemini_banner = ""
         self._stopping_since = 0.0
         self._auto_exported_path = ""
         self._final_pass_active = False
@@ -1182,6 +1185,8 @@ class MeetingApp:
             return
         self.transcriber.start()
         self._gemini_fallback = False
+        self._gemini_banner = ""
+        self._gemini_sliced_fallback = []
         self._sync_gemini_streamer()
         # Tự kiểm tra online ngay đầu buổi (luồng nền, tối đa 5 giây):
         # lỗi thì báo rõ nguyên nhân và chép dự phòng nhanh từ câu đầu,
@@ -1267,7 +1272,7 @@ class MeetingApp:
             return
         self.stopping = False
         if (self.settings.auto_export_word
-                and self.meeting.speech_segments
+                and self.meeting.duration_sec > 0
                 and not self._auto_exported_path):
             self._finalize_export_async()
             return
@@ -1419,6 +1424,8 @@ class MeetingApp:
                 on_fallback=lambda reason: self.events.put(
                     ("gemini_fallback", reason)),
                 clock=lambda: self.recorder.elapsed,
+                on_fallback_audio=lambda utts: self.events.put(
+                    ("gemini_fallback_audio", utts)),
             )
             self._gemini_streamer.start()
             self._set_online_light("sending")
@@ -2660,6 +2667,21 @@ class MeetingApp:
                  "cân nhắc.",
             font=_font(11), text_color=MUTED, wraplength=540,
             justify="left").pack(anchor="w", pady=(4, 0))
+        log_path = gemini_live.debug_log_path()
+        ctk.CTkLabel(
+            source_frames["gemini_live"],
+            text=f"Nhật ký chẩn đoán streaming: {log_path} "
+                 "(không chứa khóa API hay nội dung họp; streaming "
+                 "lỗi thì gửi file này cho người hỗ trợ).",
+            font=_font(11), text_color=MUTED, wraplength=540,
+            justify="left").pack(anchor="w", pady=(4, 4))
+        ctk.CTkButton(
+            source_frames["gemini_live"],
+            text="Sao chép đường dẫn nhật ký", width=220,
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=lambda: (dialog.clipboard_clear(),
+                             dialog.clipboard_append(log_path)),
+        ).pack(anchor="w", pady=(0, 4))
 
         def refresh_source() -> None:
             visible = online_ai.source_fields_visible(source_var.get())
@@ -3068,7 +3090,13 @@ class MeetingApp:
             elif not pending and \
                     getattr(self, "_online_light", "") == "sending":
                 self._set_online_light("ok")
-            if pending:
+            if self._gemini_banner:
+                self.live_status.configure(text=self._gemini_banner)
+            elif self._gemini_streamer is not None \
+                    and not self._gemini_fallback:
+                self.live_status.configure(
+                    text=self._gemini_streamer.status_text())
+            elif pending:
                 _p, oldest_wait = self.transcriber.queue_status()
                 wait_text = (f", câu cũ nhất đã chờ {oldest_wait:.0f} giây"
                              if oldest_wait >= 5 else "")
@@ -3125,6 +3153,8 @@ class MeetingApp:
                 speaker=self.current_speaker, text=text))
         elif kind == "gemini_status":
             self.set_status(payload)
+        elif kind == "gemini_fallback_audio":
+            self._gemini_sliced_fallback = list(payload or [])
         elif kind == "gemini_fallback":
             # Streaming chết hẳn: câu nói từ giờ đi đường dự phòng
             # từng câu; phần đã stream vẫn còn trong WAV cho lượt
@@ -3135,8 +3165,22 @@ class MeetingApp:
             self._set_online_light("error")
             buffered = list(self._gemini_utterance_buffer)
             self._gemini_utterance_buffer.clear()
+            if not buffered and self._gemini_sliced_fallback:
+                # VAD không cắt được câu nào (micro rất nhỏ): dùng
+                # câu cắt theo năng lượng từ đệm streaming.
+                buffered = [
+                    Utterance(start=start, end=end, audio=audio,
+                              speaker=self.current_speaker)
+                    for audio, start, end
+                    in self._gemini_sliced_fallback]
+            self._gemini_sliced_fallback = []
             for utterance in buffered:
                 self.transcriber.submit(utterance)
+            self._gemini_banner = (
+                "⚠ Gemini Live không trả chữ — đã chuyển dự phòng, "
+                f"phát lại {len(buffered)} câu đã nói. Nhật ký "
+                f"chẩn đoán: {gemini_live.debug_log_path()}")
+            self.live_status.configure(text=self._gemini_banner)
             self.set_status(
                 f"⚠ {payload} Đã phát lại {len(buffered)} câu đã nói "
                 "qua đường dự phòng, chữ sẽ hiện ngay.")
