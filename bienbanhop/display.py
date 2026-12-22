@@ -32,7 +32,7 @@ MIN_WINDOW_WIDTH = 1024
 MIN_WINDOW_HEIGHT = 600
 
 # Bề ngang thiết kế tối thiểu của 3 cột: trái, giữa, phải.
-COLUMN_DESIGN_MIN_WIDTHS = (310, 560, 400)
+COLUMN_DESIGN_MIN_WIDTHS = (270, 500, 350)
 # Tổng bề ngang tối thiểu của 3 cột cộng đệm hai bên ở tỷ lệ 1.0.
 CONTENT_MIN_WIDTH = 1300
 CONTENT_MIN_HEIGHT = 700
@@ -89,10 +89,19 @@ def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
     sw = max(int(screen_width), 640)
     sh = max(int(screen_height), 480)
 
+    # Màn hình 13.3 inch (1366x768, hoặc 1920x1080 phóng 125/150%
+    # thành 1536x864 / 1280x720 logic): cửa sổ 75% làm 3 cột bị
+    # ép cắt chữ. Trên màn hình nhỏ mở gần kín màn hình (94% x 92%)
+    # để đủ chỗ; màn hình lớn vẫn 75% x 78% như đã chọn.
+    if sw <= 1600:
+        width_fraction, height_fraction = 0.94, 0.92
+    else:
+        width_fraction = LAUNCH_WIDTH_FRACTION
+        height_fraction = LAUNCH_HEIGHT_FRACTION
     min_width = min(MIN_WINDOW_WIDTH, sw)
     min_height = min(MIN_WINDOW_HEIGHT, sh)
-    width = min(max(int(sw * LAUNCH_WIDTH_FRACTION), min_width), sw)
-    height = min(max(int(sh * LAUNCH_HEIGHT_FRACTION), min_height), sh)
+    width = min(max(int(sw * width_fraction), min_width), sw)
+    height = min(max(int(sh * height_fraction), min_height), sh)
 
     x = max((sw - width) // 2, 0)
     y = max((sh - height) // 2, 0)
@@ -106,6 +115,11 @@ def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
         min_height=min_height,
         maximized=False,
     )
+
+
+def is_compact(window_width: int, scale: float) -> bool:
+    """Chế độ gọn cho màn hình 13.3 inch: nhãn ngắn, huy hiệu rút gọn."""
+    return window_width <= 1500 or scale < 0.85
 
 
 def scaled_dialog_size(

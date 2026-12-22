@@ -443,12 +443,17 @@ class StreamingTranscriber:
         if not self._last_online_error:
             return ""
         source = self._online_source_label()
+        # Chỉ hiện nguyên nhân đã phân loại bằng tiếng Việt sạch;
+        # chi tiết thô của máy chủ nằm trong nhật ký chẩn đoán,
+        # không bao giờ lọt vào panel chép lời/biên bản.
+        from .online_ai import classify_online_error
+        reason = classify_online_error(self._last_online_error)
         remaining = self._online_cooldown_until - time.monotonic()
         if remaining > 0:
-            return (f"Online {source} lỗi: {self._last_online_error} · "
+            return (f"Online {source} lỗi ({reason}) · "
                     f"đang chép offline dự phòng, thử lại online sau "
                     f"{remaining:.0f} giây")
-        return (f"Online {source} lỗi gần nhất: {self._last_online_error} · "
+        return (f"Online {source} lỗi gần nhất ({reason}) · "
                 "sẽ thử lại online ở câu tiếp theo")
 
     def _maybe_backlog_hint(self, pending: int) -> None:

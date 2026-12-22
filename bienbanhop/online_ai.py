@@ -71,6 +71,46 @@ class OnlineAIError(RuntimeError):
         return self.status == 409
 
 
+def classify_online_error(message: str, status: int = 0) -> str:
+    """Phân loại lỗi online thành nguyên nhân ngắn, dễ hiểu.
+
+    Chỉ trả về nhãn tiếng Việt sạch để hiện trên giao diện; chi tiết
+    thô của máy chủ (mã lỗi, JSON...) ghi vào nhật ký chẩn đoán,
+    tuyệt đối không chèn vào bản chép lời/biên bản.
+    """
+    text = str(message or "").lower()
+    if status == 429 or any(k in text for k in (
+            "hạn mức", "quota", "rate limit", "neuron", "capacity",
+            "too many")):
+        return "hết hạn mức miễn phí"
+    if status in (401, 403) or any(k in text for k in (
+            "mã truy cập", "unauthorized", "invalid api key",
+            "không khớp", "không hợp lệ", "403", "1010")):
+        return "khóa/mã truy cập không đúng"
+    if status == 409 or "shared_busy" in text or "đang có người" in text:
+        return "API dùng chung đang bận"
+    if any(k in text for k in (
+            "không có kết nối", "mất mạng", "urlerror", "timed out",
+            "timeout", "name resolution", "connection")):
+        return "mất mạng/không kết nối được"
+    if status >= 500 or "workers ai" in text or "5006" in text:
+        return "lỗi máy chủ AI"
+    return "lỗi không xác định"
+
+
+def _log_online_error(detail: str, status: int = 0) -> None:
+    """Ghi chi tiết lỗi thô vào nhật ký chẩn đoán (không hiện UI)."""
+    try:
+        os.makedirs(APP_HOME, exist_ok=True)
+        with open(os.path.join(APP_HOME, "online-debug.log"),
+                  "a", encoding="utf-8") as handle:
+            handle.write(
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} HTTP {status}: "
+                f"{str(detail)[:500]}\n")
+    except OSError:
+        pass
+
+
 SHARED_BUSY_MESSAGE = (
     "API dùng chung đang có người khác sử dụng. Hãy tạo khóa Groq "
     "miễn phí của riêng bạn để dùng cá nhân, không phải chờ người kia.")
@@ -279,7 +319,8 @@ def badge_usage_text(settings, usage: dict | None = None) -> str:
 
 
 def badge_text(settings, state: str = "idle",
-               usage: dict | None = None, phase: bool = True) -> str:
+               usage: dict | None = None, phase: bool = True,
+               compact: bool = False) -> str:
     """Chữ huy hiệu góc trên: LUÔN có trạng thái + nguồn/mô hình +
     lượt dùng miễn phí, kể cả khi đang gửi/kiểm tra/lỗi/offline.
 
@@ -310,6 +351,22 @@ def badge_text(settings, state: str = "idle",
         suffix = ("chưa bật AI online trong Cài đặt"
                   if not getattr(settings, "online_enabled", False)
                   else "chưa có khóa/mã của nguồn đang chọn")
+    if compact:
+        # Màn hình 13.3 inch: rút gọn nhưng vẫn đủ trạng thái +
+        # mô hình + lượt dùng, không cắt chữ huy hiệu/tiêu đề.
+        short_status = {
+            "🟢 ONLINE THÀNH CÔNG": "🟢 ONLINE",
+            "🌐 ONLINE MIỄN PHÍ": "🌐 ONLINE",
+            "🔴 ONLINE LỖI": "🔴 LỖI",
+            "🏠 OFFLINE": "🏠 OFFLINE",
+        }.get(status, status)
+        model = badge_model_label(settings).replace(
+            "Cloudflare Workers AI (Whisper+Qwen)", "Cloudflare AI"
+        ).replace("Gemini Transcribe Live streaming", "Gemini Live")
+        usage_text = badge_usage_text(settings, usage).replace(
+            "hôm nay chép ", "chép ").replace(
+            "hôm nay đã streaming ", "streaming ")
+        return f"  {short_status} · {model} · {usage_text}  "
     return (f"  {status} · {badge_model_label(settings)} · "
             f"{badge_usage_text(settings, usage)} · {suffix}  ")
 
@@ -372,6 +429,7 @@ def _open(request, timeout: float, opener=None):
             detail = exc.read().decode("utf-8", "ignore")[:300]
         except Exception:
             pass
+        _log_online_error(detail, exc.code)
         if exc.code == 409:
             raise OnlineAIError(SHARED_BUSY_MESSAGE, status=409) from exc
         if exc.code == 429:
@@ -386,14 +444,17 @@ def _open(request, timeout: float, opener=None):
                     "Cloudflare không (không gửi mã qua chat).",
                     status=exc.code) from exc
             raise OnlineAIError(
-                f"Kết nối online bị từ chối (HTTP {exc.code}): "
-                f"{detail[:160]}",
+                "Kết nối online bị từ chối: khóa/mã truy cập không "
+                "đúng hoặc chưa được cấp quyền.",
                 status=exc.code) from exc
         raise OnlineAIError(
-            f"Groq báo lỗi {exc.code}: {detail}", status=exc.code) from exc
+            f"Máy chủ AI báo lỗi ({classify_online_error(detail, exc.code)}), "
+            "app chuyển về đường dự phòng.",
+            status=exc.code) from exc
     except (urllib.error.URLError, OSError) as exc:
+        _log_online_error(str(exc))
         raise OnlineAIError(
-            f"Không có kết nối tới Groq (mất mạng?): {exc}") from exc
+            "Không có kết nối tới máy chủ AI (mất mạng?).") from exc
 
 
 def _headers(api_key: str, client_id: str = "",

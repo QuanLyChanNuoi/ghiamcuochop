@@ -39,6 +39,7 @@ from .display import (
     column_min_widths,
     compute_ui_layout,
     compute_ui_scale,
+    is_compact,
     scaled_dialog_size,
 )
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
@@ -116,6 +117,9 @@ class MeetingApp:
         self.screen_height = self.root.winfo_screenheight()
         layout = compute_ui_layout(self.screen_width, self.screen_height)
         self.ui_scale = layout.scale
+        # Màn hình 13.3 inch: nhãn ngắn + huy hiệu gọn để không
+        # cắt tiêu đề/tab/nút xuất như ảnh v1.0.73.
+        self.compact = is_compact(layout.width, layout.scale)
         self._main_frame = None
         self._resize_after = None
         self._pending_window_size = (layout.width, layout.height)
@@ -308,7 +312,7 @@ class MeetingApp:
         header.grid_columnconfigure(1, weight=0)
         ctk.CTkLabel(
             header, text=f"🎙  {APP_NAME}", height=34,
-            font=_font(19, bold=True), text_color=TEXT, anchor="w",
+            font=_font(17 if self.compact else 19, bold=True), text_color=TEXT, anchor="w",
         ).grid(row=0, column=0, sticky="ew")
         ctk.CTkLabel(
             header, height=24,
@@ -319,20 +323,20 @@ class MeetingApp:
         header_actions.grid(row=0, column=1, sticky="e", padx=(16, 0))
         self.update_button = ctk.CTkButton(
             header_actions, text=f"Cập nhật · v{APP_VERSION}",
-            width=150, height=34,
+            width=132 if self.compact else 150, height=34,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.check_updates(manual=True),
         )
         self.update_button.pack(side="left")
         ctk.CTkButton(
-            header_actions, text="⚙ Cài đặt", width=92, height=34,
+            header_actions, text="⚙ Cài đặt", width=84 if self.compact else 92, height=34,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.open_settings,
         ).pack(side="left", padx=(8, 0))
         self.theme_button = ctk.CTkButton(
             header_actions,
             text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
-            width=76, height=34, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            width=68 if self.compact else 76, height=34, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
             text_color=TEXT, command=self._toggle_theme,
         )
         self.theme_button.pack(side="left", padx=(8, 0))
@@ -456,7 +460,8 @@ class MeetingApp:
         self.mode_badge.configure(
             text=online_ai.badge_text(
                 self.settings, state,
-                usage=self._badge_usage_counts(), phase=phase),
+                usage=self._badge_usage_counts(), phase=phase,
+                compact=getattr(self, "compact", False)),
             text_color=color)
 
     def _set_online_light(self, state: str) -> None:
@@ -542,14 +547,14 @@ class MeetingApp:
             command=self.toggle_pause)
         self.pause_button.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            controls, text="★ Đánh dấu mốc (Ctrl+M)", width=172,
+            controls, text="★ Đánh dấu (Ctrl+M)" if self.compact else "★ Đánh dấu mốc (Ctrl+M)", width=150 if self.compact else 172,
             fg_color="#E8890C", hover_color="#C96F06",
             command=self.add_bookmark,
         ).pack(side="left", padx=(0, 12))
 
         ctk.CTkLabel(controls, text="Mô hình", font=_font(11)).pack(side="left")
         self.model_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-             values=MODELS, width=118, command=self._on_model_changed)
+             values=MODELS, width=108 if self.compact else 118, command=self._on_model_changed)
         self.model_menu.pack(side="left", padx=(4, 8))
         self.model_menu.set(self.settings.model)
         self.device_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
@@ -570,7 +575,7 @@ class MeetingApp:
         self.microphones = list_input_devices()
         mic_names = ["Micro mặc định"] + [d["name"] for d in self.microphones]
         self.mic_menu = ctk.CTkOptionMenu(mic_row, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-             values=mic_names, width=320, command=self._on_mic_changed)
+             values=mic_names, width=210 if self.compact else 320, command=self._on_mic_changed)
         self.mic_menu.pack(side="left", padx=(6, 10))
         if self.settings.microphone in mic_names:
             self.mic_menu.set(self.settings.microphone)
@@ -582,7 +587,7 @@ class MeetingApp:
         speaker_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         ctk.CTkLabel(
             speaker_card,
-            text="NGƯỜI ĐANG NÓI  (bấm tên hoặc phím 1-9 khi đổi người phát biểu)",
+            text=("NGƯỜI ĐANG NÓI (phím 1-9)" if self.compact else "NGƯỜI ĐANG NÓI  (bấm tên hoặc phím 1-9 khi đổi người phát biểu)"),
             font=_font(11, bold=True), text_color=MUTED,
         ).pack(anchor="w", padx=14, pady=(10, 6))
         self.speaker_frame = ctk.CTkFrame(speaker_card, fg_color="transparent")
@@ -644,9 +649,9 @@ class MeetingApp:
             command=lambda: self.export("docx"),
         ).pack(side="left", padx=(0, 6))
         for label, kind in [("TXT", "txt"), ("Markdown", "md"),
-                            ("Phụ đề SRT", "srt")]:
+                            ("SRT", "srt")]:
             ctk.CTkButton(
-                export_row, text=label, width=104 if len(label) > 5 else 58,
+                export_row, text=label, width=92 if len(label) > 5 else 54,
                 fg_color=BTN_SOFT, hover_color=BTN_HOVER,
                 text_color=TEXT,
                 command=lambda k=kind: self.export(k),
@@ -656,17 +661,15 @@ class MeetingApp:
         export_row2 = ctk.CTkFrame(transcript_card, fg_color="transparent")
         export_row2.grid(row=5, column=0, sticky="ew", padx=14,
                          pady=(0, 12))
-        for label, kind in [("JSON", "json"),
-                            ("CSV việc cần làm", "csv")]:
+        for label, kind in [("JSON", "json"), ("CSV", "csv")]:
             ctk.CTkButton(
-                export_row2, text=label,
-                width=140 if len(label) > 5 else 64,
+                export_row2, text=label, width=60,
                 fg_color=BTN_SOFT, hover_color=BTN_HOVER,
                 text_color=TEXT,
                 command=lambda k=kind: self.export(k),
             ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            export_row2, text="Chuyển lại toàn bộ (chính xác nhất)",
+            export_row2, text="Chuyển lại (chính xác nhất)",
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.retranscribe_all,
         ).pack(side="left")
@@ -685,7 +688,7 @@ class MeetingApp:
             text_color=TEXT)
         self.tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
 
-        minutes_tab = self.tabs.add("Biên bản trực tiếp")
+        minutes_tab = self.tabs.add("Biên bản")
         minutes_tab.grid_rowconfigure(1, weight=1)
         minutes_tab.grid_columnconfigure(0, weight=1)
         # Hàng 1 của panel phải là thanh tab (Biên bản trực tiếp / Quyết
@@ -724,7 +727,7 @@ class MeetingApp:
             minutes_tab, wrap="word", font=_font(12), fg_color=CARD_ALT, text_color=TEXT, border_width=1, border_color=BORDER)
         self.minutes_text.grid(row=1, column=0, sticky="nsew")
 
-        actions_tab = self.tabs.add("Quyết định & Việc cần làm")
+        actions_tab = self.tabs.add("Việc cần làm")
         actions_tab.grid_rowconfigure(0, weight=1)
         actions_tab.grid_columnconfigure(0, weight=1)
         self.actions_frame = ctk.CTkScrollableFrame(
@@ -732,7 +735,7 @@ class MeetingApp:
         self.actions_frame.grid(row=0, column=0, sticky="nsew")
         self.actions_frame.grid_columnconfigure(0, weight=1)
 
-        stats_tab = self.tabs.add("Tóm tắt & Thống kê")
+        stats_tab = self.tabs.add("Thống kê")
         stats_tab.grid_rowconfigure(0, weight=1)
         stats_tab.grid_columnconfigure(0, weight=1)
         self.stats_frame = ctk.CTkScrollableFrame(
@@ -3342,7 +3345,7 @@ class MeetingApp:
             self.auto_minutes_var.set(False)
             self.store.save_meeting(self.meeting)
             self.refresh_minutes_panels(force=True)
-            self.tabs.set("Biên bản trực tiếp")
+            self.tabs.set("Biên bản")
             self.set_status(
                 "AI đã viết lại biên bản. Hãy rà soát số liệu trước khi xuất Word.")
         elif kind == "auto_ai_done":
@@ -3380,16 +3383,21 @@ class MeetingApp:
             self._set_online_light("error")
             # Giữ nguyên biên bản hiện tại (AI gần nhất hoặc theo luật),
             # chờ backoff rồi mới thử lại, không báo lỗi dồn dập.
+            reason = online_ai.classify_online_error(str(payload))
             self._set_auto_ai_status(
-                "AI online chưa viết lại được (mạng/hạn mức): giữ biên "
+                f"AI online chưa viết lại được ({reason}): giữ biên "
                 f"bản hiện tại, tự thử lại sau khoảng {int(wait)} giây.")
         elif kind == "ai_cancelled":
             self._close_ai_progress()
             self.set_status("Đã hủy viết lại biên bản bằng AI.")
         elif kind == "ai_error":
             self._close_ai_progress()
-            self.set_status(payload)
-            messagebox.showerror("Không viết lại được biên bản", payload)
+            reason = online_ai.classify_online_error(str(payload))
+            clean = (f"AI online chưa viết lại được ({reason}). "
+                     "Biên bản hiện tại vẫn giữ nguyên; thử lại sau "
+                     "ít phút hoặc đổi nguồn API trong Cài đặt.")
+            self.set_status(clean)
+            messagebox.showerror("Không viết lại được biên bản", clean)
         elif kind == "groq_status":
             self.set_status(payload)
             if payload.startswith("Kết nối") and "thành công" in payload:

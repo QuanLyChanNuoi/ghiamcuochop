@@ -67,13 +67,13 @@ class TestAutoRewriteTrigger(unittest.TestCase):
 
     def test_failure_backoff_grows_and_caps(self):
         state = AutoRewriteState()
-        self.assertEqual(state.mark_failure(1000.0), 60.0)
-        self.assertFalse(_check(state, now=1030.0, segment_count=20))
-        self.assertTrue(_check(state, now=1061.0, segment_count=20))
-        self.assertEqual(state.mark_failure(1061.0), 120.0)
+        self.assertEqual(state.mark_failure(1000.0), 20.0)
+        self.assertFalse(_check(state, now=1010.0, segment_count=20))
+        self.assertTrue(_check(state, now=1030.0, segment_count=20))
+        self.assertEqual(state.mark_failure(1061.0), 40.0)
         state.mark_failure(2000.0)
         state.mark_failure(3000.0)
-        self.assertEqual(state.mark_failure(4000.0), 300.0)  # trần 5 phút
+        self.assertEqual(state.mark_failure(4000.0), 60.0)  # trần 60 giây
 
     def test_success_clears_backoff(self):
         state = AutoRewriteState()

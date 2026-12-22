@@ -25,9 +25,10 @@ LONG_MEETING_WORDS = 1500
 LONG_INTERVAL_SEC = 90.0
 # Trần số lượt tự viết lại cho một cuộc họp.
 MAX_AUTO_REWRITES = 60
-# Backoff khi lỗi: 60s, 120s, 240s... tối đa 5 phút.
-BACKOFF_BASE_SEC = 60.0
-BACKOFF_MAX_SEC = 300.0
+# Backoff khi lỗi trong lúc họp: 20s, 40s, rồi trần 60s.
+# Chờ 240-300s như trước làm biên bản tụt hậu cả đoạn họp dài.
+BACKOFF_BASE_SEC = 20.0
+BACKOFF_MAX_SEC = 60.0
 
 
 @dataclass

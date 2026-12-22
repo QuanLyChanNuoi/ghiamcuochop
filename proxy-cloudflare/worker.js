@@ -81,8 +81,17 @@ export default {
           return jsonError(400, "Thiếu file âm thanh.");
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
+        // whisper-large-v3-turbo yêu cầu audio là chuỗi base64
+        // (khác @cf/openai/whisper cũ nhận mảng byte). Gửi mảng byte
+        // gây lỗi Workers AI 5006 "required properties".
+        let binary = "";
+        const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+        }
         const result = await env.AI.run(STT_MODEL, {
-          audio: Array.from(bytes),
+          audio: btoa(binary),
+          task: "transcribe",
           language: "vi",
           vad_filter: true,
         });
@@ -102,8 +111,18 @@ export default {
       if (!payload || !Array.isArray(payload.messages)) {
         return jsonError(400, "Thiếu nội dung viết lại.");
       }
+      const messages = payload.messages
+        .filter((m) => m && typeof m.content === "string" && m.content.trim())
+        .map((m) => ({
+          role: ["system", "user", "assistant"].includes(m.role)
+            ? m.role : "user",
+          content: m.content,
+        }));
+      if (!messages.length) {
+        return jsonError(400, "Thiếu nội dung viết lại.");
+      }
       const result = await env.AI.run(CHAT_MODEL, {
-        messages: payload.messages,
+        messages,
         max_tokens: Math.min(Number(payload.max_tokens || 2000), 2000),
         temperature: 0.2,
       });

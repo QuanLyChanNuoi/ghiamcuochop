@@ -104,7 +104,8 @@ class TestRetryAfterCooldown(unittest.TestCase):
         # Đang cooldown: chẩn đoán hiện lỗi thật + thời gian thử lại.
         diagnostic = transcriber.online_diagnostic()
         self.assertIn("Groq", diagnostic)
-        self.assertIn("HTTP 403", diagnostic)
+        self.assertIn("khóa/mã truy cập không đúng", diagnostic)
+        self.assertNotIn("403", diagnostic)
         self.assertIn("thử lại online sau", diagnostic)
         self.assertTrue(any("đổi nguồn API" in s for s in statuses))
         # Hết cooldown (giả lập tua nhanh): câu sau tự thử online lại.
@@ -162,7 +163,8 @@ class TestHintAndDiagnostic(unittest.TestCase):
         transcriber._backlog_hint_at = -1e9
         transcriber._maybe_backlog_hint(7)
         self.assertEqual(len(statuses), 1)
-        self.assertIn("1010", statuses[0])
+        self.assertIn("khóa/mã truy cập không đúng", statuses[0])
+        self.assertNotIn("1010", statuses[0])
         self.assertIn("đổi nguồn API", statuses[0])
         self.assertNotIn("Hãy bật AI online", statuses[0])
 
