@@ -105,7 +105,7 @@ class MeetingApp:
         ctk.set_default_color_theme("blue")
         self.root.title(APP_NAME)
         self._set_window_icon()
-        # Mở app ở giữa màn hình với cửa sổ mục tiêu 50% x 50% màn
+        # Mở app ở giữa màn hình với cửa sổ mục tiêu 75% x 78% màn
         # hình (tối thiểu 1024x600 để 3 cột còn dùng được), không
         # phóng to tối đa. Tỷ lệ giao diện suy ra từ kích thước cửa
         # sổ và phải đặt trước khi dựng widget; khi người dùng tự
@@ -648,7 +648,7 @@ class MeetingApp:
                 text_color=TEXT,
                 command=lambda k=kind: self.export(k),
             ).pack(side="left", padx=(0, 6))
-        # Hàng thứ hai: cửa sổ hẹp (50% màn hình) không còn cắt chữ
+        # Hàng thứ hai: cửa sổ hẹp không còn cắt chữ
         # nút hay đè lên ô ghi chú như ảnh v1.0.69.
         export_row2 = ctk.CTkFrame(transcript_card, fg_color="transparent")
         export_row2.grid(row=5, column=0, sticky="ew", padx=14,

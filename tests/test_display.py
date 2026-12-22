@@ -1,4 +1,4 @@
-"""Kiểm thử cửa sổ khởi động nửa màn hình và co giãn giao diện."""
+"""Kiểm thử cửa sổ khởi động 75% x 78% màn hình và co giãn giao diện."""
 import os
 import sys
 import unittest
@@ -15,17 +15,17 @@ from bienbanhop.display import (
 
 class ComputeUiLayoutTest(unittest.TestCase):
     # (màn hình, cửa sổ khởi động kỳ vọng, tỷ lệ giao diện kỳ vọng).
-    # Mục tiêu là 50% x 50% màn hình, nhưng cửa sổ tối thiểu
-    # 1024x600 nên màn hình nhỏ hơn 2048x1200 sẽ lớn hơn 50%.
+    # Mục tiêu là 75% x 78% màn hình, nhưng cửa sổ tối thiểu
+    # 1024x600 nên màn hình nhỏ sẽ lớn hơn tỷ lệ mục tiêu.
     CASES = [
         ((1024, 600), (1024, 600), 0.65),
         ((1093, 614), (1024, 600), 0.65),   # 1366x768 phóng 125%
         ((1280, 720), (1024, 600), 0.65),   # 13.3 inch HD
         ((1366, 768), (1024, 600), 0.65),   # laptop HD phổ biến
-        ((1536, 864), (1024, 600), 0.65),   # 1920x1080 phóng 125%
-        ((1920, 1080), (1024, 600), 0.65),  # Full HD
-        ((2560, 1440), (1280, 720), 0.75),  # đúng 50% x 50%
-        ((3840, 2160), (1920, 1080), 1.0),  # đúng 50% x 50%
+        ((1536, 864), (1152, 673), 0.70),   # 1920x1080 phóng 125%
+        ((1920, 1080), (1440, 842), 0.90),  # Full HD
+        ((2560, 1440), (1920, 1123), 1.0),  # đúng 75% x 78%
+        ((3840, 2160), (2880, 1684), 1.0),  # đúng 75% x 78%
     ]
 
     def test_launch_window_size_and_scale(self):
@@ -47,20 +47,21 @@ class ComputeUiLayoutTest(unittest.TestCase):
                 self.assertLessEqual(
                     abs(2 * layout.y + layout.height - sh), 1)
 
-    def test_half_screen_when_above_minimum(self):
-        for sw, sh in ((2560, 1440), (3840, 2160)):
+    def test_target_fraction_when_above_minimum(self):
+        for sw, sh in ((1536, 864), (1920, 1080),
+                       (2560, 1440), (3840, 2160)):
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
-                self.assertEqual(layout.width, sw // 2)
-                self.assertEqual(layout.height, sh // 2)
+                self.assertEqual(layout.width, int(sw * 0.75))
+                self.assertEqual(layout.height, int(sh * 0.78))
 
     def test_minimum_window_on_smaller_screens(self):
-        # 1920x1080: đúng 50% sẽ là 960x540, quá chật cho 3 cột;
-        # mức tối thiểu 1024x600 được ưu tiên.
-        layout = compute_ui_layout(1920, 1080)
+        # Màn hình nhỏ: mức tối thiểu 1024x600 được ưu tiên hơn
+        # tỷ lệ mục tiêu để 3 cột còn thao tác được.
+        layout = compute_ui_layout(1280, 720)
         self.assertEqual((layout.width, layout.height), (1024, 600))
-        self.assertGreater(layout.width, 1920 // 2)
-        self.assertGreater(layout.height, 1080 // 2)
+        self.assertGreater(layout.width, int(1280 * 0.75))
+        self.assertGreater(layout.height, int(720 * 0.78))
         self.assertEqual((layout.min_width, layout.min_height),
                          (1024, 600))
 

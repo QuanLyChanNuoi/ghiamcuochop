@@ -1,15 +1,15 @@
 """Tính kích thước cửa sổ khởi động và tỷ lệ giao diện.
 
 Thiết kế gốc vẽ cho 1520x920. Khi khởi động, cửa sổ mở ở giữa màn
-hình với kích thước mục tiêu bằng 50% bề ngang và 50% bề cao màn
+hình với kích thước mục tiêu bằng 75% bề ngang và 78% bề cao màn
 hình, không phóng to tối đa. Để bố cục 3 cột vẫn dùng được, cửa sổ
-có kích thước tối thiểu 1024x600; vì vậy trên màn hình nhỏ hơn
-2048x1200, cửa sổ thực tế sẽ lớn hơn 50% mỗi chiều. Nếu màn hình
+có kích thước tối thiểu 1024x600; vì vậy trên màn hình nhỏ,
+cửa sổ thực tế có thể lớn hơn tỷ lệ mục tiêu mỗi chiều. Nếu màn hình
 nhỏ hơn cả kích thước tối thiểu thì cửa sổ vừa toàn bộ màn hình.
 
 Tỷ lệ giao diện suy ra từ kích thước cửa sổ hiện tại (không phải
 toàn màn hình), làm tròn xuống theo nấc 0.05 và chặn trong
-[0.55, 1.0]. Nhờ vậy cửa sổ khởi động nửa màn hình không bị chữ/nút
+[0.55, 1.0]. Nhờ vậy cửa sổ khởi động không bị chữ/nút
 quá khổ, còn khi người dùng tự phóng to tối đa thì giao diện tự
 tăng tỷ lệ trở lại; thu nhỏ lại thì tỷ lệ giảm theo.
 """
@@ -23,12 +23,11 @@ DESIGN_HEIGHT = 920
 MIN_SCALE = 0.55
 MAX_SCALE = 1.0
 
-# Cửa sổ khởi động: mục tiêu 50% x 50% màn hình, căn giữa.
-LAUNCH_WIDTH_FRACTION = 0.50
-LAUNCH_HEIGHT_FRACTION = 0.50
+# Cửa sổ khởi động: mục tiêu 75% x 78% màn hình, căn giữa.
+LAUNCH_WIDTH_FRACTION = 0.75
+LAUNCH_HEIGHT_FRACTION = 0.78
 # Kích thước tối thiểu để 3 cột còn thao tác được. Trên màn hình
-# 1920x1080, mức tối thiểu này cho cửa sổ 1024x600 (khoảng
-# 53% x 56% màn hình) thay vì đúng 960x540.
+# màn hình nhỏ, mức tối thiểu này vẫn giữ bố cục 3 cột dùng được.
 MIN_WINDOW_WIDTH = 1024
 MIN_WINDOW_HEIGHT = 600
 
@@ -72,7 +71,7 @@ def column_min_widths(scale: float) -> tuple[int, int, int]:
 
     Tk grid ``minsize`` tính bằng pixel thật và không tự nhân với
     tỷ lệ của CustomTkinter, nên phải tự co các mốc này; nếu không,
-    cửa sổ nửa màn hình sẽ bị 3 cột ép tràn/cắt nội dung.
+    cửa sổ nhỏ sẽ bị 3 cột ép tràn/cắt nội dung.
     """
     return tuple(
         max(int(round(width * scale)), 1)
@@ -81,10 +80,10 @@ def column_min_widths(scale: float) -> tuple[int, int, int]:
 
 
 def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
-    """Trả về cửa sổ khởi động nửa màn hình, căn giữa.
+    """Trả về cửa sổ khởi động 75% x 78% màn hình, căn giữa.
 
     screen_width/height là kích thước màn hình mà Tk báo cáo (đã tính
-    phóng đại của Windows). Kích thước mục tiêu là 50% mỗi chiều,
+    phóng đại của Windows). Kích thước mục tiêu là 75% bề ngang, 78% bề cao,
     nhưng không nhỏ hơn 1024x600 và không vượt quá màn hình.
     """
     sw = max(int(screen_width), 640)
