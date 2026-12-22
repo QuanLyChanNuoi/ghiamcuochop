@@ -317,19 +317,26 @@ class TestOnlineAI(unittest.TestCase):
         settings = Settings()
         self.assertEqual(settings.proxy_url, DEFAULT_PROXY_URL)
         self.assertTrue(settings.client_id)
+        self.assertEqual(settings.online_source, "cloudflare")
         settings.proxy_token = "ma-chung"
         key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
         self.assertTrue(using_proxy)
         self.assertEqual(key, "ma-chung")
-        # Đã đăng ký khóa cá nhân: gọi thẳng Groq, bỏ máy chủ chung.
+        # Chuyển nguồn sang Groq: gọi thẳng Groq bằng khóa cá nhân,
+        # địa chỉ/mã máy chủ chung vẫn giữ để chuyển lại.
         settings.groq_api_key = "gsk_ca_nhan"
-        settings.use_personal_api = True
-        settings.proxy_url = ""  # đăng ký khóa cá nhân xóa máy chủ chung
-        settings.proxy_token = ""
+        settings.online_source = "groq"
         key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
         self.assertFalse(using_proxy)
         self.assertEqual(key, "gsk_ca_nhan")
         self.assertEqual(base_url, online_ai.GROQ_BASE)
+        self.assertEqual(settings.proxy_url, DEFAULT_PROXY_URL)
+        self.assertEqual(settings.proxy_token, "ma-chung")
+        # Chuyển lại Cloudflare: dùng ngay máy chủ chung như cũ.
+        settings.online_source = "cloudflare"
+        key, base_url, using_proxy = online_ai.resolve_endpoint(settings)
+        self.assertTrue(using_proxy)
+        self.assertEqual(key, "ma-chung")
 
     def test_map_time_and_online_fallback(self):
         import numpy as _np

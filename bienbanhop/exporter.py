@@ -12,6 +12,7 @@ from .minutes import (
     build_live_minutes,
     extractive_summary,
     render_minutes_text,
+    speaker_opinions,
 )
 from .models import Meeting, format_clock
 
@@ -239,25 +240,25 @@ def export_docx(meeting: Meeting, path: str, organization: str,
 
     roman = {2: "II", 3: "III", 4: "IV"}
     heading(f"{roman[section_no]}. DIỄN BIẾN CUỘC HỌP")
+    body("1. Tóm tắt nội dung chính:")
     if summary:
-        body("1. Tóm tắt nội dung chính:")
         for item in summary:
             body(f"- {item}", indent=0.5)
+    else:
+        body("- (chưa ghi nhận)", indent=0.5)
+    for seg in meeting.segments:
+        if seg.kind == "bookmark" and seg.text.strip():
+            body(f"- Mốc quan trọng: {seg.text.strip()}", indent=0.5)
+        elif seg.kind == "note" and seg.text.strip():
+            body(f"- Ghi chú của thư ký: {seg.text.strip()}", indent=0.5)
     if meeting.speech_segments:
         body("2. Ý kiến phát biểu:")
-        current = None
-        for seg in meeting.segments:
-            if seg.kind == "bookmark":
-                body(f"★ [{format_clock(seg.start)}] "
-                     f"{seg.text or 'Mốc quan trọng'}", indent=0.5)
-            elif seg.kind == "note":
-                body(f"(Ghi chú {format_clock(seg.start)}: {seg.text})",
-                     indent=0.5)
-            elif seg.text.strip():
-                if seg.speaker != current:
-                    current = seg.speaker
-                    body(f"- {seg.speaker}:")
-                body(f"[{format_clock(seg.start)}] {seg.text}", indent=1.0)
+        opinions = speaker_opinions(meeting, exclude=set(summary))
+        if opinions:
+            for speaker, sentences in opinions:
+                body(f"- {speaker}: {' '.join(sentences)}", indent=0.5)
+        else:
+            body("- (chưa ghi nhận)", indent=0.5)
 
     heading(f"{roman[section_no + 1]}. KẾT LUẬN VÀ PHÂN CÔNG THỰC HIỆN")
     body("1. Các nội dung đã thống nhất/quyết định:")

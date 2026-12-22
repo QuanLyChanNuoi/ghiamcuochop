@@ -91,6 +91,11 @@ class Settings:
     # âm thanh/nội dung mới được gửi ra ngoài khi có mạng. Hết hạn mức
     # miễn phí hoặc mất mạng, app tự quay về xử lý trên máy.
     online_enabled: bool = True  # điền sẵn máy chủ dùng chung khi cài
+    # Nguồn API online miễn phí đang chọn, chuyển qua lại trong Cài đặt:
+    # "cloudflare" = máy chủ chung Cloudflare Workers AI (địa chỉ + mã
+    # truy cập chung), "groq" = gọi thẳng Groq bằng khóa cá nhân.
+    # Chuyển nguồn không xóa địa chỉ/mã/khóa của nguồn còn lại.
+    online_source: str = "cloudflare"  # cloudflare | groq
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_chat_model: str = "qwen/qwen3.8-27b"
@@ -103,12 +108,17 @@ class Settings:
     # API dùng chung chỉ phục vụ 1 máy tại một thời điểm: mỗi máy có một
     # mã định danh ổn định để máy chủ nhận biết ai đang dùng.
     client_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    # True khi người dùng đã đăng ký khóa Groq cá nhân (do API dùng chung
-    # đang bận): từ đó app gọi thẳng Groq bằng khóa riêng, bỏ máy chủ chung.
+    # Cờ cũ: True khi đã đăng ký khóa Groq cá nhân. Nay nguồn đang chọn
+    # nằm ở online_source; cờ này chỉ giữ đồng bộ để bản cũ đọc được.
     use_personal_api: bool = False
 
     def __post_init__(self) -> None:
-        if not self.use_personal_api and not self.proxy_token:
+        if self.online_source not in ("cloudflare", "groq"):
+            self.online_source = "groq" if self.use_personal_api else "cloudflare"
+        self.use_personal_api = self.online_source == "groq"
+        if not self.proxy_url:
+            self.proxy_url = DEFAULT_PROXY_URL
+        if not self.proxy_token:
             self.proxy_token = bundled_proxy_token()
 
     @property
@@ -178,7 +188,13 @@ def load_settings() -> Settings:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
         known = {f.name for f in Settings.__dataclass_fields__.values()}  # type: ignore[attr-defined]
-        settings = Settings(**{k: v for k, v in data.items() if k in known})
+        values = {k: v for k, v in data.items() if k in known}
+        # Nâng cấp: file cài đặt cũ chưa có online_source thì suy ra từ
+        # cờ use_personal_api cũ (đã đăng ký khóa cá nhân -> Groq).
+        if values.get("online_source") not in ("cloudflare", "groq"):
+            values["online_source"] = (
+                "groq" if values.get("use_personal_api") else "cloudflare")
+        settings = Settings(**values)
         for name in SECRET_FIELDS:
             setattr(settings, name, _unprotect_secret(getattr(settings, name)))
         # Nâng cấp một lần: máy đang dùng mặc định cũ "small" chuyển lên
@@ -187,11 +203,12 @@ def load_settings() -> Settings:
             settings.ai_provider = "auto"  # "local" (Ollama) đã bị gỡ bỏ
         if not settings.client_id:
             settings.client_id = str(uuid.uuid4())
-        if not settings.use_personal_api:
-            if not settings.proxy_url:
-                settings.proxy_url = DEFAULT_PROXY_URL
-            if not settings.proxy_token:
-                settings.proxy_token = bundled_proxy_token()
+        # Địa chỉ/mã máy chủ chung luôn điền sẵn để chuyển về nguồn
+        # Cloudflare là dùng ngay, kể cả đang chọn nguồn Groq.
+        if not settings.proxy_url:
+            settings.proxy_url = DEFAULT_PROXY_URL
+        if not settings.proxy_token:
+            settings.proxy_token = bundled_proxy_token()
         if settings.model == "small" and not data.get("model_upgraded_v2"):
             settings.model = "large-v3-turbo"
         return settings

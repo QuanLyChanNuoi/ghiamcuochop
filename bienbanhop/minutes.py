@@ -11,6 +11,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Optional
 
 from .models import ActionItem, Decision, Meeting, Segment, format_clock
 
@@ -231,25 +232,183 @@ def build_live_minutes(meeting: Meeting) -> LiveMinutes:
     return live
 
 
-def extractive_summary(meeting: Meeting, max_sentences: int = 6) -> list[str]:
-    """Tóm tắt trích xuất cục bộ: chọn câu chứa quyết định/việc/số liệu."""
-    scored: list[tuple[int, int, str]] = []
-    for index, seg in enumerate(meeting.speech_segments):
-        text = _normalize(seg.text)
-        words = len(text.split())
-        if words < 6:
+# Từ đệm/lặp mở đầu câu nói thường gặp trong bản chép lời; bỏ khi đưa
+# vào biên bản để câu gọn, đúng văn phong hành chính.
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:à|ừ|ờ|ừm|à thì|thì|thế thì|vậy thì|nói chung là|tức là|"
+    r"kiểu như|như là|đấy|đó|nhé|nha)[,\s]+",
+    re.IGNORECASE,
+)
+_KEYWORD_RE = re.compile(
+    r"(quyết định|thống nhất|kết luận|giao|phân công|đề nghị|yêu cầu|"
+    r"kiến nghị|đề xuất|khó khăn|vướng mắc|đánh giá|kiểm tra|rà soát|"
+    r"kế hoạch|mục tiêu|chỉ tiêu|tiến độ|thời hạn|báo cáo|triển khai|"
+    r"thực hiện|chứng nhận|cấp phép|quy định|nghị định|thông tư|luật)",
+    re.IGNORECASE,
+)
+
+
+def _clean_unit(text: str) -> str:
+    """Chuẩn hóa một đơn vị câu: bỏ từ đệm đầu câu, viết hoa, chấm cuối."""
+    text = _normalize(text).strip(" ,;")
+    previous = None
+    while previous != text:
+        previous = text
+        text = _FILLER_PREFIX_RE.sub("", text).strip(" ,;")
+    return _sentence(text) if text else ""
+
+
+def _split_units(text: str) -> list[str]:
+    """Tách lời phát biểu thành đơn vị câu vừa phải để chọn lọc.
+
+    Câu quá dài (bản chép lời thường là một đoạn dài không dấu chấm)
+    được tách theo mệnh đề rồi gom lại tối đa khoảng 35 từ, tránh việc
+    biên bản chép nguyên văn cả đoạn dài.
+    """
+    units: list[str] = []
+    for sentence in re.split(r"(?<=[.!?…])\s+", _normalize(text)):
+        sentence = sentence.strip()
+        if not sentence:
             continue
-        score = 0
-        kinds = classify(text)
-        score += 4 * len(kinds)
-        if re.search(r"\d", text):
-            score += 2
-        if 10 <= words <= 45:
-            score += 2
-        scored.append((score, index, _sentence(text)))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    chosen = sorted(scored[:max_sentences], key=lambda item: item[1])
-    return _dedupe([item[2] for item in chosen])
+        if len(sentence.split()) <= 45:
+            units.append(sentence)
+            continue
+        current: list[str] = []
+        current_words = 0
+        for clause in re.split(r"[,;]\s+", sentence):
+            clause = clause.strip()
+            if not clause:
+                continue
+            clause_words = len(clause.split())
+            if current and current_words + clause_words > 35:
+                units.append(", ".join(current))
+                current, current_words = [], 0
+            current.append(clause)
+            current_words += clause_words
+        if current:
+            units.append(", ".join(current))
+    return units
+
+
+def _unit_score(text: str) -> int:
+    words = len(text.split())
+    score = 4 * len(classify(text))
+    score += min(3, len(_KEYWORD_RE.findall(text)))
+    if re.search(r"\d", text):
+        score += 2
+    if 10 <= words <= 40:
+        score += 2
+    elif words < 6:
+        score -= 3
+    return score
+
+
+def _word_set(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
+def _too_similar(text: str, chosen: list[str]) -> bool:
+    """Câu gần trùng với câu đã chọn (lặp ý) thì bỏ."""
+    words = _word_set(text)
+    if not words:
+        return True
+    for other in chosen:
+        other_words = _word_set(other)
+        if not other_words:
+            continue
+        overlap = len(words & other_words) / min(len(words), len(other_words))
+        if overlap >= 0.8:
+            return True
+    return False
+
+
+def _select_units(
+    units: list[tuple[int, str]], max_units: int, max_chars: int
+) -> list[str]:
+    """Chọn các đơn vị câu quan trọng nhất, giữ thứ tự phát biểu.
+
+    units: danh sách (thứ tự gốc, câu đã làm sạch). Khử câu lặp/gần
+    trùng và giới hạn tổng độ dài để biên bản là bản tóm tắt, không
+    phải bản chép nguyên văn.
+    """
+    scored = sorted(
+        units, key=lambda item: (-_unit_score(item[1]), item[0]))
+    chosen: list[tuple[int, str]] = []
+    total_chars = 0
+    for index, text in scored:
+        if len(chosen) >= max_units:
+            break
+        if _too_similar(text, [item[1] for item in chosen]):
+            continue
+        if chosen and total_chars + len(text) > max_chars:
+            continue
+        chosen.append((index, text))
+        total_chars += len(text)
+    chosen.sort(key=lambda item: item[0])
+    return [item[1] for item in chosen]
+
+
+def extractive_summary(meeting: Meeting, max_sentences: int = 3) -> list[str]:
+    """Tóm tắt nội dung chính (diễn biến) khi chưa dùng AI.
+
+    Chỉ chọn vài câu/mệnh đề trọng tâm (quyết định, việc cần làm, số
+    liệu, quy định) đã bỏ từ đệm và khử lặp, thay vì chép lại toàn bộ
+    bản chép lời.
+    """
+    units: list[tuple[int, str]] = []
+    index = 0
+    for seg in meeting.speech_segments:
+        for unit in _split_units(seg.text):
+            clean = _clean_unit(unit)
+            if len(clean.split()) >= 6:
+                units.append((index, clean))
+            index += 1
+    return _select_units(units, max_sentences, max_chars=650)
+
+
+def speaker_opinions(
+    meeting: Meeting,
+    max_sentences_per_speaker: int = 2,
+    max_chars_per_speaker: int = 420,
+    exclude: set[str] | None = None,
+) -> list[tuple[str, list[str]]]:
+    """Ý kiến phát biểu gộp theo từng người, đã cô đọng.
+
+    Mỗi người một mục: chọn các câu trọng tâm của người đó, bỏ từ đệm,
+    khử câu lặp, không kèm mốc thời gian và không đổ nguyên văn toàn
+    bộ lời phát biểu vào biên bản. Câu đã nằm trong phần tóm tắt nội
+    dung chính (exclude) không lặp lại ở phần ý kiến.
+    """
+    order: list[str] = []
+    by_speaker: dict[str, list[tuple[int, str]]] = {}
+    index = 0
+    for seg in meeting.speech_segments:
+        speaker = (seg.speaker or "Chưa xác định").strip() or "Chưa xác định"
+        if speaker not in by_speaker:
+            by_speaker[speaker] = []
+            order.append(speaker)
+        for unit in _split_units(seg.text):
+            clean = _clean_unit(unit)
+            if len(clean.split()) >= 4:
+                by_speaker[speaker].append((index, clean))
+            index += 1
+    excluded = exclude or set()
+    result: list[tuple[str, list[str]]] = []
+    for speaker in order:
+        units = [item for item in by_speaker[speaker]
+                 if item[1] not in excluded]
+        selected = _select_units(
+            units,
+            max_sentences_per_speaker,
+            max_chars_per_speaker,
+        )
+        if not selected and by_speaker[speaker]:
+            # Mọi câu của người này đã nằm trong tóm tắt: vẫn giữ một
+            # câu đại diện để ý kiến của họ không biến mất khỏi biên bản.
+            selected = [by_speaker[speaker][0][1]]
+        if selected:
+            result.append((speaker, selected))
+    return result
 
 
 def _date_line(meeting: Meeting, place: str) -> str:
@@ -266,6 +425,7 @@ def render_minutes_text(
     place: str = "TP. Hồ Chí Minh",
     include_transcript: bool = True,
     discussion_override: str = "",
+    conclusion_override: str = "",
 ) -> str:
     """Kết xuất biên bản dạng văn bản theo thể thức hành chính."""
     if meeting.summary_override.strip():
@@ -322,34 +482,52 @@ def render_minutes_text(
     section = "III" if meeting.agenda else "II"
     lines.append(f"{section}. DIỄN BIẾN CUỘC HỌP")
     if discussion_override.strip():
+        # Bản AI viết lại đã gồm "1. Tóm tắt..." và "2. Ý kiến phát biểu"
+        # gộp theo người nói; dùng nguyên cấu trúc đó.
         lines.append(discussion_override.strip())
         lines.append("")
-    elif summary:
+    else:
         lines.append("1. Tóm tắt nội dung chính:")
-        lines += [f"- {item}" for item in summary]
-        lines.append("")
-    if (include_transcript and meeting.speech_segments
-            and not discussion_override.strip()):
-        lines.append("2. Ý kiến phát biểu:")
-        current_speaker = None
+        if summary:
+            lines += [f"- {item}" for item in summary]
+        else:
+            lines.append("- (chưa ghi nhận)")
         for seg in meeting.segments:
-            if seg.kind == "bookmark":
+            if seg.kind == "bookmark" and seg.text.strip():
+                lines.append(f"- Mốc quan trọng: {_sentence(seg.text)}")
+            elif seg.kind == "note" and seg.text.strip():
                 lines.append(
-                    f"   ★ [{format_clock(seg.start)}] {seg.text or 'Mốc quan trọng'}"
-                )
-            elif seg.kind == "note":
-                lines.append(f"   (Ghi chú {format_clock(seg.start)}: {seg.text})")
-            elif seg.text.strip():
-                if seg.speaker != current_speaker:
-                    current_speaker = seg.speaker
-                    lines.append(f"- {seg.speaker}:")
-                lines.append(
-                    f"  [{format_clock(seg.start)}] {_sentence(seg.text)}"
-                )
+                    f"- Ghi chú của thư ký: {_sentence(seg.text)}")
         lines.append("")
+        if include_transcript and meeting.speech_segments:
+            lines.append("2. Ý kiến phát biểu:")
+            opinions = speaker_opinions(meeting, exclude=set(summary))
+            if opinions:
+                for speaker, sentences in opinions:
+                    lines.append(f"- {speaker}: {' '.join(sentences)}")
+            else:
+                lines.append("- (chưa ghi nhận)")
+            lines.append("")
 
     next_section = "IV" if meeting.agenda else "III"
     lines.append(f"{next_section}. KẾT LUẬN VÀ PHÂN CÔNG THỰC HIỆN")
+    if conclusion_override.strip():
+        # AI chỉ ghi kết luận/phân công thật sự được nêu trong cuộc họp;
+        # không kèm thêm phần bóc tách theo luật để tránh trùng lặp.
+        lines.append(conclusion_override.strip())
+        lines.append("")
+        lines.append(
+            "Cuộc họp kết thúc, biên bản được lập và thông qua trước toàn thể "
+            "thành phần tham dự./."
+        )
+        lines.append("")
+        lines.append("THƯ KÝ\t\t\t\tCHỦ TRÌ")
+        lines.append(f"{meeting.secretary}\t\t\t\t{meeting.chair}")
+        lines.append("")
+        lines.append("Nơi nhận:")
+        lines.append("- Thành phần tham dự;")
+        lines.append("- Lưu: VT.")
+        return "\n".join(lines) + "\n"
     if live.decisions:
         lines.append("1. Các nội dung đã thống nhất/quyết định:")
         lines += [f"- {d.text}" for d in live.decisions]
@@ -419,21 +597,112 @@ def chunk_transcript(meeting: Meeting,
     return chunks
 
 
+_REWRITE_RULES = (
+    "Yêu cầu bắt buộc:\n"
+    "- TÓM TẮT, không chép nguyên văn bản chép lời: cô đọng thành các ý "
+    "chính bằng văn phong hành chính trang trọng, mạch lạc. Độ dài phần "
+    "diễn biến tối đa khoảng 1/3 bản chép lời.\n"
+    "- Bỏ từ đệm, câu lặp, ý nói vòng; sửa lỗi chính tả do nhận diện "
+    "giọng nói nhưng không đổi ý người phát biểu.\n"
+    "- Giữ nguyên chính xác mọi số liệu, tên riêng, tên cơ quan, ngày "
+    "tháng, số hiệu văn bản; tuyệt đối không bịa thêm thông tin, không "
+    "suy diễn ngoài nội dung đã nói.\n"
+    "- Không ghi mốc thời gian dạng [00:12] trong biên bản.\n"
+    "- Kết luận và phân công thực hiện CHỈ ghi khi cuộc họp thật sự nêu "
+    "rõ (chủ trì kết luận, thống nhất, giao việc cho người/đơn vị cụ "
+    "thể); không tự suy ra từ ý kiến thảo luận. Không có thì ghi "
+    "\"(chưa ghi nhận)\".\n"
+    "- Chỉ trả về nội dung biên bản bằng tiếng Việt, không giải thích, "
+    "không trình bày quá trình suy nghĩ.\n"
+)
+
+_DISCUSSION_FORMAT = (
+    "Trả về đúng định dạng sau, không thêm tiêu đề khác:\n"
+    "===DIEN_BIEN===\n"
+    "1. Tóm tắt nội dung chính:\n"
+    "- (mỗi gạch đầu dòng là một ý chính đã chắt lọc của cuộc họp, "
+    "không phải câu chép nguyên văn)\n"
+    "2. Ý kiến phát biểu:\n"
+    "- Tên người nói: (ý kiến của người đó đã tóm tắt cô đọng, gộp mọi "
+    "lượt phát biểu của cùng một người vào một mục duy nhất; mỗi người "
+    "chỉ xuất hiện một lần)\n"
+    "===KET_LUAN===\n"
+    "1. Các nội dung đã thống nhất/quyết định: (chỉ ghi nội dung thật "
+    "sự được thống nhất/quyết định; không có thì ghi \"(chưa ghi nhận)\")\n"
+    "2. Phân công thực hiện: (chỉ ghi việc thật sự được giao, kèm người "
+    "thực hiện và thời hạn nếu có nêu; không có thì ghi "
+    "\"(chưa ghi nhận)\")\n"
+    "3. Khó khăn, vướng mắc và kiến nghị: (chỉ ghi khi có nêu; không có "
+    "thì bỏ qua mục này)\n"
+)
+
+
+def build_discussion_prompt(meeting: Meeting, source: str,
+                            is_notes: bool = False) -> str:
+    """Prompt viết phần diễn biến + kết luận của biên bản từ chép lời.
+
+    source là bản chép lời toàn cuộc họp, hoặc ghi chú chắt lọc từng
+    phần (is_notes=True) khi cuộc họp dài phải chia đoạn.
+    """
+    source_label = (
+        "ghi chú chắt lọc theo từng phần của cuộc họp" if is_notes
+        else "bản chép lời cuộc họp")
+    return (
+        "Bạn là thư ký cuộc họp tại cơ quan hành chính Việt Nam. Dưới đây "
+        f"là {source_label} \"{meeting.title}\". Hãy viết phần diễn biến "
+        "và kết luận của biên bản họp khớp đúng nội dung đã ghi âm: diễn "
+        "biến là các ý chính đã chắt lọc, ý kiến phát biểu tóm tắt theo "
+        "từng người (ai nói gì), kết luận/phân công chỉ khi thật sự được "
+        "nêu.\n"
+        + _REWRITE_RULES
+        + _DISCUSSION_FORMAT
+        + f"\nNội dung nguồn:\n{source}\n/no_think"
+    )
+
+
 def build_chunk_prompt(meeting: Meeting, chunk: str,
                        index: int, total: int) -> str:
+    """Prompt chắt lọc một phần chép lời thành ghi chú để tổng hợp sau.
+
+    Cuộc họp dài được chia đoạn: mỗi đoạn chỉ trích ý chính, ý kiến
+    theo người nói và kết luận/phân công thật sự nêu, rồi bước tổng
+    hợp cuối mới viết biên bản hoàn chỉnh — tránh chép nguyên văn
+    từng đoạn nối lại với nhau.
+    """
     return (
-        "Bạn là thư ký cuộc họp tại cơ quan hành chính Việt Nam. Dưới đây là "
-        f"phần {index}/{total} của bản chép lời cuộc họp \"{meeting.title}\". "
-        "Hãy viết lại phần này thành các đoạn văn biên bản mạch lạc, trang "
-        "trọng, đúng văn phong hành chính.\n"
-        "Yêu cầu bắt buộc:\n"
-        "- Giữ nguyên mọi số liệu, tên riêng, ngày tháng, tên cơ quan; tuyệt "
-        "đối không bịa thêm thông tin.\n"
-        "- Sửa lỗi chính tả do nhận diện giọng nói, bỏ từ đệm, câu lặp, "
-        "không đổi ý người phát biểu.\n"
-        "- Mỗi lượt phát biểu bắt đầu bằng \"- Tên người nói:\" rồi đến nội "
-        "dung đã viết lại.\n"
-        "- Chỉ trả về nội dung đã viết lại bằng tiếng Việt, không tiêu đề, "
-        "không giải thích, không trình bày quá trình suy nghĩ.\n\n"
-        f"Bản chép lời:\n{chunk}\n/no_think"
+        "Bạn là thư ký cuộc họp tại cơ quan hành chính Việt Nam. Dưới đây "
+        f"là phần {index}/{total} của bản chép lời cuộc họp "
+        f"\"{meeting.title}\". Hãy chắt lọc phần này thành ghi chú ngắn "
+        "gọn để tổng hợp biên bản, KHÔNG chép nguyên văn.\n"
+        + _REWRITE_RULES
+        + "Trả về đúng 3 mục:\n"
+        "Ý CHÍNH: các ý chính của phần này, mỗi ý một gạch đầu dòng.\n"
+        "Ý KIẾN THEO NGƯỜI: mỗi người một gạch đầu dòng dạng "
+        "\"- Tên người nói: ý kiến đã tóm tắt\".\n"
+        "KẾT LUẬN/PHÂN CÔNG: chỉ ghi điều thật sự được thống nhất hoặc "
+        "giao việc trong phần này, kèm người thực hiện/thời hạn nếu có "
+        "nêu; không có thì ghi \"(chưa ghi nhận)\".\n"
+        f"\nBản chép lời phần {index}/{total}:\n{chunk}\n/no_think"
     )
+
+
+def split_rewrite_output(text: str) -> tuple[str, str]:
+    """Tách kết quả AI thành (diễn biến, kết luận) theo dấu mốc.
+
+    AI không trả đúng dấu mốc thì coi toàn bộ là phần diễn biến và để
+    phần kết luận bóc tách theo luật như cũ.
+    """
+    cleaned = (text or "").strip()
+    discussion_marker = "===DIEN_BIEN==="
+    conclusion_marker = "===KET_LUAN==="
+    if conclusion_marker in cleaned:
+        discussion, _, conclusion = cleaned.partition(conclusion_marker)
+        discussion = discussion.replace(discussion_marker, "").strip()
+        conclusion = conclusion.strip()
+        # Bỏ mốc thời gian nếu AI vẫn chèn vào.
+        discussion = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", discussion)
+        conclusion = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", conclusion)
+        return discussion, conclusion
+    cleaned = cleaned.replace(discussion_marker, "").strip()
+    cleaned = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", cleaned)
+    return cleaned, ""

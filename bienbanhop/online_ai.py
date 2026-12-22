@@ -29,9 +29,16 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .minutes import RewriteCancelled, build_chunk_prompt, chunk_transcript, render_minutes_text
+from .minutes import (
+    RewriteCancelled,
+    build_chunk_prompt,
+    build_discussion_prompt,
+    chunk_transcript,
+    render_minutes_text,
+    split_rewrite_output,
+)
 from .models import Meeting
-from .settings import APP_HOME
+from .settings import APP_HOME, DEFAULT_PROXY_URL
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo"
@@ -68,21 +75,42 @@ SHARED_BUSY_MESSAGE = (
     "miễn phí của riêng bạn để dùng cá nhân, không phải chờ người kia.")
 
 
-def resolve_endpoint(settings) -> tuple[str, str, bool]:
-    """Chọn đường gọi Groq: (khóa/mã, base_url, có dùng máy chủ chung?).
+ONLINE_SOURCES = ("cloudflare", "groq")
+ONLINE_SOURCE_LABELS = {
+    "cloudflare": "Cloudflare Workers AI (máy chủ chung)",
+    "groq": "Groq (khóa cá nhân)",
+}
 
-    Khóa cá nhân đã đăng ký (use_personal_api) thắng máy chủ dùng chung.
-    Chưa đăng ký thì giữ nguyên hành vi cũ: ưu tiên máy chủ dùng chung
-    nếu đã cấu hình, không thì khóa riêng nhập trong Cài đặt.
+
+def online_source_of(settings) -> str:
+    """Nguồn API online đang chọn: "cloudflare" hoặc "groq".
+
+    Cài đặt cũ chưa có online_source thì suy ra từ cờ use_personal_api.
     """
-    personal = (getattr(settings, "groq_api_key", "") or "").strip()
-    proxy_url = (getattr(settings, "proxy_url", "") or "").strip()
-    # Có địa chỉ máy chủ chung thì dùng máy chủ chung (Workers AI).
-    # Đăng ký khóa cá nhân sẽ xóa địa chỉ này nên không xung đột.
-    if proxy_url:
-        token = (getattr(settings, "proxy_token", "") or "").strip()
-        return token, proxy_url.rstrip("/") + "/v1", True
-    return personal, GROQ_BASE, False
+    source = (getattr(settings, "online_source", "") or "").strip().lower()
+    if source in ONLINE_SOURCES:
+        return source
+    return "groq" if getattr(settings, "use_personal_api", False) else "cloudflare"
+
+
+def online_source_label(settings) -> str:
+    return ONLINE_SOURCE_LABELS[online_source_of(settings)]
+
+
+def resolve_endpoint(settings) -> tuple[str, str, bool]:
+    """Đường gọi theo nguồn đã chọn: (khóa/mã, base_url, máy chủ chung?).
+
+    Nguồn Cloudflare dùng địa chỉ + mã truy cập máy chủ chung (điền sẵn
+    khi cài); nguồn Groq gọi thẳng Groq bằng khóa cá nhân. Chuyển nguồn
+    không xóa thông tin của nguồn còn lại.
+    """
+    if online_source_of(settings) == "groq":
+        personal = (getattr(settings, "groq_api_key", "") or "").strip()
+        return personal, GROQ_BASE, False
+    proxy_url = (getattr(settings, "proxy_url", "") or "").strip() \
+        or DEFAULT_PROXY_URL
+    token = (getattr(settings, "proxy_token", "") or "").strip()
+    return token, proxy_url.rstrip("/") + "/v1", True
 
 
 # ----------------------------------------------------------------------
@@ -209,7 +237,6 @@ def _headers(api_key: str, client_id: str = "",
         "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                        "Chrome/131.0.0.0 Safari/537.36 TroLyBienBanHop/1.0"),
-        "Accept": "application/json",
         "Accept": "application/json",
     }
     if client_id:
@@ -387,45 +414,69 @@ def rewrite_minutes_groq(
     base_url: str = GROQ_BASE,
     client_id: str = "",
 ) -> str:
-    """Viết lại biên bản bằng Groq Free, chia đoạn như bản offline."""
+    """Viết lại biên bản bằng AI online miễn phí (Cloudflare hoặc Groq).
+
+    Cuộc họp ngắn: một lượt viết thẳng phần diễn biến + kết luận theo
+    đúng cấu trúc biên bản. Cuộc họp dài: chắt lọc từng phần thành ghi
+    chú (ý chính, ý kiến theo người, kết luận thật sự nêu) rồi tổng
+    hợp một lượt cuối, thay vì nối các đoạn chép lại với nhau.
+    """
     if not api_key.strip():
         raise OnlineAIError(
-            "Chưa nhập khóa API Groq miễn phí trong Cài đặt "
-            "(tạo tại console.groq.com/keys).")
+            "Chưa có khóa/mã truy cập của nguồn API online đang chọn "
+            "trong Cài đặt.")
     if not meeting.speech_segments:
         raise OnlineAIError("Chưa có nội dung phát biểu để viết biên bản.")
     chunks = chunk_transcript(meeting, max_words=1500)  # online: đoạn lớn, ít yêu cầu
-    rewritten: list[str] = []
-    for index, chunk in enumerate(chunks, 1):
+    total_steps = len(chunks) if len(chunks) == 1 else len(chunks) + 1
+
+    def ask(prompt: str, step: int, message: str) -> str:
         if cancel is not None and cancel.is_set():
             raise RewriteCancelled("Đã hủy viết lại biên bản.")
         if progress is not None:
-            progress(index - 1, len(chunks),
-                     f"Đang viết lại đoạn {index}/{len(chunks)} "
-                     "bằng Groq miễn phí (online)...")
-        prompt = build_chunk_prompt(meeting, chunk, index, len(chunks))
+            progress(step - 1, total_steps, message)
         try:
-            rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
-                                       base_url=base_url,
-                                       client_id=client_id))
+            return chat_groq(prompt, api_key, model, opener=opener,
+                             base_url=base_url, client_id=client_id)
         except OnlineAIError as exc:
             if exc.status != 429 or "trần tự đặt" in str(exc):
                 raise
             # Chạm trần token/phút: chờ một nhịp rồi thử lại một lần.
             if progress is not None:
-                progress(index - 1, len(chunks),
+                progress(step - 1, total_steps,
                          "Chạm hạn mức phút của gói miễn phí, "
                          "chờ 20 giây rồi viết tiếp...")
             for _ in range(20):
                 if cancel is not None and cancel.is_set():
                     raise RewriteCancelled("Đã hủy viết lại biên bản.")
                 time.sleep(1)
-            rewritten.append(chat_groq(prompt, api_key, model, opener=opener,
-                                       base_url=base_url,
-                                       client_id=client_id))
-        if progress is not None:
-            progress(index, len(chunks),
-                     f"Đã viết xong đoạn {index}/{len(chunks)}.")
+            return chat_groq(prompt, api_key, model, opener=opener,
+                             base_url=base_url, client_id=client_id)
+
+    if len(chunks) == 1:
+        output = ask(
+            build_discussion_prompt(meeting, chunks[0]), 1,
+            "Đang viết biên bản bằng AI online miễn phí...")
+    else:
+        notes: list[str] = []
+        for index, chunk in enumerate(chunks, 1):
+            notes.append(ask(
+                build_chunk_prompt(meeting, chunk, index, len(chunks)),
+                index,
+                f"Đang chắt lọc phần {index}/{len(chunks)} "
+                "bằng AI online miễn phí..."))
+            if progress is not None:
+                progress(index, total_steps,
+                         f"Đã chắt lọc xong phần {index}/{len(chunks)}.")
+        output = ask(
+            build_discussion_prompt(
+                meeting, "\n\n".join(notes), is_notes=True),
+            total_steps,
+            "Đang tổng hợp biên bản từ các phần đã chắt lọc...")
+    if progress is not None:
+        progress(total_steps, total_steps, "Đã viết xong biên bản.")
+    discussion, conclusion = split_rewrite_output(output)
     return render_minutes_text(
         meeting, organization=organization, place=place,
-        discussion_override="\n\n".join(rewritten))
+        discussion_override=discussion,
+        conclusion_override=conclusion)
