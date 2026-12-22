@@ -42,6 +42,11 @@ class SettingsRedesignTest(unittest.TestCase):
             # phần chữ sau số thứ tự.
             self.assertIn(title.split(". ", 1)[-1], UI_SOURCE)
         self.assertIn("Kiểm tra kết nối online", UI_SOURCE)
+        # Cỡ giao diện/chữ tự chỉnh ở mục 5, 4 mốc, áp dụng ngay.
+        for label in ("Cỡ giao diện / cỡ chữ", "Nhỏ — 85%",
+                      "Vừa — 100%", "Lớn — 115%", "Rất lớn — 130%",
+                      "Áp dụng ngay khi bấm Lưu"):
+            self.assertIn(label, UI_SOURCE)
         self.assertIn("Tự xuất Word khi kết thúc cuộc họp", UI_SOURCE)
 
     def test_no_setting_lost_in_save(self):

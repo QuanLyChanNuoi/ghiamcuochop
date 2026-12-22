@@ -25,6 +25,16 @@ DESIGN_HEIGHT = 920
 MIN_SCALE = 0.55
 MAX_SCALE = 1.15
 
+# Nguyễn yêu cầu chữ lớn hơn 2 size trên mọi màn hình: mọi cỡ chữ
+# thiết kế trong ui.py cộng thêm hằng số này (qua _font/_tk_font).
+FONT_SIZE_BONUS = 2
+# Người dùng tự chỉnh cỡ giao diện trong Cài đặt (mục 5), nhân vào
+# tỷ lệ tự thích ứng theo màn hình ở trên: 85% nhỏ gọn, 100% mặc
+# định (đã gồm chữ +2 size), 115% lớn, 130% rất lớn cho mắt kém
+# hoặc màn hình 32 inch ngồi xa. Giá trị lưu trong settings.ui_scale.
+UI_SCALE_PRESETS = (0.85, 1.0, 1.15, 1.30)
+DEFAULT_USER_UI_SCALE = 1.0
+
 # Cửa sổ khởi động: mục tiêu 75% x 78% màn hình, căn giữa.
 LAUNCH_WIDTH_FRACTION = 0.75
 LAUNCH_HEIGHT_FRACTION = 0.78
@@ -78,16 +88,18 @@ WORK_AREA_RESERVE_HEIGHT = 80
 # header + thẻ ghi âm + thẻ người nói + phần cố định của thẻ chép
 # lời (đầu khung, chữ tạm, ghi chú, hàng xuất) + thanh trạng thái
 # + đệm. Phần còn lại của cửa sổ dành cho khung chép lời cuộn.
+# Đo từ render thật (1024x600, cỡ Rất lớn 130%): phần cố định
+# chiếm ~426px ở tỷ lệ 0.72, khung chép lời còn 94px nhìn thấy.
 FIXED_HEIGHT_BUDGET = {
-    "header": 76,
-    "record_card": 238,
-    "speaker_card": 84,
-    "transcript_fixed": 168,
-    "footer": 44,
+    "header": 72,
+    "record_card": 212,
+    "speaker_card": 76,
+    "transcript_fixed": 162,
+    "footer": 46,
     "padding": 36,
 }
 # Khung chép lời tối thiểu còn đọc được (px thật, không nhân tỷ lệ).
-TRANSCRIPT_MIN_HEIGHT = 110
+TRANSCRIPT_MIN_HEIGHT = 85  # render 1024x600 cỡ 130% còn 94px
 
 
 @dataclass(frozen=True)
@@ -127,8 +139,43 @@ def scale_cap_for_screen(screen_width: int) -> float:
     return round(math.floor(cap / 0.05 + 1e-9) * 0.05, 2)
 
 
+def clamp_user_ui_scale(value) -> float:
+    """Chuẩn hóa hệ số cỡ giao diện người dùng về một mốc preset.
+
+    Giá trị lạ/thiếu trong settings.json cũ -> 100% mặc định; giá trị
+    gần một mốc thì snap về mốc đó để Cài đặt hiện đúng lựa chọn.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_USER_UI_SCALE
+    return min(UI_SCALE_PRESETS, key=lambda preset: abs(preset - number))
+
+
+def font_design_size(size: int) -> int:
+    """Cỡ chữ thiết kế sau khi cộng +2 size theo yêu cầu của Nguyễn."""
+    return int(size) + FONT_SIZE_BONUS
+
+
+def effective_font_size(size: int, scale: float) -> float:
+    """Cỡ chữ thật (pt) của widget CustomTkinter ở tỷ lệ cho trước."""
+    return font_design_size(size) * float(scale)
+
+
+def tk_font_size(size: int, scale: float) -> int:
+    """Cỡ chữ thật cho widget Tk thuần (hàng chép lời, thống kê).
+
+    Widget Tk không tự nhân tỷ lệ như CustomTkinter nên tự tính:
+    cỡ thiết kế đã +2 size nhân tỷ lệ, làm tròn lên và tối thiểu 9pt
+    để trên màn hình 10-13.3 inch chữ chép lời vẫn lớn hơn bản cũ
+    (12 -> 9pt ở tỷ lệ 0.60, bản cũ bị sàn 8pt chặn).
+    """
+    return max(math.ceil(font_design_size(size) * float(scale)), 9)
+
+
 def compute_ui_scale(window_width: int, window_height: int,
-                     screen_width: int | None = None) -> float:
+                     screen_width: int | None = None,
+                     user_scale: float = DEFAULT_USER_UI_SCALE) -> float:
     """Tỷ lệ giao diện phù hợp với kích thước cửa sổ hiện tại.
 
     screen_width (bề ngang logic của màn hình) chặn trần tỷ lệ theo
@@ -143,7 +190,12 @@ def compute_ui_scale(window_width: int, window_height: int,
     scale = min(MAX_SCALE, max(MIN_SCALE, scale))
     reference = int(screen_width) if screen_width else width
     scale = min(scale, scale_cap_for_screen(reference))
-    return round(max(MIN_SCALE, scale), 2)
+    # Hệ số người dùng nhân sau cùng: chọn 130% trên 13.3 inch thì
+    # tỷ lệ 0.60 -> 0.78 (chữ to rõ), chọn 85% thì thu gọn lại.
+    # Sàn/trần nới theo hệ số để lựa chọn luôn có tác dụng thật.
+    factor = clamp_user_ui_scale(user_scale)
+    return round(min(MAX_SCALE * factor,
+                     max(MIN_SCALE * factor, scale * factor)), 2)
 
 
 def fixed_height_total(scale: float) -> int:
@@ -191,9 +243,11 @@ class ResponsiveMetrics:
 
 
 def responsive_metrics(window_width: int, window_height: int,
-                       screen_width: int | None = None
+                       screen_width: int | None = None,
+                       user_scale: float = DEFAULT_USER_UI_SCALE
                        ) -> ResponsiveMetrics:
-    scale = compute_ui_scale(window_width, window_height, screen_width)
+    scale = compute_ui_scale(window_width, window_height, screen_width,
+                             user_scale)
     compact = is_compact(window_width, scale)
     return ResponsiveMetrics(
         scale=scale,
@@ -205,7 +259,9 @@ def responsive_metrics(window_width: int, window_height: int,
     )
 
 
-def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
+def compute_ui_layout(screen_width: int, screen_height: int,
+                      user_scale: float = DEFAULT_USER_UI_SCALE
+                      ) -> UiLayout:
     """Cửa sổ khởi động căn giữa, thích ứng 10 -> 32 inch.
 
     screen_width/height là kích thước màn hình Tk báo cáo (đã tính
@@ -225,10 +281,14 @@ def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
     height = min(max(height, min(MIN_WINDOW_HEIGHT, work_height)),
                  MAX_WINDOW_HEIGHT, work_height)
 
+    # Cửa sổ giữ nguyên kích thước theo màn hình ở mọi hệ số người
+    # dùng: chỉ chữ/widget bên trong phóng to/thu nhỏ. Cửa sổ lớn
+    # thêm sẽ làm tỷ lệ suy ra từ cửa sổ tăng theo, nhân đôi hệ số
+    # và cắt chân giao diện (render 1920x1080 cỡ 130%).
     x = max((sw - width) // 2, 0)
     y = max((work_height - height) // 2, 0)
     return UiLayout(
-        scale=compute_ui_scale(width, height, sw),
+        scale=compute_ui_scale(width, height, sw, user_scale),
         width=width,
         height=height,
         x=x,

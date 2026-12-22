@@ -64,6 +64,10 @@ class Settings:
     quality: str = "balanced"  # fast | balanced | accurate
     microphone: str = ""  # tên thiết bị, rỗng = mặc định hệ thống
     theme: str = "light"  # light | dark | system
+    # Cỡ giao diện/chữ người dùng tự chọn trong Cài đặt mục 5, nhân
+    # vào tỷ lệ tự thích ứng theo màn hình (10-32 inch): 0.85 Nhỏ,
+    # 1.0 Vừa (mặc định, chữ đã +2 size), 1.15 Lớn, 1.30 Rất lớn.
+    ui_scale: float = 1.0
     template: str = "co_quan_doanh_nghiep"
     organization: str = "CHI CỤC CHĂN NUÔI VÀ THÚ Y TP.HCM"
     place: str = "TP. Hồ Chí Minh"
@@ -133,6 +137,10 @@ class Settings:
     use_personal_api: bool = False
 
     def __post_init__(self) -> None:
+        # Snap về một mốc preset hợp lệ (file cũ chưa có trường này
+        # thì mặc định 1.0; giá trị lạ cũng về mốc gần nhất).
+        from .display import clamp_user_ui_scale
+        self.ui_scale = clamp_user_ui_scale(self.ui_scale)
         self.gemini_api_key = (self.gemini_api_key or "").strip()
         self.ai_enabled = bool(self.gemini_api_key)
         if not (self.gemini_model or "").strip():

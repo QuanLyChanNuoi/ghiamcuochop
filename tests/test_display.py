@@ -6,15 +6,22 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from bienbanhop.display import (
+    FONT_SIZE_BONUS,
+    UI_SCALE_PRESETS,
     WORK_AREA_RESERVE_HEIGHT,
+    clamp_user_ui_scale,
     column_min_widths,
     compute_ui_layout,
     compute_ui_scale,
     content_fits_height,
+    effective_font_size,
     fixed_height_total,
+    font_design_size,
     responsive_metrics,
     scaled_dialog_size,
+    tk_font_size,
 )
+from bienbanhop.settings import Settings
 
 
 class ComputeUiLayoutTest(unittest.TestCase):
@@ -159,6 +166,57 @@ class ComputeUiLayoutTest(unittest.TestCase):
         self.assertEqual(scales, sorted(scales))
         self.assertEqual(scales[0], 0.55)   # 10 inch
         self.assertEqual(scales[-1], 1.15)  # 32 inch 4K
+
+    def test_font_two_sizes_larger_everywhere(self):
+        # Chữ mặc định lớn hơn 2 size ở mọi màn hình: cỡ thiết kế
+        # +2, chữ thật tăng theo tỷ lệ; hàng chép lời Tk thuần có
+        # sàn 9pt nên trên 13.3 inch vẫn to hơn bản cũ (8pt).
+        self.assertEqual(FONT_SIZE_BONUS, 2)
+        self.assertEqual(font_design_size(11), 13)
+        self.assertEqual(font_design_size(12), 14)
+        for (sw, sh), _, scale in self.CASES:
+            with self.subTest(screen=(sw, sh)):
+                self.assertGreater(effective_font_size(11, scale),
+                                   11 * scale)
+        self.assertEqual(tk_font_size(12, 0.60), 9)
+        self.assertGreater(tk_font_size(12, 0.60), 8)
+        self.assertEqual(tk_font_size(12, 1.15), 17)
+
+    def test_user_ui_scale_presets(self):
+        self.assertEqual(UI_SCALE_PRESETS, (0.85, 1.0, 1.15, 1.30))
+        self.assertEqual(Settings().ui_scale, 1.0)
+        self.assertEqual(Settings(ui_scale=1.3).ui_scale, 1.3)
+        self.assertEqual(Settings(ui_scale=0.85).ui_scale, 0.85)
+        # Giá trị lạ/gần mốc snap về mốc hợp lệ gần nhất.
+        self.assertEqual(clamp_user_ui_scale("lớn"), 1.0)
+        self.assertEqual(clamp_user_ui_scale(None), 1.0)
+        self.assertEqual(clamp_user_ui_scale(1.22), 1.15)
+        self.assertEqual(clamp_user_ui_scale(9), 1.30)
+
+    def test_user_ui_scale_multiplies_auto_scale(self):
+        # 13.3 inch: mặc định 0.60, Rất lớn 130% -> 0.78, Nhỏ -> 0.51.
+        self.assertEqual(compute_ui_layout(1366, 768).scale, 0.60)
+        self.assertEqual(compute_ui_layout(1366, 768, 1.30).scale, 0.78)
+        self.assertEqual(compute_ui_layout(1366, 768, 0.85).scale, 0.51)
+        self.assertEqual(compute_ui_scale(1366, 768, 1366, 1.15), 0.69)
+        # Cửa sổ khởi động không đổi kích thước theo hệ số người dùng,
+        # chỉ chữ/widget phóng to/thu nhỏ bên trong.
+        for preset in UI_SCALE_PRESETS:
+            layout = compute_ui_layout(1366, 768, preset)
+            self.assertEqual((layout.width, layout.height), (1284, 667))
+
+    def test_user_ui_scale_extremes_fit_height(self):
+        # Cả hai cực 85%/130% trên màn hình nhỏ: chiều cao cố định +
+        # khung chép lời tối thiểu vẫn vừa cửa sổ, chân không bị che.
+        for (sw, sh), _, _ in self.CASES:
+            for preset in UI_SCALE_PRESETS:
+                with self.subTest(screen=(sw, sh), preset=preset):
+                    layout = compute_ui_layout(sw, sh, preset)
+                    self.assertTrue(content_fits_height(
+                        layout.height, layout.scale))
+                    metrics = responsive_metrics(
+                        layout.width, layout.height, sw, preset)
+                    self.assertLess(metrics.columns_total, layout.width)
 
     def test_dialog_fits_small_screen(self):
         layout = compute_ui_layout(1024, 600)
