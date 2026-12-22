@@ -9,6 +9,7 @@ from bienbanhop.display import (
     column_min_widths,
     compute_ui_layout,
     compute_ui_scale,
+    responsive_metrics,
     scaled_dialog_size,
 )
 
@@ -99,6 +100,24 @@ class ComputeUiLayoutTest(unittest.TestCase):
         self.assertEqual(compute_ui_scale(1024, 600), 0.65)
         # Sàn tỷ lệ cho cửa sổ rất thấp/hẹp.
         self.assertEqual(compute_ui_scale(800, 500), 0.55)
+
+    def test_responsive_metrics_fit_small_screens(self):
+        # 13.3 inch: 1280x720 (150%), 1366x768, 1536x864 (125%).
+        for sw, sh in ((1280, 720), (1366, 768), (1536, 864)):
+            with self.subTest(screen=(sw, sh)):
+                layout = compute_ui_layout(sw, sh)
+                metrics = responsive_metrics(layout.width, layout.height)
+                self.assertTrue(metrics.compact)
+                self.assertEqual(metrics.speaker_columns, 3)
+                # Tổng bề ngang tối thiểu 3 cột + đệm + khe vừa cửa sổ,
+                # còn dư cho cột giữa/phải giãn ra.
+                self.assertLess(metrics.columns_total, layout.width)
+                self.assertGreater(
+                    layout.width - metrics.columns_total, 120)
+                # Cột trái gọn hẹp hơn bản thường ở cùng tỷ lệ.
+                self.assertLess(
+                    metrics.column_mins[0],
+                    column_min_widths(metrics.scale)[0])
 
     def test_dialog_fits_small_screen(self):
         layout = compute_ui_layout(1024, 600)
