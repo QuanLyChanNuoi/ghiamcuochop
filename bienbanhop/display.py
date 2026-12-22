@@ -1,12 +1,17 @@
-"""Tính tỷ lệ giao diện theo kích thước màn hình (laptop 10-15 inch).
+"""Tính kích thước cửa sổ khởi động và tỷ lệ giao diện.
 
-Thiết kế gốc vẽ cho 1520x920. Khi khởi động, cửa sổ mở phóng to tối
-đa (maximized) trên màn hình hiện tại để dùng hết diện tích họp;
-tỷ lệ giao diện suy ra từ kích thước màn hình đó, chặn trên 1.0 để
-màn hình lớn không bị chữ/nút phình quá khổ. Kích thước khi thu nhỏ
-lại (restore down) giữ khoảng 84% bề ngang và 86% bề cao màn hình
-(tối đa 1440x900), căn giữa. Màn hình rất nhỏ vẫn giữ tỷ lệ tối
-thiểu 0.68.
+Thiết kế gốc vẽ cho 1520x920. Khi khởi động, cửa sổ mở ở giữa màn
+hình với kích thước mục tiêu bằng 50% bề ngang và 50% bề cao màn
+hình, không phóng to tối đa. Để bố cục 3 cột vẫn dùng được, cửa sổ
+có kích thước tối thiểu 1024x600; vì vậy trên màn hình nhỏ hơn
+2048x1200, cửa sổ thực tế sẽ lớn hơn 50% mỗi chiều. Nếu màn hình
+nhỏ hơn cả kích thước tối thiểu thì cửa sổ vừa toàn bộ màn hình.
+
+Tỷ lệ giao diện suy ra từ kích thước cửa sổ hiện tại (không phải
+toàn màn hình), làm tròn xuống theo nấc 0.05 và chặn trong
+[0.55, 1.0]. Nhờ vậy cửa sổ khởi động nửa màn hình không bị chữ/nút
+quá khổ, còn khi người dùng tự phóng to tối đa thì giao diện tự
+tăng tỷ lệ trở lại; thu nhỏ lại thì tỷ lệ giảm theo.
 """
 from __future__ import annotations
 
@@ -15,14 +20,21 @@ from dataclasses import dataclass
 
 DESIGN_WIDTH = 1520
 DESIGN_HEIGHT = 920
-MIN_SCALE = 0.68
+MIN_SCALE = 0.55
 MAX_SCALE = 1.0
-# Kích thước cửa sổ khi thu nhỏ lại từ trạng thái phóng to tối đa.
-RESTORE_WIDTH_FRACTION = 0.84
-RESTORE_HEIGHT_FRACTION = 0.86
-RESTORE_MAX_WIDTH = 1440
-RESTORE_MAX_HEIGHT = 900
-# Tổng bề ngang tối thiểu của 3 cột (310 + 560 + 400) cộng đệm hai bên.
+
+# Cửa sổ khởi động: mục tiêu 50% x 50% màn hình, căn giữa.
+LAUNCH_WIDTH_FRACTION = 0.50
+LAUNCH_HEIGHT_FRACTION = 0.50
+# Kích thước tối thiểu để 3 cột còn thao tác được. Trên màn hình
+# 1920x1080, mức tối thiểu này cho cửa sổ 1024x600 (khoảng
+# 53% x 56% màn hình) thay vì đúng 960x540.
+MIN_WINDOW_WIDTH = 1024
+MIN_WINDOW_HEIGHT = 600
+
+# Bề ngang thiết kế tối thiểu của 3 cột: trái, giữa, phải.
+COLUMN_DESIGN_MIN_WIDTHS = (310, 560, 400)
+# Tổng bề ngang tối thiểu của 3 cột cộng đệm hai bên ở tỷ lệ 1.0.
 CONTENT_MIN_WIDTH = 1300
 CONTENT_MIN_HEIGHT = 700
 
@@ -30,53 +42,71 @@ CONTENT_MIN_HEIGHT = 700
 @dataclass(frozen=True)
 class UiLayout:
     scale: float
-    # width/height/x/y: kích thước restore (khi bỏ phóng to tối đa).
+    # width/height/x/y: cửa sổ khởi động, đồng thời là kích thước
+    # khi thu nhỏ lại (restore down) sau khi phóng to thủ công.
     width: int
     height: int
     x: int
     y: int
     min_width: int
     min_height: int
-    # Mở app ở trạng thái phóng to tối đa trên màn hình hiện tại.
-    maximized: bool = True
+    # Không mở phóng to tối đa; người dùng tự phóng to khi cần.
+    maximized: bool = False
 
     @property
     def geometry(self) -> str:
         return f"{self.width}x{self.height}+{self.x}+{self.y}"
 
 
+def compute_ui_scale(window_width: int, window_height: int) -> float:
+    """Tỷ lệ giao diện phù hợp với kích thước cửa sổ hiện tại."""
+    width = max(int(window_width), 1)
+    height = max(int(window_height), 1)
+    raw = min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT)
+    scale = math.floor(raw / 0.05) * 0.05
+    return round(min(MAX_SCALE, max(MIN_SCALE, scale)), 2)
+
+
+def column_min_widths(scale: float) -> tuple[int, int, int]:
+    """Bề ngang tối thiểu của 3 cột sau khi thu theo tỷ lệ giao diện.
+
+    Tk grid ``minsize`` tính bằng pixel thật và không tự nhân với
+    tỷ lệ của CustomTkinter, nên phải tự co các mốc này; nếu không,
+    cửa sổ nửa màn hình sẽ bị 3 cột ép tràn/cắt nội dung.
+    """
+    return tuple(
+        max(int(round(width * scale)), 1)
+        for width in COLUMN_DESIGN_MIN_WIDTHS
+    )  # type: ignore[return-value]
+
+
 def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
-    """Trả về tỷ lệ giao diện và kích thước restore cho màn hình cho trước.
+    """Trả về cửa sổ khởi động nửa màn hình, căn giữa.
 
     screen_width/height là kích thước màn hình mà Tk báo cáo (đã tính
-    phóng đại của Windows; trên máy nhiều màn hình đây là màn hình
-    chính, cửa sổ không kéo dài qua màn hình kia). Cửa sổ mở phóng
-    to tối đa; tỷ lệ giao diện tính từ kích thước màn hình so với
-    thiết kế gốc 1520x920, làm tròn xuống theo nấc 0.05 để luôn còn
-    dư chỗ, chặn trong [0.68, 1.0]. Kích thước restore lấy 84%x86%
-    màn hình, chặn trên 1440x900, căn giữa.
+    phóng đại của Windows). Kích thước mục tiêu là 50% mỗi chiều,
+    nhưng không nhỏ hơn 1024x600 và không vượt quá màn hình.
     """
     sw = max(int(screen_width), 640)
     sh = max(int(screen_height), 480)
 
-    raw = min(sw / DESIGN_WIDTH, sh / DESIGN_HEIGHT)
-    scale = math.floor(raw / 0.05) * 0.05
-    scale = round(min(MAX_SCALE, max(MIN_SCALE, scale)), 2)
-
-    width = min(int(sw * RESTORE_WIDTH_FRACTION), RESTORE_MAX_WIDTH)
-    height = min(int(sh * RESTORE_HEIGHT_FRACTION), RESTORE_MAX_HEIGHT)
-
-    min_width = min(int(CONTENT_MIN_WIDTH * scale), sw)
-    min_height = min(int(CONTENT_MIN_HEIGHT * scale), sh)
-    # Màn hình rất nhỏ: nới kích thước restore vừa đủ chứa nội dung
-    # tối thiểu, nhưng không bao giờ vượt quá màn hình.
-    width = min(max(width, min_width), sw)
-    height = min(max(height, min_height), sh)
+    min_width = min(MIN_WINDOW_WIDTH, sw)
+    min_height = min(MIN_WINDOW_HEIGHT, sh)
+    width = min(max(int(sw * LAUNCH_WIDTH_FRACTION), min_width), sw)
+    height = min(max(int(sh * LAUNCH_HEIGHT_FRACTION), min_height), sh)
 
     x = max((sw - width) // 2, 0)
     y = max((sh - height) // 2, 0)
-    return UiLayout(scale, width, height, x, y, min_width, min_height,
-                    maximized=True)
+    return UiLayout(
+        scale=compute_ui_scale(width, height),
+        width=width,
+        height=height,
+        x=x,
+        y=y,
+        min_width=min_width,
+        min_height=min_height,
+        maximized=False,
+    )
 
 
 def scaled_dialog_size(

@@ -12,7 +12,6 @@ import copy
 import os
 import queue
 import shutil
-import sys
 import threading
 import time
 import tkinter as tk
@@ -34,7 +33,12 @@ from .audio import (
     normalize_to_wav,
 )
 from .diarization import OnlineDiarizer
-from .display import compute_ui_layout, scaled_dialog_size
+from .display import (
+    column_min_widths,
+    compute_ui_layout,
+    compute_ui_scale,
+    scaled_dialog_size,
+)
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
 from .settings import (
@@ -100,20 +104,22 @@ class MeetingApp:
         ctk.set_default_color_theme("blue")
         self.root.title(APP_NAME)
         self._set_window_icon()
-        # Co giãn theo màn hình: laptop 10-15 inch (kể cả khi Windows
-        # phóng 125-150%) thu nhỏ giao diện để vừa màn hình, màn hình
-        # lớn giữ nguyên tỷ lệ 1.0. Phải đặt tỷ lệ trước khi dựng widget.
-        # Mở app phóng to tối đa (toàn màn hình làm việc); geometry đặt
-        # trước là kích thước khi thu nhỏ lại (restore down).
+        # Mở app ở giữa màn hình với cửa sổ mục tiêu 50% x 50% màn
+        # hình (tối thiểu 1024x600 để 3 cột còn dùng được), không
+        # phóng to tối đa. Tỷ lệ giao diện suy ra từ kích thước cửa
+        # sổ và phải đặt trước khi dựng widget; khi người dùng tự
+        # phóng to/thu nhỏ cửa sổ, _on_root_configure sẽ chỉnh lại
+        # tỷ lệ theo kích thước mới.
         self.screen_width = self.root.winfo_screenwidth()
         self.screen_height = self.root.winfo_screenheight()
         layout = compute_ui_layout(self.screen_width, self.screen_height)
         self.ui_scale = layout.scale
+        self._main_frame = None
+        self._resize_after = None
+        self._pending_window_size = (layout.width, layout.height)
         ctk.set_widget_scaling(self.ui_scale)
         self.root.geometry(layout.geometry)
         self.root.minsize(layout.min_width, layout.min_height)
-        if layout.maximized:
-            self._maximize_window()
 
         self.store = MeetingStore()
         self.models = ModelManager()
@@ -182,6 +188,7 @@ class MeetingApp:
         self._speaker_buttons: dict[str, ctk.CTkButton] = {}
 
         self._build_layout()
+        self.root.bind("<Configure>", self._on_root_configure)
         self._load_initial_meeting()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._bind_shortcuts()
@@ -189,26 +196,42 @@ class MeetingApp:
         if self.settings.auto_check_update:
             self.root.after(1800, lambda: self.check_updates(manual=False))
 
-    def _maximize_window(self) -> None:
-        """Phóng to tối đa cửa sổ trên màn hình hiện tại khi khởi động.
+    def _apply_column_min_widths(self) -> None:
+        """Co bề ngang tối thiểu của 3 cột theo tỷ lệ giao diện."""
+        if self._main_frame is None:
+            return
+        for column, min_width in enumerate(
+                column_min_widths(self.ui_scale)):
+            self._main_frame.grid_columnconfigure(
+                column, minsize=min_width)
 
-        Windows: state('zoomed') lấp đầy vùng làm việc của màn hình
-        chứa cửa sổ (không che thanh tác vụ, không kéo dài qua màn
-        hình thứ hai); kích thước geometry đã đặt trước đó là kích
-        thước khi thu nhỏ lại. Hệ khác thử thuộc tính -zoomed, không
-        được thì đặt geometry bằng kích thước màn hình.
+    def _on_root_configure(self, event) -> None:
+        """Ghi nhận cửa sổ đổi kích thước, chỉnh tỷ lệ sau khi dừng kéo.
+
+        Chỉ xử lý sự kiện của cửa sổ gốc. Việc chỉnh tỷ lệ được trì
+        hoãn ngắn để kéo cửa sổ/phóng to tối đa không làm giao diện
+        co giãn liên tục theo từng pixel.
         """
-        try:
-            if sys.platform.startswith("win"):
-                self.root.state("zoomed")
-                return
-            self.root.attributes("-zoomed", True)
-        except tk.TclError:
-            try:
-                self.root.geometry(
-                    f"{self.screen_width}x{self.screen_height}+0+0")
-            except tk.TclError:
-                pass
+        if event.widget is not self.root:
+            return
+        if event.width <= 1 or event.height <= 1:
+            return
+        self._pending_window_size = (event.width, event.height)
+        if self._resize_after is not None:
+            self.root.after_cancel(self._resize_after)
+        self._resize_after = self.root.after(
+            160, self._apply_responsive_scale)
+
+    def _apply_responsive_scale(self) -> None:
+        """Đặt lại tỷ lệ giao diện theo kích thước cửa sổ hiện tại."""
+        self._resize_after = None
+        width, height = self._pending_window_size
+        scale = compute_ui_scale(width, height)
+        if scale == self.ui_scale:
+            return
+        self.ui_scale = scale
+        ctk.set_widget_scaling(scale)
+        self._apply_column_min_widths()
 
     def _set_window_icon(self) -> None:
         """Gắn icon VIP Pro cho cửa sổ và thanh tác vụ."""
@@ -249,11 +272,12 @@ class MeetingApp:
         self._build_header()
 
         main = ctk.CTkFrame(self.root, fg_color="transparent")
+        self._main_frame = main
         main.grid(row=1, column=0, sticky="nsew", padx=14, pady=(4, 8))
         main.grid_rowconfigure(0, weight=1)
-        main.grid_columnconfigure(0, minsize=310)
-        main.grid_columnconfigure(1, weight=3, minsize=560)
-        main.grid_columnconfigure(2, weight=2, minsize=400)
+        main.grid_columnconfigure(1, weight=3)
+        main.grid_columnconfigure(2, weight=2)
+        self._apply_column_min_widths()
 
         self._build_left(main)
         self._build_center(main)
