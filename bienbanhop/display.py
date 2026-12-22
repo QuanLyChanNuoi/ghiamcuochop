@@ -1,20 +1,19 @@
 """Tính kích thước cửa sổ khởi động và tỷ lệ giao diện.
 
-Thiết kế gốc vẽ cho 1520x920. Khi khởi động, cửa sổ mở ở giữa màn
-hình với kích thước mục tiêu bằng 75% bề ngang và 78% bề cao màn
-hình, không phóng to tối đa. Để bố cục 3 cột vẫn dùng được, cửa sổ
-có kích thước tối thiểu 1024x600; vì vậy trên màn hình nhỏ,
-cửa sổ thực tế có thể lớn hơn tỷ lệ mục tiêu mỗi chiều. Nếu màn hình
-nhỏ hơn cả kích thước tối thiểu thì cửa sổ vừa toàn bộ màn hình.
+Nguyễn dùng màn hình từ 10 inch đến 32 inch, nên bố cục không dựa
+vào inch vật lý (Tk chỉ thấy độ phân giải logic sau phóng đại của
+Windows) mà dùng các đường cong liên tục theo độ phân giải logic:
 
-Tỷ lệ giao diện suy ra từ kích thước cửa sổ hiện tại (không phải
-toàn màn hình), làm tròn xuống theo nấc 0.05 và chặn trong
-[0.55, 1.0]. Riêng màn hình nhỏ 13.3 inch (logic <=1600px, kể cả
-1920x1080 phóng 125/150%) tỷ lệ bị chặn trần 0.60-0.65: ở 0.75-0.85
-như trước, tổng chiều cao cố định vượt vùng làm việc, chân giao diện
-(hàng nút xuất + thanh trạng thái) bị thanh tác vụ che mất. Cửa sổ
-khởi động trên màn hình nhỏ cũng trừ sẵn thanh tác vụ + thanh tiêu đề
-Windows khỏi chiều cao khả dụng trước khi tính kích thước.
+- Bề ngang cửa sổ: gần kín vùng làm việc ở màn hình nhỏ
+  (1024-1600px logic, gồm 10 inch và 13.3 inch phóng 125/150%),
+  giảm dần về 75% ở Full HD trở lên, chặn tối đa 2400px trên 4K.
+- Chiều cao cửa sổ: tính trên vùng làm việc đã trừ thanh tác vụ +
+  thanh tiêu đề Windows ở MỌI cỡ màn hình, nên chân giao diện
+  (ô ghi chú, hàng nút xuất, thanh trạng thái) không bị che.
+- Tỷ lệ giao diện: suy ra từ cửa sổ, chặn trần theo đường cong
+  0.55 (1024px) -> 0.60 (1280-1400px) -> 0.65 (1536px) ->
+  0.90-0.95 (Full HD) -> 1.10 (2K) -> 1.15 (4K), để chữ đọc
+  được trên màn hình 32 inch mà không phình quá khổ trên 10 inch.
 """
 from __future__ import annotations
 
@@ -24,7 +23,7 @@ from dataclasses import dataclass
 DESIGN_WIDTH = 1520
 DESIGN_HEIGHT = 920
 MIN_SCALE = 0.55
-MAX_SCALE = 1.0
+MAX_SCALE = 1.15
 
 # Cửa sổ khởi động: mục tiêu 75% x 78% màn hình, căn giữa.
 LAUNCH_WIDTH_FRACTION = 0.75
@@ -43,12 +42,32 @@ COMPACT_COLUMN_DESIGN_MIN_WIDTHS = (235, 430, 305)
 CONTENT_MIN_WIDTH = 1300
 CONTENT_MIN_HEIGHT = 700
 
-# Màn hình nhỏ 13.3 inch: trần tỷ lệ giao diện theo bề ngang logic.
-# 1366x768 -> 0.60, 1536x864 (Full HD phóng 125%) -> 0.65.
+# Trần tỷ lệ giao diện theo bề ngang logic của màn hình, nội suy
+# tuyến tính giữa các mốc (đường cong liên tục 10 -> 32 inch).
+SCALE_CAP_ANCHORS = (
+    (1024, 0.55),   # 10 inch 1024x600
+    (1280, 0.60),   # 10 inch 1280x800 / 13.3 inch phóng 150%
+    (1400, 0.60),   # 13.3 inch 1366x768
+    (1536, 0.65),   # Full HD phóng 125%
+    (1920, 0.95),   # 15.6-24 inch Full HD
+    (2560, 1.10),   # 24-32 inch 2K
+    (3840, 1.15),   # 32 inch 4K
+)
 SMALL_SCREEN_MAX_WIDTH = 1600
-SMALL_SCALE_CAP = 0.65
-SMALLER_SCALE_CAP = 0.60
-SMALLER_SCREEN_MAX_WIDTH = 1400
+# Tỷ lệ bề ngang cửa sổ / màn hình theo bề ngang logic.
+WIDTH_FRACTION_ANCHORS = (
+    (1024, 1.00), (1280, 0.94), (1600, 0.94),
+    (1920, 0.75), (3840, 0.75),
+)
+# Tỷ lệ chiều cao cửa sổ / vùng làm việc theo chiều cao logic.
+# 1080 -> 842px và 1440 -> 1123px, đúng 78% toàn màn hình như cũ.
+HEIGHT_FRACTION_ANCHORS = (
+    (600, 0.97), (900, 0.97), (1080, 0.842),
+    (1440, 0.826), (2160, 0.826),
+)
+# Cửa sổ không phình vô hạn trên 4K: chặn 2400x1350, căn giữa.
+MAX_WINDOW_WIDTH = 2400
+MAX_WINDOW_HEIGHT = 1350
 # Chiều cao phải trừ khỏi màn hình nhỏ trước khi đặt cửa sổ:
 # thanh tác vụ Windows (~48px) + thanh tiêu đề cửa sổ (~32px).
 # Tk geometry là vùng client, không gồm thanh tiêu đề; không trừ
@@ -90,25 +109,40 @@ class UiLayout:
         return f"{self.width}x{self.height}+{self.x}+{self.y}"
 
 
+def _interpolate(anchors, value: float) -> float:
+    """Nội suy tuyến tính giữa các mốc (x, y), chặn hai đầu."""
+    if value <= anchors[0][0]:
+        return anchors[0][1]
+    if value >= anchors[-1][0]:
+        return anchors[-1][1]
+    for (x0, y0), (x1, y1) in zip(anchors, anchors[1:]):
+        if x0 <= value <= x1:
+            return y0 + (y1 - y0) * (value - x0) / (x1 - x0)
+    return anchors[-1][1]  # không tới được
+
+
+def scale_cap_for_screen(screen_width: int) -> float:
+    """Trần tỷ lệ giao diện theo bề ngang logic, làm tròn xuống 0.05."""
+    cap = _interpolate(SCALE_CAP_ANCHORS, max(int(screen_width), 1))
+    return round(math.floor(cap / 0.05 + 1e-9) * 0.05, 2)
+
+
 def compute_ui_scale(window_width: int, window_height: int,
                      screen_width: int | None = None) -> float:
     """Tỷ lệ giao diện phù hợp với kích thước cửa sổ hiện tại.
 
-    screen_width (bề ngang logic của màn hình) dùng để chặn trần
-    tỷ lệ trên màn hình 13.3 inch: cửa sổ gần kín màn hình nhỏ mà
-    tỷ lệ 0.75-0.85 thì giao diện vẫn quá to, chân bị che. Không
-    truyền screen_width thì suy từ bề ngang cửa sổ.
+    screen_width (bề ngang logic của màn hình) chặn trần tỷ lệ theo
+    đường cong liên tục: màn hình nhỏ cửa sổ gần kín mà tỷ lệ cao
+    thì chân giao diện bị che; màn hình 2K/4K tỷ lệ lên 1.10-1.15
+    cho chữ đọc được. Không truyền thì suy từ bề ngang cửa sổ.
     """
     width = max(int(window_width), 1)
     height = max(int(window_height), 1)
     raw = min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT)
-    scale = math.floor(raw / 0.05) * 0.05
+    scale = math.floor(raw / 0.05 + 1e-9) * 0.05
     scale = min(MAX_SCALE, max(MIN_SCALE, scale))
     reference = int(screen_width) if screen_width else width
-    if reference <= SMALLER_SCREEN_MAX_WIDTH:
-        scale = min(scale, SMALLER_SCALE_CAP)
-    elif reference <= SMALL_SCREEN_MAX_WIDTH:
-        scale = min(scale, SMALL_SCALE_CAP)
+    scale = min(scale, scale_cap_for_screen(reference))
     return round(max(MIN_SCALE, scale), 2)
 
 
@@ -172,56 +206,35 @@ def responsive_metrics(window_width: int, window_height: int,
 
 
 def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
-    """Trả về cửa sổ khởi động 75% x 78% màn hình, căn giữa.
+    """Cửa sổ khởi động căn giữa, thích ứng 10 -> 32 inch.
 
-    screen_width/height là kích thước màn hình mà Tk báo cáo (đã tính
-    phóng đại của Windows). Kích thước mục tiêu là 75% bề ngang, 78% bề cao,
-    nhưng không nhỏ hơn 1024x600 và không vượt quá màn hình.
+    screen_width/height là kích thước màn hình Tk báo cáo (đã tính
+    phóng đại Windows). Bề ngang/chiều cao lấy theo đường cong liên
+    tục, chiều cao luôn tính trên vùng làm việc đã trừ thanh tác vụ
+    + thanh tiêu đề, và chặn tối đa 2400x1350 trên màn hình 4K.
     """
     sw = max(int(screen_width), 640)
     sh = max(int(screen_height), 480)
+    work_height = max(sh - WORK_AREA_RESERVE_HEIGHT, 400)
 
-    # Màn hình 13.3 inch (1366x768, hoặc 1920x1080 phóng 125/150%
-    # thành 1536x864 / 1280x720 logic): cửa sổ 75% làm 3 cột bị
-    # ép cắt chữ nên mở rộng gần kín bề ngang (94%). Chiều cao tính
-    # trên vùng làm việc đã trừ thanh tác vụ + thanh tiêu đề, và
-    # chừa thêm một khoảng đệm đáy: trước đây lấy 92% toàn màn
-    # hình nên đáy cửa sổ (hàng xuất file, thanh trạng thái) trượt
-    # xuống dưới thanh tác vụ, bị che mất. Màn hình lớn vẫn
-    # 75% x 78% như đã chọn.
-    if sw <= SMALL_SCREEN_MAX_WIDTH:
-        work_height = max(sh - WORK_AREA_RESERVE_HEIGHT, 480)
-        width = min(max(int(sw * 0.94), min(MIN_WINDOW_WIDTH, sw)), sw)
-        height = min(int(work_height * 0.97), work_height)
-        x = max((sw - width) // 2, 0)
-        y = max((work_height - height) // 2, 0)
-        return UiLayout(
-            scale=compute_ui_scale(width, height, sw),
-            width=width,
-            height=height,
-            x=x,
-            y=y,
-            min_width=min(MIN_WINDOW_WIDTH, sw),
-            min_height=min(MIN_WINDOW_HEIGHT, height),
-            maximized=False,
-        )
-    width_fraction = LAUNCH_WIDTH_FRACTION
-    height_fraction = LAUNCH_HEIGHT_FRACTION
-    min_width = min(MIN_WINDOW_WIDTH, sw)
-    min_height = min(MIN_WINDOW_HEIGHT, sh)
-    width = min(max(int(sw * width_fraction), min_width), sw)
-    height = min(max(int(sh * height_fraction), min_height), sh)
+    width = int(sw * _interpolate(WIDTH_FRACTION_ANCHORS, sw))
+    width = min(max(width, min(MIN_WINDOW_WIDTH, sw)),
+                MAX_WINDOW_WIDTH, sw)
+    height = int(work_height
+                 * _interpolate(HEIGHT_FRACTION_ANCHORS, sh))
+    height = min(max(height, min(MIN_WINDOW_HEIGHT, work_height)),
+                 MAX_WINDOW_HEIGHT, work_height)
 
     x = max((sw - width) // 2, 0)
-    y = max((sh - height) // 2, 0)
+    y = max((work_height - height) // 2, 0)
     return UiLayout(
         scale=compute_ui_scale(width, height, sw),
         width=width,
         height=height,
         x=x,
         y=y,
-        min_width=min_width,
-        min_height=min_height,
+        min_width=min(MIN_WINDOW_WIDTH, width),
+        min_height=min(MIN_WINDOW_HEIGHT, height),
         maximized=False,
     )
 
@@ -239,6 +252,7 @@ def scaled_dialog_size(
     # Không nhân bề ngang với tỷ lệ: chữ đã co theo tỷ lệ, hộp thoại
     # giữ bề ngang thiết kế (chặn theo màn hình) để các dòng
     # wraplength cố định trong hộp thoại không tràn ra ngoài.
-    width = min(int(design_width), int(screen_width * 0.94))
-    height = min(int(design_height), int(screen_height * 0.92))
+    grow = max(1.0, min(scale, MAX_SCALE))
+    width = min(int(design_width * grow), int(screen_width * 0.94))
+    height = min(int(design_height * grow), int(screen_height * 0.92))
     return max(width, 320), max(height, 200)

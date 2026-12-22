@@ -1,4 +1,4 @@
-"""Kiểm thử cửa sổ khởi động 75% x 78% màn hình và co giãn giao diện."""
+"""Kiểm thử bố cục thích ứng màn hình 10 -> 32 inch."""
 import os
 import sys
 import unittest
@@ -25,14 +25,14 @@ class ComputeUiLayoutTest(unittest.TestCase):
     # trừ thanh tác vụ + thanh tiêu đề (80px), tỷ lệ chặn 0.60-0.65
     # để chân giao diện không bị che và giao diện không quá to.
     CASES = [
-        ((1024, 600), (1024, 504), 0.55),
-        ((1093, 614), (1027, 517), 0.55),   # 1366x768 phóng 125%
-        ((1280, 720), (1203, 620), 0.60),   # 1920x1080 phóng 150%
+        ((1024, 600), (1024, 520), 0.55),   # 10 inch
+        ((1280, 800), (1203, 698), 0.60),   # 10 inch
+        ((1280, 720), (1203, 620), 0.60),   # 13.3 inch phóng 150%
         ((1366, 768), (1284, 667), 0.60),   # laptop 13.3 inch HD
-        ((1536, 864), (1443, 760), 0.65),   # 1920x1080 phóng 125%
-        ((1920, 1080), (1440, 842), 0.90),  # Full HD
-        ((2560, 1440), (1920, 1123), 1.0),  # đúng 75% x 78%
-        ((3840, 2160), (2880, 1684), 1.0),  # đúng 75% x 78%
+        ((1536, 864), (1443, 760), 0.65),   # Full HD phóng 125%
+        ((1920, 1080), (1440, 842), 0.90),  # 15.6-24 inch Full HD
+        ((2560, 1440), (1920, 1123), 1.10),  # 24-32 inch 2K
+        ((3840, 2160), (2400, 1350), 1.15),  # 32 inch 4K, chặn cửa sổ
     ]
 
     def test_launch_window_size_and_scale(self):
@@ -51,13 +51,14 @@ class ComputeUiLayoutTest(unittest.TestCase):
                 # Căn giữa bề ngang (lệch tối đa 1px do làm tròn).
                 self.assertLessEqual(
                     abs(2 * layout.x + layout.width - sw), 1)
-                if sw > 1600:
-                    self.assertLessEqual(
-                        abs(2 * layout.y + layout.height - sh), 1)
+                # Căn giữa trong vùng làm việc (trừ thanh tác vụ +
+                # thanh tiêu đề), đáy không trượt xuống dưới.
+                work = sh - WORK_AREA_RESERVE_HEIGHT
+                self.assertLessEqual(
+                    abs(2 * layout.y + layout.height - work), 1)
 
     def test_target_fraction_when_above_minimum(self):
-        for sw, sh in ((1920, 1080),
-                       (2560, 1440), (3840, 2160)):
+        for sw, sh in ((1920, 1080), (2560, 1440)):
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
                 self.assertEqual(layout.width, int(sw * 0.75))
@@ -100,22 +101,22 @@ class ComputeUiLayoutTest(unittest.TestCase):
     def test_scale_follows_window_when_maximized_manually(self):
         # Phóng to thủ công: tỷ lệ tăng theo cửa sổ; thu về kích
         # thước khởi động: tỷ lệ giảm lại.
-        self.assertEqual(compute_ui_scale(1920, 1080), 1.0)
+        self.assertEqual(compute_ui_scale(1920, 1080), 0.95)
         # Phóng to tối đa trên màn hình 13.3 inch: tỷ lệ vẫn bị chặn
         # trần theo màn hình, giao diện không phình trở lại.
         self.assertEqual(compute_ui_scale(1366, 768, 1366), 0.60)
         self.assertEqual(compute_ui_scale(1536, 864, 1536), 0.65)
         self.assertEqual(compute_ui_scale(1280, 720, 1280), 0.60)
-        self.assertEqual(compute_ui_scale(1024, 600, 1024), 0.60)
+        self.assertEqual(compute_ui_scale(1024, 600, 1024), 0.55)
         # Sàn tỷ lệ cho cửa sổ rất thấp/hẹp.
         self.assertEqual(compute_ui_scale(800, 500), 0.55)
 
     def test_responsive_metrics_fit_small_screens(self):
-        # 13.3 inch: 1280x720 (150%), 1366x768, 1536x864 (125%).
-        for sw, sh in ((1280, 720), (1366, 768), (1536, 864)):
+        # 10-13.3 inch: mọi cỡ logic <=1536px đều ở chế độ gọn.
+        for (sw, sh), _, _ in self.CASES[:5]:
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
-                metrics = responsive_metrics(layout.width, layout.height)
+                metrics = responsive_metrics(layout.width, layout.height, sw)
                 self.assertTrue(metrics.compact)
                 self.assertEqual(metrics.speaker_columns, 3)
                 # Tổng bề ngang tối thiểu 3 cột + đệm + khe vừa cửa sổ,
@@ -131,7 +132,7 @@ class ComputeUiLayoutTest(unittest.TestCase):
     def test_bottom_fits_work_area_small_screens(self):
         # Đáy cửa sổ + thanh tiêu đề (~32px) phải nằm trên thanh tác
         # vụ (~48px): chân giao diện không bị che như v1.0.81.
-        for sw, sh in ((1280, 720), (1366, 768), (1536, 864)):
+        for (sw, sh), _, _ in self.CASES:
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
                 self.assertLessEqual(
@@ -144,13 +145,20 @@ class ComputeUiLayoutTest(unittest.TestCase):
         # Tổng chiều cao cố định (header, thẻ ghi, người nói, phần
         # cố định thẻ chép lời, chân) + khung chép lời tối thiểu
         # phải vừa chiều cao cửa sổ ở mọi cỡ màn hình nhỏ.
-        for sw, sh in ((1280, 720), (1366, 768), (1536, 864)):
+        for (sw, sh), _, _ in self.CASES:
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
                 self.assertTrue(
                     content_fits_height(layout.height, layout.scale))
                 self.assertLess(
                     fixed_height_total(layout.scale), layout.height)
+
+    def test_scale_curve_monotonic_across_sizes(self):
+        scales = [compute_ui_layout(sw, sh).scale
+                  for (sw, sh), _, _ in self.CASES]
+        self.assertEqual(scales, sorted(scales))
+        self.assertEqual(scales[0], 0.55)   # 10 inch
+        self.assertEqual(scales[-1], 1.15)  # 32 inch 4K
 
     def test_dialog_fits_small_screen(self):
         layout = compute_ui_layout(1024, 600)

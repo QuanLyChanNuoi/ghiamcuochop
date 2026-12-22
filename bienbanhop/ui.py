@@ -589,9 +589,11 @@ class MeetingApp:
         self.secretary_entry = self._form_entry(
             info, 10, "Họ tên người ghi biên bản")
 
-        ctk.CTkLabel(info, text="Thành phần tham dự (thêm từng người/đơn vị)",
-                     font=_font(12, bold=True)).grid(
-            row=11, column=0, sticky="w", pady=(6, 4))
+        _part_label = ctk.CTkLabel(
+            info, text="Thành phần tham dự",
+            font=_font(12, bold=True), anchor="w", justify="left")
+        _part_label.grid(row=11, column=0, sticky="ew", pady=(6, 4))
+        self._bind_wrap(info, _part_label, pad=16)
         add_row = ctk.CTkFrame(info, fg_color="transparent")
         add_row.grid(row=12, column=0, sticky="ew")
         add_row.grid_columnconfigure(0, weight=1)
@@ -605,9 +607,11 @@ class MeetingApp:
         self.participants_frame = ctk.CTkFrame(info, fg_color="transparent")
         self.participants_frame.grid(row=13, column=0, sticky="ew", pady=(6, 0))
 
-        ctk.CTkLabel(info, text="Chương trình / nội dung họp (thêm từng mục)",
-                     font=_font(12, bold=True)).grid(
-            row=14, column=0, sticky="w", pady=(8, 4))
+        _agenda_label = ctk.CTkLabel(
+            info, text="Chương trình / nội dung họp",
+            font=_font(12, bold=True), anchor="w", justify="left")
+        _agenda_label.grid(row=14, column=0, sticky="ew", pady=(8, 4))
+        self._bind_wrap(info, _agenda_label, pad=16)
         agenda_row = ctk.CTkFrame(info, fg_color="transparent")
         agenda_row.grid(row=15, column=0, sticky="ew")
         agenda_row.grid_columnconfigure(0, weight=1)
@@ -2133,7 +2137,7 @@ class MeetingApp:
         except Exception:
             width = 0
         if width > 200:
-            wrap = max(width - (170 if self.compact else 220), 140)
+            wrap = max(width - (200 if self.compact else 330), 140)
         else:
             wrap = 260 if self.compact else 340
         self._frozen_wrap_width = wrap
