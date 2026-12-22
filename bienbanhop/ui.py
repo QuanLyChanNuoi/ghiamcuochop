@@ -1557,9 +1557,9 @@ class MeetingApp:
 
     def _auto_ai_online_ready(self) -> bool:
         if self._rewrite_via_gemini():
-            return bool(self.settings.gemini_api_key
-                        and (self.settings.ai_enabled
-                             or self.settings.online_enabled))
+            # Có khóa Gemini dùng chung là sẵn sàng viết lại; việc chọn
+            # Gemini/nguồn streaming ở trên là lựa chọn của người dùng.
+            return bool(self.settings.gemini_api_key.strip())
         key, _base, _proxy = online_ai.resolve_endpoint(self.settings)
         return bool(self.settings.online_enabled and key)
 
@@ -1877,12 +1877,11 @@ class MeetingApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _rewrite_with_gemini(self) -> None:
-        if not self.settings.gemini_api_key or not (
-                self.settings.ai_enabled or self.settings.online_enabled):
+        if not self.settings.gemini_api_key.strip():
             messagebox.showinfo(
-                "Chưa bật Gemini",
-                "Bạn đang chọn Gemini nhưng chưa bật hoặc chưa nhập khóa "
-                "API. Vào Cài đặt để nhập khóa, hoặc chuyển sang AI "
+                "Chưa có khóa Gemini",
+                "Bạn đang chọn Gemini nhưng chưa nhập khóa API dùng "
+                "chung. Vào Cài đặt để nhập khóa, hoặc chuyển sang AI "
                 "online miễn phí (Cloudflare/Groq).")
             self.open_settings()
             return
@@ -2252,7 +2251,7 @@ class MeetingApp:
                  "rồi dán vào ô dưới. App sẽ lưu khóa riêng trên máy "
                  "này (mã hóa) và chuyển nguồn API sang Groq (khóa cá "
                  "nhân). Địa chỉ + mã máy chủ chung Cloudflare vẫn được "
-                 "giữ nguyên, bạn chuyển qua lại hai nguồn trong Cài "
+                 "giữ nguyên, bạn chuyển qua lại các nguồn trong Cài "
                  "đặt bất cứ lúc nào.\n\n"
                  "Các bước:\n"
                  "1. Bấm nút mở trang tạo khóa, đăng nhập Groq.\n"
@@ -2367,10 +2366,10 @@ class MeetingApp:
             body,
             text="Chép lời và viết lại đều do AI online miễn phí làm khi "
                  "có Wi-Fi, máy cơ quan yếu không phải chạy AI cục bộ. "
-                 "Có hai nguồn miễn phí để chuyển qua lại ở dòng \"Nguồn "
+                 "Có ba nguồn miễn phí để chuyển qua lại ở dòng \"Nguồn "
                  "API online\" bên dưới: Cloudflare Workers AI (máy chủ "
-                 "chung của nhóm, chỉ phục vụ một máy tại một thời điểm) "
-                 "và Groq (khóa cá nhân của bạn). Mất mạng thì biên bản "
+                 "chung của nhóm), Groq (khóa cá nhân) và Gemini "
+                 "Transcribe Live (streaming thật). Mất mạng thì biên bản "
                  "trực tiếp theo luật ở cột phải vẫn dùng và xuất Word "
                  "được.",
             font=_font(11), text_color=MUTED,
@@ -2380,13 +2379,14 @@ class MeetingApp:
         online_var = ctk.BooleanVar(value=self.settings.online_enabled)
         ctk.CTkSwitch(
             body,
-            text="Bật AI online MIỄN PHÍ (Cloudflare/Groq) khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
+            text="Bật AI online MIỄN PHÍ khi có Wi-Fi - tự chuyển offline khi mất mạng/hết hạn mức",
             variable=online_var, font=_font(12, bold=True),
         ).grid(row=13, column=0, sticky="w", pady=(16, 4))
         ctk.CTkLabel(
             body,
-            text="Cả hai nguồn đều miễn phí: chép lời Whisper Large v3 "
-                 "Turbo và viết lại bằng Qwen, nhanh và nhẹ máy hơn. "
+            text="Các nguồn đều miễn phí: Cloudflare/Groq chép lời "
+                 "Whisper Large v3 Turbo và viết lại bằng Qwen; Gemini "
+                 "Transcribe Live hiện chữ ngay khi đang nói. "
                  "Khóa Groq cá nhân tạo tại console.groq.com/keys "
                  "(không cần thẻ thanh toán nên không thể phát sinh "
                  "phí). Khi bật, âm thanh/nội dung họp được gửi tới "
@@ -2414,7 +2414,8 @@ class MeetingApp:
                 text = (
                     "Đang dùng Gemini Transcribe Live: chữ hiện ngay "
                     "khi đang nói (streaming thật), phiên tự nối mỗi "
-                    "10 phút. Cần khóa Gemini ở ô dưới. Lưu ý dữ liệu "
+                    "10 phút. Dùng khóa Gemini dùng chung ở mục ngay "
+                    "dưới. Lưu ý dữ liệu "
                     "gói miễn phí có thể được Google dùng để cải "
                     "thiện sản phẩm; họp nhạy cảm cân nhắc. Lỗi/mất "
                     "mạng app tự về đường chép dự phòng.")
@@ -2509,21 +2510,40 @@ class MeetingApp:
             "Địa chỉ + mã truy cập đã điền sẵn khi cài app, không cần "
             "khóa riêng. Chỉ sửa khi người quản trị máy chủ cấp mã mới.")
         # Khung Gemini Live: chỉ hiện khi chọn nguồn streaming thật.
+        # Không có ô khóa riêng ở đây: streaming và viết lại biên bản
+        # dùng chung một khóa Gemini ở mục ngay bên dưới.
         gemini_live_frame = source_frame()
-        frame_label(gemini_live_frame, "Khóa API Gemini (streaming thật)")
-        gemini_live_key_entry = frame_entry(
-            gemini_live_frame, self.settings.gemini_api_key,
-            "Dán khóa API Gemini miễn phí", show="•")
+        frame_label(gemini_live_frame,
+                    "Gemini Transcribe Live (streaming thật)")
         frame_hint(
             gemini_live_frame,
-            "Chưa có khóa? Tạo khóa miễn phí tại "
-            "aistudio.google.com/apikey rồi dán vào ô trên. Khóa chỉ "
-            "lưu trên máy này; dữ liệu gói miễn phí có thể được "
-            "Google dùng để cải thiện sản phẩm.")
+            "Nguồn này dùng khóa Gemini dùng chung ở mục ngay dưới "
+            "đây. Cùng một khóa đó cũng dùng để viết lại biên bản "
+            "bằng Gemini, không cần nhập hai lần.")
         source_frames = {"groq": groq_frame,
                          "cloudflare": cloudflare_frame,
                          "gemini_live": gemini_live_frame}
         refresh_source_hint()
+        # Một khóa Gemini duy nhất, luôn hiện để dùng cho cả streaming
+        # chép lời lẫn viết lại biên bản; chọn Cloudflare/Groq thì đây
+        # là mục tùy chọn cho phần viết lại bằng Gemini.
+        gemini_shared_frame = source_frame()
+        gemini_shared_frame.grid(row=19, column=0, sticky="ew")
+        frame_label(gemini_shared_frame, "Khóa API Gemini dùng chung")
+        gemini_key_entry = frame_entry(
+            gemini_shared_frame, self.settings.gemini_api_key,
+            "Dán khóa API Gemini miễn phí", show="•")
+        frame_hint(
+            gemini_shared_frame,
+            "Một khóa duy nhất dùng cho cả Gemini Transcribe Live "
+            "(streaming chép lời) và Gemini viết lại biên bản. Chưa "
+            "có khóa? Tạo miễn phí tại aistudio.google.com/apikey. "
+            "Khóa chỉ lưu trên máy này; dữ liệu gói miễn phí có thể "
+            "được Google dùng để cải thiện sản phẩm.")
+        frame_label(gemini_shared_frame,
+                    "Mô hình Gemini viết lại biên bản")
+        model_entry = frame_entry(
+            gemini_shared_frame, self.settings.gemini_model)
         label(24, "Chép lời khi ghi âm")
         stt_labels = {
             "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
@@ -2544,7 +2564,7 @@ class MeetingApp:
             command=lambda: self._check_groq(
                 selected_source(), groq_key_entry.get(),
                 proxy_url_entry.get(), proxy_token_entry.get(),
-                gemini_live_key_entry.get()),
+                gemini_key_entry.get()),
         ).pack(side="left")
         self.groq_status_label = ctk.CTkLabel(
             body,
@@ -2555,24 +2575,6 @@ class MeetingApp:
             wraplength=560, justify="left",
         )
         self.groq_status_label.grid(row=27, column=0, sticky="w")
-
-        ai_var = ctk.BooleanVar(value=self.settings.ai_enabled)
-        ctk.CTkSwitch(
-            body, text="Bật Gemini (chỉ khi chọn Gemini ở trên) - tùy chọn",
-            variable=ai_var, font=_font(12, bold=True),
-        ).grid(row=28, column=0, sticky="w", pady=(16, 4))
-        ctk.CTkLabel(
-            body,
-            text="Mặc định tắt. Khi chọn Gemini và bấm nút AI, bản chép lời "
-                 "mới được gửi tới Google. Khóa API chỉ lưu trên máy này.",
-            font=_font(11), text_color=MUTED,
-            wraplength=560, justify="left",
-        ).grid(row=29, column=0, sticky="w")
-        label(30, "Khóa API Gemini")
-        key_entry = entry(31, self.settings.gemini_api_key,
-                          "Dán khóa API của bạn", show="•")
-        label(32, "Mô hình Gemini")
-        model_entry = entry(33, self.settings.gemini_model)
 
         final_var = ctk.BooleanVar(
             value=self.settings.auto_final_transcribe)
@@ -2627,7 +2629,7 @@ class MeetingApp:
                 (key for key, value in provider_labels.items()
                  if value == provider_var.get()), "auto")
             self.settings.online_enabled = bool(online_var.get())
-            # Nguồn API đang chọn; thông tin của cả hai nguồn đều được
+            # Nguồn API đang chọn; thông tin của các nguồn đều được
             # lưu lại, chuyển qua lại không mất khóa/mã đã nhập.
             self.settings.online_source = selected_source()
             self.settings.use_personal_api = (
@@ -2638,11 +2640,10 @@ class MeetingApp:
             self.settings.stt_mode = next(
                 (key for key, value in stt_labels.items()
                  if value == stt_var.get()), "auto")
-            self.settings.ai_enabled = bool(ai_var.get())
-            self.settings.gemini_api_key = (
-                gemini_live_key_entry.get().strip()
-                if selected_source() == "gemini_live"
-                else key_entry.get().strip())
+            # Một khóa Gemini dùng chung; có khóa là Gemini sẵn sàng
+            # cho cả streaming lẫn viết lại, không cần công tắc riêng.
+            self.settings.gemini_api_key = gemini_key_entry.get().strip()
+            self.settings.ai_enabled = bool(self.settings.gemini_api_key)
             self.settings.gemini_model = (
                 model_entry.get().strip() or "gemini-2.5-flash")
             self.settings.auto_final_transcribe = bool(final_var.get())

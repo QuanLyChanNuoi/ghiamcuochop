@@ -81,8 +81,11 @@ class Settings:
     # tên đó. Tắt thì quay về chọn người nói thủ công bằng thẻ tên.
     auto_diarization: bool = True
     # Viết lại biên bản bằng AI online miễn phí (Groq). Máy cơ quan yếu
-    # không chạy AI cục bộ nữa; Gemini là lựa chọn thay thế, mặc định tắt.
+    # không chạy AI cục bộ nữa; Gemini là lựa chọn thay thế.
     ai_provider: str = "auto"  # auto | groq | gemini ("local" cũ -> auto)
+    # Cờ tương thích bản cũ, nay suy ra từ việc đã có khóa Gemini hay
+    # chưa: một khóa dùng chung cho cả Transcribe Live (streaming chép
+    # lời) và viết lại biên bản, không còn công tắc/ô khóa thứ hai.
     ai_enabled: bool = False
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
@@ -115,6 +118,8 @@ class Settings:
     use_personal_api: bool = False
 
     def __post_init__(self) -> None:
+        self.gemini_api_key = (self.gemini_api_key or "").strip()
+        self.ai_enabled = bool(self.gemini_api_key)
         if self.online_source not in ("cloudflare", "groq", "gemini_live"):
             self.online_source = "groq" if self.use_personal_api else "cloudflare"
         self.use_personal_api = self.online_source == "groq"
@@ -180,6 +185,29 @@ def _unprotect_secret(value: str) -> str:
     return decrypted.decode("utf-8") if decrypted else ""
 
 
+def resolve_shared_gemini_key(values: dict) -> str:
+    """Gộp khóa Gemini cũ/mới thành một khóa dùng chung duy nhất.
+
+    Bản cũ từng hiển thị hai ô khóa Gemini (streaming và viết lại biên
+    bản). Nếu file cài đặt còn trường khóa riêng cho streaming, ô nào
+    đã được điền sẽ được giữ; khi cả hai đều có và khác nhau, ưu tiên
+    khóa của tính năng đang được chọn để không làm hỏng cấu hình hiện
+    tại. Giá trị trả về luôn lưu vào ``gemini_api_key``.
+    """
+    shared = _unprotect_secret(str(values.get("gemini_api_key") or "")).strip()
+    legacy = ""
+    for name in ("gemini_live_api_key", "gemini_streaming_api_key"):
+        candidate = _unprotect_secret(str(values.get(name) or "")).strip()
+        if candidate:
+            legacy = candidate
+            break
+    if shared and legacy and shared != legacy:
+        if values.get("online_source") == "gemini_live":
+            return legacy
+        return shared
+    return shared or legacy
+
+
 def settings_path() -> str:
     return os.path.join(APP_HOME, "settings.json")
 
@@ -196,6 +224,10 @@ def load_settings() -> Settings:
         if values.get("online_source") not in ("cloudflare", "groq", "gemini_live"):
             values["online_source"] = (
                 "groq" if values.get("use_personal_api") else "cloudflare")
+        # Một khóa Gemini dùng chung cho streaming + viết lại biên bản;
+        # khóa điền ở bất kỳ ô cũ nào cũng được chuyển về trường này.
+        values["gemini_api_key"] = resolve_shared_gemini_key(
+            {**data, "online_source": values["online_source"]})
         settings = Settings(**values)
         for name in SECRET_FIELDS:
             setattr(settings, name, _unprotect_secret(getattr(settings, name)))
