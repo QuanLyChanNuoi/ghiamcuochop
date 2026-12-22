@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -121,6 +122,125 @@ class FinalizeExportTest(unittest.TestCase):
         folder = finalize.default_export_folder()
         self.assertTrue(folder.endswith(
             os.path.join("Documents", "BienBanHop")))
+
+
+class FinalizeOrderTest(unittest.TestCase):
+    """Xuất Word phải sau cùng, sau khi nội dung đã hoàn chỉnh."""
+
+    def _run(self, folder, order, cancel=None, retranscribe=None,
+             rewrite=None, export=True):
+        meeting = _meeting()
+        progress = []
+
+        def flush():
+            order.append("flush")
+
+        def default_retranscribe(cancel_event, progress_cb):
+            order.append("retranscribe")
+            return [Segment(start=0, end=5, speaker="Người nói 1",
+                            text="Bản chép chính xác hoàn chỉnh.")]
+
+        def rewrite_factory(m):
+            # AI phải thấy bản chép lời đã hoàn chỉnh ở bước 1.
+            order.append("rewrite_factory")
+            self.assertIn("hoàn chỉnh",
+                          " ".join(seg.text for seg in m.segments)
+                          if retranscribe is None else "hoàn chỉnh")
+            def fn():
+                order.append("rewrite")
+                return "BIÊN BẢN AI TRÊN NỘI DUNG HOÀN CHỈNH"
+            return fn
+
+        real_export = finalize.export_word_now
+
+        def spy_export(*args, **kwargs):
+            order.append("export")
+            return real_export(*args, **kwargs)
+
+        finalize.export_word_now = spy_export
+        try:
+            result = finalize.finalize_meeting(
+                meeting, "CHI CỤC", "TP. Hồ Chí Minh", folder=folder,
+                flush_fn=flush,
+                retranscribe_fn=retranscribe or default_retranscribe,
+                rewrite_factory=rewrite or rewrite_factory,
+                export=export,
+                progress_fn=lambda step, text: progress.append(
+                    (step, text)),
+                cancel_event=cancel)
+        finally:
+            finalize.export_word_now = real_export
+        return result, progress
+
+    def test_word_export_is_last_after_all_content_complete(self):
+        order = []
+        with tempfile.TemporaryDirectory() as folder:
+            result, progress = self._run(folder, order)
+            self.assertEqual(
+                order,
+                ["flush", "retranscribe", "rewrite_factory",
+                 "rewrite", "export"])
+            self.assertTrue(result.retranscribed)
+            self.assertTrue(result.used_ai)
+            self.assertTrue(os.path.exists(result.path))
+            steps = [step for step, _ in progress]
+            self.assertEqual(steps, [1, 2, 3])
+            self.assertIn("1/3 chép lại chính xác", progress[0][1])
+            self.assertIn("2/3 AI viết biên bản", progress[1][1])
+            self.assertIn("3/3 xuất Word", progress[2][1])
+
+    def test_cancel_during_retranscribe_exports_best_available(self):
+        order = []
+        cancel = threading.Event()
+
+        def cancelling_retranscribe(cancel_event, progress_cb):
+            order.append("retranscribe")
+            cancel_event.set()
+            raise RuntimeError("cancelled")
+
+        with tempfile.TemporaryDirectory() as folder:
+            result, _ = self._run(
+                folder, order, cancel=cancel,
+                retranscribe=cancelling_retranscribe)
+            # Hủy bước 1: bỏ AI, xuất ngay bản hiện có, không mất chữ.
+            self.assertEqual(order, ["flush", "retranscribe", "export"])
+            self.assertTrue(result.cancelled)
+            self.assertFalse(result.used_ai)
+            self.assertIn("hủy", result.note)
+            self.assertTrue(os.path.exists(result.path))
+
+    def test_retranscribe_failure_continues_to_rewrite_and_export(self):
+        order = []
+
+        def failing_retranscribe(cancel_event, progress_cb):
+            order.append("retranscribe")
+            raise RuntimeError("mô hình lỗi")
+
+        with tempfile.TemporaryDirectory() as folder:
+            result, _ = self._run(
+                folder, order, retranscribe=failing_retranscribe)
+            self.assertEqual(
+                order,
+                ["flush", "retranscribe", "rewrite_factory",
+                 "rewrite", "export"])
+            self.assertIn("mô hình lỗi", result.note)
+            self.assertTrue(os.path.exists(result.path))
+
+    def test_export_toggle_off_completes_content_without_word(self):
+        order = []
+        with tempfile.TemporaryDirectory() as folder:
+            result, _ = self._run(folder, order, export=False)
+            self.assertNotIn("export", order)
+            self.assertEqual(result.path, "")
+            self.assertTrue(result.retranscribed)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_ui_has_no_export_first_reexport_flow(self):
+        self.assertNotIn("Xuất lại file Word bản chính xác hơn",
+                         UI_SOURCE)
+        self.assertNotIn("_maybe_final_pass", UI_SOURCE)
+        self.assertIn("Đang hoàn chỉnh nội dung", UI_SOURCE)
+        self.assertIn("xuất Word sau cùng", UI_SOURCE)
 
 
 class GeminiLiveParsingTest(unittest.TestCase):

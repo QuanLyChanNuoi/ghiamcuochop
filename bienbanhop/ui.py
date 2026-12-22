@@ -186,6 +186,8 @@ class MeetingApp:
         self._file_cancel = threading.Event()
         self._final_dialog = None
         self._final_dialog_label = None
+        self._finalize_cancel = None
+        self._finalize_cancel_button = None
         self.ai_cancel = threading.Event()
         self.ai_running = False
         # Tự viết lại biên bản bằng AI trong lúc họp (debounce + backoff,
@@ -1267,26 +1269,32 @@ class MeetingApp:
     def _maybe_finalize(self) -> None:
         if not self.stopping:
             return
-        # Xả hàng đợi chép lời với hạn chờ ngắn: câu cuối chưa về
-        # sau 8 giây thì không chờ nữa, xuất Word ngay (bản ghi âm
-        # vẫn còn cho lượt chép lại chính xác nền).
+        # Bước đầu của chốt họp: xả hàng đợi chép lời pending.
+        # Chờ tối đa 8 giây cho câu cuối về; quá hạn vẫn đi tiếp vì
+        # bước chép lại chính xác toàn bộ bản ghi ngay sau đó sẽ
+        # bao trọn nội dung, không mất chữ.
         if self.transcriber.pending > 0 and \
                 time.monotonic() - self._stopping_since < 8.0:
+            self.record_status.configure(
+                text="Đang hoàn chỉnh nội dung... xả hàng đợi chép lời",
+                text_color=AMBER)
             return
         self.stopping = False
-        if (self.settings.auto_export_word
-                and self.meeting.duration_sec > 0
-                and not self._auto_exported_path):
-            self._finalize_export_async()
-            return
-        self._maybe_final_pass()
+        notes = []
+        if self.transcriber.pending > 0:
+            notes.append(
+                "Một số câu chép trực tiếp chưa về kịp; bản ghi âm "
+                "vẫn đầy đủ cho bước chép lại chính xác.")
+        self._finalize_meeting_async(notes)
+
+    def _final_rewrite_allowed(self) -> bool:
+        return not (self._auto_ai.manual_lock
+                    or self._minutes_user_edited()
+                    or not self.auto_minutes_var.get()
+                    or not self._auto_ai_online_ready())
 
     def _final_rewrite_fn(self, snapshot):
-        """Hàm viết lại AI cho lượt chốt họp, None nếu không sẵn sàng."""
-        if (self._auto_ai.manual_lock or self._minutes_user_edited()
-                or not self.auto_minutes_var.get()
-                or not self._auto_ai_online_ready()):
-            return None
+        """Hàm viết lại AI trên bản chép lời đã hoàn chỉnh."""
         settings = self.settings
         if self._rewrite_via_gemini():
             return lambda: ai_summary.rewrite_minutes_with_gemini(
@@ -1302,60 +1310,137 @@ class MeetingApp:
             model=settings.groq_chat_model, base_url=base_url,
             client_id=settings.client_id)
 
-    def _finalize_export_async(self) -> None:
-        """Họp xong xuất Word ngay: AI tối đa 20s, lỗi vẫn xuất."""
+    def _finalize_meeting_async(self, notes=None) -> None:
+        """Chốt họp đúng thứ tự: chép lại chính xác -> AI viết biên
+        bản -> xuất Word sau cùng, đúng một lần.
+
+        Hủy/lỗi ở bước nào cũng xuất bản tốt nhất đang có kèm ghi
+        chú. Tắt "Tự xuất Word" thì vẫn hoàn chỉnh nội dung nhưng
+        không xuất file.
+        """
+        notes = list(notes or [])
         snapshot = copy.deepcopy(self.meeting)
         meeting_id = self.meeting.id
         settings = self.settings
-        rewrite_fn = self._final_rewrite_fn(snapshot)
+        export = bool(settings.auto_export_word
+                      and self.meeting.duration_sec > 0
+                      and not self._auto_exported_path)
+        path = self.meeting.audio_path
+        retranscribe = bool(
+            settings.auto_final_transcribe and path
+            and os.path.exists(path)
+            and self.meeting.duration_sec >= 20
+            and self._final_pass_meeting_id != self.meeting.id
+            and not self.busy_file)
+        if retranscribe and self.meeting.duration_sec > 45 * 60 and \
+                not messagebox.askyesno(
+                    "Chép lại chính xác cuối buổi",
+                    "Cuộc họp dài hơn 45 phút. Chép lại toàn bộ ở chế "
+                    "độ chính xác nhất có thể mất khá lâu trên máy "
+                    "yếu, và file Word chỉ xuất sau khi hoàn chỉnh "
+                    "nội dung.\n\nChạy lượt chép lại ngay bây giờ? "
+                    "(Chọn No để giữ bản chép trực tiếp rồi viết biên "
+                    "bản và xuất Word.)"):
+            retranscribe = False
+            notes.append(
+                "Đã bỏ qua chép lại chính xác theo lựa chọn; giữ bản "
+                "chép trực tiếp.")
+        rewrite_allowed = self._final_rewrite_allowed()
+        if not retranscribe and not export and not rewrite_allowed:
+            self._complete_meeting()
+            return
+        if retranscribe:
+            self._final_pass_meeting_id = self.meeting.id
+        start_override = self.meeting.summary_override
+        cancel = threading.Event()
+        self._finalize_cancel = cancel
+        self._file_cancel = cancel
+        self._final_pass_active = True
+        self.busy_file = True
+        self._show_finalize_dialog(export)
         self.record_status.configure(
-            text="Đang chốt biên bản và xuất Word...", text_color=AMBER)
+            text=finalize.progress_text(1), text_color=AMBER)
         self.set_status(
-            "Đang chốt biên bản: AI viết lại tối đa 20 giây rồi xuất "
-            "Word ngay vào thư mục Documents/BienBanHop...")
+            "Đang hoàn chỉnh nội dung cuộc họp: 1/3 chép lại chính "
+            "xác, 2/3 AI viết biên bản, 3/3 xuất Word sau cùng.")
+
+        old_speech = list(snapshot.speech_segments)
+
+        def retranscribe_fn(cancel_event, progress_cb):
+            collected: list[Segment] = []
+            transcribe_file(
+                self.models, path, settings.model, settings.device,
+                5, settings.glossary, on_segment=collected.append,
+                on_status=progress_cb, cancel_event=cancel_event)
+            if collected and old_speech:
+                assign_speakers(collected, old_speech)
+            return collected
+
+        def rewrite_factory(meeting_snapshot):
+            if not rewrite_allowed:
+                return None
+            return self._final_rewrite_fn(meeting_snapshot)
 
         def worker() -> None:
             try:
-                result = finalize.finalize_and_export(
+                result = finalize.finalize_meeting(
                     snapshot, settings.organization, settings.place,
                     folder=settings.export_folder,
-                    rewrite_fn=rewrite_fn)
+                    retranscribe_fn=(retranscribe_fn
+                                     if retranscribe else None),
+                    rewrite_factory=rewrite_factory,
+                    export=export,
+                    progress_fn=lambda step, text: self.events.put(
+                        ("finalize_progress", (step, text))),
+                    cancel_event=cancel, initial_notes=notes)
                 self.events.put(("final_export_done", (
-                    meeting_id, result.path, result.used_ai,
-                    result.note, snapshot.summary_override)))
+                    meeting_id, result, snapshot.summary_override,
+                    start_override)))
             except Exception as exc:
                 self.events.put(("final_export_error", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _maybe_final_pass(self) -> None:
-        # Lượt chép lại chính xác cuối buổi (beam 5) chạy nền SAU khi
-        # đã xuất Word đầu tiên, không trì hoãn file biên bản.
-        path = self.meeting.audio_path
-        if (self.settings.auto_final_transcribe and path
-                and os.path.exists(path)
-                and self.meeting.duration_sec >= 20
-                and self._final_pass_meeting_id != self.meeting.id
-                and not self.busy_file):
-            self._final_pass_meeting_id = self.meeting.id
-            if self.meeting.duration_sec > 45 * 60 and not messagebox.askyesno(
-                    "Chép lại chính xác cuối buổi",
-                    "Cuộc họp dài hơn 45 phút. Chép lại toàn bộ ở chế độ "
-                    "chính xác nhất có thể mất khá lâu trên máy yếu.\n\n"
-                    "Chạy lượt chép lại cuối buổi ngay bây giờ? "
-                    "(Chọn No để giữ bản chép trực tiếp.)"):
-                self._complete_meeting()
-                return
-            self.meeting.status = "done"
-            self.store.save_meeting(self.meeting)
-            self.record_status.configure(
-                text="Đang chép lại chính xác cuối buổi (nền)...",
-                text_color=AMBER)
-            self._final_pass_active = True
-            self._transcribe_file_async(
-                self.meeting, path, replace=True, final_pass=True)
-            return
-        self._complete_meeting()
+    def _show_finalize_dialog(self, export: bool) -> None:
+        """Hộp tiến trình chốt họp 1/3-3/3, có nút hủy an toàn."""
+        self._close_final_dialog()
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("Hoàn chỉnh nội dung cuộc họp")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        ctk.CTkLabel(
+            dialog,
+            text=("App hoàn chỉnh toàn bộ nội dung trước, xuất Word "
+                  "sau cùng:\n1/3 chép lại chính xác toàn bộ bản ghi"
+                  "\n2/3 AI viết biên bản\n3/3 xuất Word"
+                  + ("" if export else
+                     " (đang tắt tự xuất Word nên chỉ hoàn chỉnh "
+                     "nội dung)")),
+            font=_font(12), justify="left", wraplength=460,
+        ).pack(padx=16, pady=(14, 6))
+        self._final_dialog_label = ctk.CTkLabel(
+            dialog, text=finalize.progress_text(1), font=_font(11),
+            text_color=MUTED, wraplength=460, justify="left")
+        self._final_dialog_label.pack(padx=16, pady=(0, 8))
+        self._finalize_cancel_button = ctk.CTkButton(
+            dialog,
+            text=("Hủy bước đang chạy, xuất Word bản hiện có"
+                  if export else "Hủy, giữ nội dung hiện có"),
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=self._cancel_finalize,
+        )
+        self._finalize_cancel_button.pack(padx=16, pady=(0, 14))
+        dialog.protocol("WM_DELETE_WINDOW", self._cancel_finalize)
+        self._final_dialog = dialog
+
+    def _cancel_finalize(self) -> None:
+        cancel = getattr(self, "_finalize_cancel", None)
+        if cancel is not None:
+            cancel.set()
+        if self._final_dialog_label is not None:
+            self._final_dialog_label.configure(
+                text="Đang hủy bước hiện tại, chuẩn bị xuất bản "
+                     "biên bản hiện có...")
 
     def _complete_meeting(self) -> None:
         self.meeting.status = "done"
@@ -2271,6 +2356,7 @@ class MeetingApp:
                 pass
             self._final_dialog = None
             self._final_dialog_label = None
+            self._finalize_cancel_button = None
 
     def export(self, kind: str) -> None:
         self.sync_form()
@@ -2767,7 +2853,7 @@ class MeetingApp:
             2, "Chép lời offline (trên máy này)",
             "Dùng khi không có mạng hoặc họp nhạy cảm. Máy yếu nên "
             "để chất lượng Cân bằng; bản chép chính xác nhất sẽ chạy "
-            "nền sau khi họp xong.")
+            "khi chốt họp, trước khi xuất Word.")
         model_labels = {name: name for name in MODELS}
         model_var = option(
             sec2, "Mô hình chép lời offline",
@@ -2780,10 +2866,10 @@ class MeetingApp:
             "xác: chậm hơn, hợp máy mạnh.", QUALITY_LABELS,
             settings.quality)
         final_var = switch(
-            sec2, "Chép lại chính xác cuối buổi (chạy nền)",
-            "Dừng ghi và xuất Word xong, app chép lại toàn bộ ở độ "
-            "chính xác cao nhất ở nền rồi mời xuất lại bản tốt hơn. "
-            "Không làm chậm file Word đầu tiên.",
+            sec2, "Chép lại chính xác cuối buổi",
+            "Bấm Dừng, app chép lại toàn bộ bản ghi ở độ chính xác "
+            "cao nhất, AI viết biên bản trên bản hoàn chỉnh rồi mới "
+            "xuất Word sau cùng, đúng một lần.",
             settings.auto_final_transcribe)
         diar_var = switch(
             sec2, "Tự nhận diện người phát biểu (mỗi người một màu)",
@@ -2795,7 +2881,7 @@ class MeetingApp:
         sec3 = section(
             3, "Biên bản tự động & xuất Word",
             "Trong lúc họp biên bản cột phải tự cập nhật; bấm Dừng "
-            "là app chốt và xuất ngay file Word để dùng luôn.")
+            "app hoàn chỉnh toàn bộ nội dung rồi mới xuất Word.")
         auto_rewrite_var = switch(
             sec3, "Tự viết lại biên bản bằng AI khi đang họp",
             "Cứ khoảng nửa phút có nội dung mới, AI cập nhật biên "
@@ -2803,9 +2889,9 @@ class MeetingApp:
             settings.auto_rewrite_minutes)
         auto_export_var = switch(
             sec3, "Tự xuất Word khi kết thúc cuộc họp",
-            "Dừng ghi là xuất ngay vào thư mục Documents/BienBanHop "
-            "và báo đường dẫn file. AI chậm/lỗi vẫn xuất bản hiện "
-            "tại, không chờ.",
+            "Hoàn chỉnh nội dung xong mới xuất vào thư mục "
+            "Documents/BienBanHop và báo đường dẫn. Hủy/lỗi giữa "
+            "chừng vẫn xuất bản tốt nhất đang có kèm ghi chú.",
             settings.auto_export_word)
         template_labels = {
             key: value["label"] for key, value in TEMPLATES.items()}
@@ -3187,32 +3273,71 @@ class MeetingApp:
             self.set_status(
                 f"⚠ {payload} Đã phát lại {len(buffered)} câu đã nói "
                 "qua đường dự phòng, chữ sẽ hiện ngay.")
+        elif kind == "finalize_progress":
+            step, text = payload
+            self.record_status.configure(text=text, text_color=AMBER)
+            self.set_status(text)
+            if self._final_dialog_label is not None:
+                self._final_dialog_label.configure(text=text)
+            if step >= 3 and self._finalize_cancel_button is not None:
+                self._finalize_cancel_button.configure(
+                    state="disabled", text="Đang xuất Word...")
         elif kind == "final_export_done":
-            meeting_id, path, used_ai, note, override = payload
-            self._auto_exported_path = path
-            if meeting_id == self.meeting.id and override.strip():
-                self.meeting.summary_override = override
-                self._auto_ai_text = override
-                self._auto_ai_meeting_id = meeting_id
-            self.meeting.status = "done"
-            self.store.save_meeting(self.meeting)
-            self.refresh_minutes_panels(force=True)
+            meeting_id, result, override, start_override = payload
+            self.busy_file = False
+            self._final_pass_active = False
+            self._close_final_dialog()
+            if result.path:
+                self._auto_exported_path = result.path
+            if meeting_id == self.meeting.id:
+                if result.new_segments:
+                    kept = [seg for seg in self.meeting.segments
+                            if seg.kind != "speech"]
+                    self.meeting.segments = sorted(
+                        kept + result.new_segments,
+                        key=lambda seg: (seg.start, seg.created_at))
+                    self.store.replace_segments(self.meeting)
+                    self._rebuild_transcript()
+                if override.strip() and \
+                        self.meeting.summary_override == start_override:
+                    self.meeting.summary_override = override
+                    self._auto_ai_text = override
+                    self._auto_ai_meeting_id = meeting_id
+                self.meeting.status = "done"
+                self.store.save_meeting(self.meeting)
+                self.refresh_minutes_panels(force=True)
+                self.refresh_library()
             self.record_status.configure(
                 text="Đã hoàn tất cuộc họp", text_color=GREEN)
-            self.set_status(f"✅ Đã xuất biên bản Word: {path}"
-                            + (f" {note}" if note else ""))
-            if messagebox.askyesno(
-                    "Đã xuất biên bản Word",
-                    f"Đã xuất biên bản Word:\n{path}\n"
-                    + (f"\n{note}\n" if note else "")
-                    + "\nMở thư mục chứa file?"):
-                self._open_folder(os.path.dirname(path))
-            self._maybe_final_pass()
+            self.live_status.configure(text="")
+            if result.path:
+                self.set_status(
+                    f"✅ Đã hoàn chỉnh nội dung và xuất biên bản "
+                    f"Word: {result.path}"
+                    + (f" {result.note}" if result.note else ""))
+                if messagebox.askyesno(
+                        "Đã xuất biên bản Word",
+                        f"Đã hoàn chỉnh toàn bộ nội dung và xuất "
+                        f"biên bản Word:\n{result.path}\n"
+                        + (f"\n{result.note}\n" if result.note else "")
+                        + "\nMở thư mục chứa file?"):
+                    self._open_folder(os.path.dirname(result.path))
+            else:
+                self.set_status(
+                    "Đã hoàn chỉnh nội dung cuộc họp; tự xuất Word "
+                    "đang tắt nên chưa xuất file."
+                    + (f" {result.note}" if result.note else ""))
         elif kind == "final_export_error":
+            self.busy_file = False
+            self._final_pass_active = False
+            self._close_final_dialog()
+            self.meeting.status = "done"
+            self.store.save_meeting(self.meeting)
+            self.record_status.configure(
+                text="Đã hoàn tất cuộc họp", text_color=GREEN)
             self.set_status(
-                f"Chưa tự xuất được Word ({payload}); bấm Xuất Word "
-                "để xuất thủ công.")
-            self._maybe_final_pass()
+                f"Chưa tự xuất được Word ({payload}); nội dung vẫn "
+                "đầy đủ, bấm Xuất Word để xuất thủ công.")
         elif kind == "status":
             self.set_status(payload)
         elif kind == "online_self_test_failed":
@@ -3277,24 +3402,6 @@ class MeetingApp:
                     f"Đã chuyển xong file ghi âm: {len(segments)} câu, "
                     f"{self.meeting.word_count} từ. Hãy gán tên người nói "
                     "bằng nút sửa ở từng câu nếu cần.")
-                if self._final_pass_active and self._auto_exported_path:
-                    self._final_pass_active = False
-                    if messagebox.askyesno(
-                            "Đã chép lại chính xác xong",
-                            "Lượt chép lại chính xác cuối buổi đã xong. "
-                            "Xuất lại file Word bản chính xác hơn vào "
-                            "cùng thư mục?"):
-                        try:
-                            path = finalize.export_word_now(
-                                self.meeting, self.settings.organization,
-                                self.settings.place,
-                                self.settings.export_folder)
-                            self._auto_exported_path = path
-                            self.set_status(
-                                f"✅ Đã xuất lại biên bản Word: {path}")
-                        except Exception as exc:
-                            messagebox.showerror(
-                                "Xuất lại thất bại", str(exc))
         elif kind == "file_cancelled":
             self.busy_file = False
             self._close_final_dialog()
