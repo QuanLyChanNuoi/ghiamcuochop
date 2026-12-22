@@ -241,30 +241,37 @@ class MeetingApp:
             text=f"{COPYRIGHT_LINE}  ·  {AUTHOR_LINE}",
             font=_font(11), text_color=MUTED,
         ).pack(anchor="w", pady=(1, 0))
-        self.mode_badge = ctk.CTkLabel(
-            header, text="  ● XỬ LÝ CỤC BỘ  ",
-            font=_font(11, bold=True), text_color=GREEN,
-            fg_color=ACCENT_SOFT, corner_radius=10,
-        )
-        self.mode_badge.pack(side="right", padx=(12, 0), pady=(6, 0))
-        self._refresh_mode_badge()
-        self.theme_button = ctk.CTkButton(
-            header, text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
-            width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
-            text_color=TEXT, command=self._toggle_theme,
-        )
-        self.theme_button.pack(side="right", padx=(8, 0))
-        ctk.CTkButton(
-            header, text="⚙ Cài đặt", width=92,
-            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
-            command=self.open_settings,
-        ).pack(side="right", padx=(8, 0))
+        # Góc phải chia 2 dòng: dòng 1 các nút, dòng 2 huy hiệu online
+        # (dài, có số lượt dùng) để không chen với tiêu đề bên trái.
+        header_right = ctk.CTkFrame(header, fg_color="transparent")
+        header_right.pack(side="right", padx=(12, 0))
+        header_actions = ctk.CTkFrame(header_right, fg_color="transparent")
+        header_actions.pack(anchor="e")
         self.update_button = ctk.CTkButton(
-            header, text=f"Cập nhật · v{APP_VERSION}", width=150,
+            header_actions, text=f"Cập nhật · v{APP_VERSION}", width=150,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.check_updates(manual=True),
         )
-        self.update_button.pack(side="right")
+        self.update_button.pack(side="left")
+        ctk.CTkButton(
+            header_actions, text="⚙ Cài đặt", width=92,
+            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
+            command=self.open_settings,
+        ).pack(side="left", padx=(8, 0))
+        self.theme_button = ctk.CTkButton(
+            header_actions,
+            text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
+            width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self._toggle_theme,
+        )
+        self.theme_button.pack(side="left", padx=(8, 0))
+        self.mode_badge = ctk.CTkLabel(
+            header_right, text="  ● XỬ LÝ CỤC BỘ  ",
+            font=_font(11, bold=True), text_color=GREEN,
+            fg_color=ACCENT_SOFT, corner_radius=10, anchor="e",
+        )
+        self.mode_badge.pack(fill="x", pady=(4, 0))
+        self._refresh_mode_badge()
 
     def _build_left(self, main) -> None:
         left = ctk.CTkFrame(main, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
