@@ -206,7 +206,10 @@ def _headers(api_key: str, client_id: str = "",
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
         # Cloudflare chặn User-Agent mặc định của Python (lỗi 1010).
-        "User-Agent": "TroLyBienBanHop/1.0 (Windows)",
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/131.0.0.0 Safari/537.36 TroLyBienBanHop/1.0"),
+        "Accept": "application/json",
         "Accept": "application/json",
     }
     if client_id:
