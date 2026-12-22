@@ -365,7 +365,9 @@ class TestOnlineAI(unittest.TestCase):
             "small", "cpu", 3, "",
             online_config={"enabled": True, "api_key": "gsk_x",
                            "mode": "auto", "stt_model": "whisper-large-v3-turbo"})
-        transcriber._transcribe_local = lambda u: emitted.append(u)
+        from bienbanhop.models import Segment as _Seg
+        transcriber._transcribe_local = lambda u: [
+            _Seg(u.start, u.end, u.speaker, "chép offline")]
         original = online_ai.transcribe_groq
 
         def boom(*args, **kwargs):
@@ -373,13 +375,15 @@ class TestOnlineAI(unittest.TestCase):
 
         online_ai.transcribe_groq = boom
         try:
+            import time as _time
             utterance = Utterance(
                 0.0, 5.0, _np.zeros(16000 * 5, dtype=_np.float32), "A")
-            transcriber._buffer = [utterance]
-            transcriber.pending = 1
-            transcriber._flush_buffer()
+            transcriber.submit(utterance)
+            deadline = _time.time() + 5
+            while transcriber.pending and _time.time() < deadline:
+                _time.sleep(0.02)
         finally:
             online_ai.transcribe_groq = original
-        self.assertEqual(emitted, [utterance])
+        self.assertEqual([seg.text for seg in emitted], ["chép offline"])
         self.assertEqual(transcriber.pending, 0)
         self.assertGreater(transcriber._online_cooldown_until, 0)

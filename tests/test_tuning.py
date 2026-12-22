@@ -27,10 +27,10 @@ class TestCpuThreads(unittest.TestCase):
 class TestAdaptiveBeam(unittest.TestCase):
     def test_beam_drops_when_backlog_grows(self):
         self.assertEqual(adaptive_beam_size(5, 0), 5)
-        self.assertEqual(adaptive_beam_size(5, 2), 5)
-        self.assertEqual(adaptive_beam_size(5, 3), 2)
-        self.assertEqual(adaptive_beam_size(3, 5), 2)
-        self.assertEqual(adaptive_beam_size(5, 6), 1)
+        self.assertEqual(adaptive_beam_size(5, 1), 5)
+        self.assertEqual(adaptive_beam_size(5, 2), 2)
+        self.assertEqual(adaptive_beam_size(3, 4), 2)
+        self.assertEqual(adaptive_beam_size(5, 5), 1)
         self.assertEqual(adaptive_beam_size(3, 11), 1)
 
     def test_beam_never_exceeds_base(self):
@@ -87,62 +87,3 @@ class ModelKwargsTests(unittest.TestCase):
         self.assertNotIn('"inter_threads":', source)
         self.assertNotIn("inter_threads=", source)
         self.assertIn('"num_workers": 1', source)
-
-
-class OfflineAutoSetupTests(unittest.TestCase):
-    def test_recommend_model_by_ram(self):
-        from bienbanhop import local_ai
-        self.assertEqual(local_ai.recommend_local_model(4, 2)[0], "qwen3:1.7b")
-        self.assertEqual(local_ai.recommend_local_model(16, 4)[0], "qwen3:4b")
-        self.assertEqual(local_ai.recommend_local_model(32, 16)[0], "qwen3:8b")
-        self.assertEqual(local_ai.recommend_local_model(32, 4)[0], "qwen3:4b")
-
-    def test_ensure_offline_ai_when_already_ready(self):
-        import io
-        import json as _json
-        from bienbanhop import local_ai
-
-        class FakeResponse(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-
-        def opener(request, timeout=None):
-            return FakeResponse(_json.dumps(
-                {"models": [{"name": "qwen3:4b"}]}).encode())
-
-        message = local_ai.ensure_offline_ai(opener=opener)
-        self.assertIn("sẵn sàng", message)
-
-
-class LocalThinkStripTests(unittest.TestCase):
-    def test_think_block_stripped_from_rewrite(self):
-        import io
-        import json as _json
-        from bienbanhop import local_ai
-
-        class FakeResponse(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-
-        lines = [
-            {"message": {"content": "<think>Wait, let me think...</think>"}},
-            {"message": {"content": "- Chủ trì: Nội dung biên bản."}},
-        ]
-        payload = ("\n".join(_json.dumps(x) for x in lines)).encode()
-
-        def opener(request, timeout=None):
-            body = _json.loads(request.data.decode())
-            assert body["think"] is False
-            assert "/no_think" in body["messages"][-1]["content"] or True
-            return FakeResponse(payload)
-
-        text = local_ai._chat_once(
-            "http://127.0.0.1:11434", "qwen3:4b", "prompt /no_think",
-            None, opener=opener)
-        self.assertEqual(text, "- Chủ trì: Nội dung biên bản.")

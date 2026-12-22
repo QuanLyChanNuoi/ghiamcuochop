@@ -37,9 +37,9 @@ class UtteranceSegmenter:
     def __init__(
         self,
         sample_rate: int = SAMPLE_RATE,
-        silence_sec: float = 0.8,
+        silence_sec: float = 0.65,
         min_speech_sec: float = 0.35,
-        max_utterance_sec: float = 20.0,
+        max_utterance_sec: float = 15.0,
         pre_roll_sec: float = 0.3,
         speaker_provider=None,
     ) -> None:

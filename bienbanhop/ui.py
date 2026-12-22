@@ -2566,9 +2566,19 @@ class MeetingApp:
             elif not pending and \
                     getattr(self, "_online_light", "") == "sending":
                 self._set_online_light("ok")
-            self.live_status.configure(
-                text=(f"Đang chuyển {pending} câu..." if pending
-                      else "Đang nghe - chữ và biên bản hiện trực tiếp"))
+            if pending:
+                _p, oldest_wait = self.transcriber.queue_status()
+                wait_text = (f", câu cũ nhất đã chờ {oldest_wait:.0f} giây"
+                             if oldest_wait >= 5 else "")
+                hint = (" — bật AI online hoặc chuyển chất lượng Cân bằng "
+                        "để chữ kịp tốc độ họp"
+                        if pending >= 6 and not self.settings.online_enabled
+                        else "")
+                self.live_status.configure(
+                    text=f"Đang chuyển {pending} câu{wait_text}{hint}...")
+            else:
+                self.live_status.configure(
+                    text="Đang nghe - chữ và biên bản hiện trực tiếp")
         else:
             self.levels.append((0.0, self._wave_color))
         self._draw_waveform()
