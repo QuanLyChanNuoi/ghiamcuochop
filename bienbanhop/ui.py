@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import ai_summary, exporter, gemini_live, online_ai, updater
+from . import ai_summary, exporter, gemini_live, gemini_models, online_ai, updater
 from .auto_rewrite import AutoRewriteState, should_auto_rewrite
 from .audio import (
     AudioImportError,
@@ -1611,7 +1611,9 @@ class MeetingApp:
                 try:
                     text = ai_summary.rewrite_minutes_with_gemini(
                         meeting_snapshot, settings.organization,
-                        settings.gemini_api_key, settings.gemini_model)
+                        settings.gemini_api_key, settings.gemini_model,
+                        on_model_used=lambda m: self.events.put(
+                            ("gemini_model_resolved", m)))
                     self.events.put(("auto_ai_done", (meeting_id, text)))
                 except Exception as exc:
                     self.events.put(("auto_ai_error", str(exc)))
@@ -1903,7 +1905,9 @@ class MeetingApp:
             try:
                 text = ai_summary.rewrite_minutes_with_gemini(
                     meeting, settings.organization,
-                    settings.gemini_api_key, settings.gemini_model)
+                    settings.gemini_api_key, settings.gemini_model,
+                    on_model_used=lambda m: self.events.put(
+                        ("gemini_model_resolved", m)))
                 self.events.put(("ai_done", text))
             except Exception as exc:
                 self.events.put(("ai_error", f"Viết lại bằng Gemini thất bại: {exc}"))
@@ -2543,8 +2547,55 @@ class MeetingApp:
             "được Google dùng để cải thiện sản phẩm.")
         frame_label(gemini_shared_frame,
                     "Mô hình Gemini viết lại biên bản")
+        model_mode_labels = {
+            "auto": "Tự động (khuyên dùng): chọn mô hình Flash "
+                    "miễn phí tốt nhất",
+            "manual": "Tự nhập tên mô hình",
+        }
+        model_mode_var = ctk.StringVar(
+            value=model_mode_labels[
+                "auto" if gemini_models.is_auto(
+                    self.settings.gemini_model) else "manual"])
         model_entry = frame_entry(
-            gemini_shared_frame, self.settings.gemini_model)
+            gemini_shared_frame,
+            "" if gemini_models.is_auto(self.settings.gemini_model)
+            else self.settings.gemini_model,
+            "Ví dụ: gemini-2.5-flash")
+        model_resolved_label = ctk.CTkLabel(
+            gemini_shared_frame,
+            text=gemini_models.resolved_label(self.settings),
+            font=_font(11), text_color=MUTED,
+            wraplength=560, justify="left")
+
+        def refresh_model_mode(_value=None) -> None:
+            auto = model_mode_var.get() == model_mode_labels["auto"]
+            model_entry.configure(
+                state="disabled" if auto else "normal")
+            model_resolved_label.configure(
+                text=(gemini_models.resolved_label(self.settings)
+                      if auto else
+                      "Đang dùng: "
+                      + (model_entry.get().strip()
+                         or "chưa nhập tên mô hình")
+                      + " (tự nhập)"))
+
+        ctk.CTkOptionMenu(
+            gemini_shared_frame, fg_color=BTN_SOFT,
+            button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+            text_color=TEXT, dropdown_fg_color=CARD,
+            dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
+            values=list(model_mode_labels.values()),
+            variable=model_mode_var, font=_font(12),
+            command=refresh_model_mode,
+        ).pack(fill="x", before=model_entry)
+        model_resolved_label.pack(fill="x", anchor="w", pady=(4, 0))
+        frame_hint(
+            gemini_shared_frame,
+            "Tự động: app hỏi danh sách mô hình khóa của bạn dùng "
+            "được, chọn mô hình Flash miễn phí mới/tốt nhất; mô "
+            "hình đó lỗi hoặc hết hạn mức thì tự lùi mô hình kế "
+            "tiếp, không phải sửa tay khi Google đổi tên mô hình.")
+        refresh_model_mode()
         label(24, "Chép lời khi ghi âm")
         stt_labels = {
             "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
@@ -2646,7 +2697,9 @@ class MeetingApp:
             self.settings.gemini_api_key = gemini_key_entry.get().strip()
             self.settings.ai_enabled = bool(self.settings.gemini_api_key)
             self.settings.gemini_model = (
-                model_entry.get().strip() or "gemini-2.5-flash")
+                "auto" if model_mode_var.get()
+                == model_mode_labels["auto"]
+                else model_entry.get().strip() or "auto")
             self.settings.auto_final_transcribe = bool(final_var.get())
             self.settings.auto_diarization = bool(diar_var.get())
             self.settings.auto_check_update = bool(update_var.get())
@@ -2921,6 +2974,10 @@ class MeetingApp:
             if self.ai_progress_label is not None:
                 self.ai_progress_label.configure(text=message)
             self.set_status(message)
+        elif kind == "gemini_model_resolved":
+            if payload and payload != self.settings.gemini_model_resolved:
+                self.settings.gemini_model_resolved = payload
+                save_settings(self.settings)
         elif kind == "ai_done":
             self._set_online_light("ok")
             self._close_ai_progress()
@@ -2954,9 +3011,13 @@ class MeetingApp:
                     self.meeting.summary_override = text
                     self.store.save_meeting(self.meeting)
                     self._set_minutes_text(text)
+                    model_note = (
+                        f" ({self.settings.gemini_model_resolved})"
+                        if self._rewrite_via_gemini()
+                        and self.settings.gemini_model_resolved else "")
                     self._set_auto_ai_status(
-                        "Đã cập nhật biên bản bằng AI lúc "
-                        + datetime.now().strftime("%H:%M")
+                        "Đã cập nhật biên bản bằng AI" + model_note
+                        + " lúc " + datetime.now().strftime("%H:%M")
                         + "; nội dung mới sẽ tự viết lại tiếp.")
         elif kind == "auto_ai_error":
             self.ai_running = False

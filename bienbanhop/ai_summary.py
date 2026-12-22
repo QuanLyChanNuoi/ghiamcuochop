@@ -7,11 +7,12 @@ xác nhận trước. Mọi tính năng còn lại của app chạy hoàn toàn 
 from __future__ import annotations
 
 import json
-import ssl
+import urllib.error
 import urllib.request
 
+from . import gemini_models
 from .minutes import TEMPLATES, build_live_minutes
-from .models import Meeting, format_clock
+from .models import Meeting
 
 _API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -20,7 +21,7 @@ def build_prompt(meeting: Meeting, organization: str) -> str:
     template = TEMPLATES.get(meeting.template, TEMPLATES["giao_ban"])
     live = build_live_minutes(meeting)
     transcript = "\n".join(
-        f"[{format_clock(seg.start)}] {seg.speaker}: {seg.text}"
+        f"{seg.speaker}: {seg.text}"
         for seg in meeting.speech_segments
     )
     actions = "\n".join(
@@ -33,14 +34,24 @@ def build_prompt(meeting: Meeting, organization: str) -> str:
         f"Hãy viết {template['label'].lower()} hoàn chỉnh, đúng thể thức văn bản "
         "hành chính, từ bản chép lời dưới đây.\n"
         "Yêu cầu bắt buộc:\n"
-        "- Giữ nguyên mọi số liệu, tên riêng, ngày tháng; tuyệt đối không bịa "
-        "thêm thông tin không có trong bản chép lời.\n"
-        "- Sửa lỗi chính tả do nhận diện giọng nói, viết lại câu cho mạch lạc, "
-        "trang trọng nhưng không đổi ý người phát biểu.\n"
-        "- Cấu trúc: thông tin cuộc họp; diễn biến và ý kiến phát biểu theo "
-        "từng người/từng nội dung; kết luận và các nội dung đã thống nhất; "
-        "phân công thực hiện (nội dung, người thực hiện, thời hạn); khó khăn, "
-        "vướng mắc, kiến nghị; chữ ký thư ký và chủ trì.\n"
+        "- TÓM TẮT, không chép nguyên văn bản chép lời: diễn biến là các ý "
+        "chính đã chắt lọc, tối đa khoảng 1/3 bản chép lời, văn phong hành "
+        "chính trang trọng, mạch lạc.\n"
+        "- Giữ nguyên chính xác mọi số liệu, tên riêng, ngày tháng, số hiệu "
+        "văn bản; tuyệt đối không bịa thêm thông tin không có trong bản "
+        "chép lời, không suy diễn ngoài nội dung đã nói.\n"
+        "- Bỏ từ đệm, câu lặp; sửa lỗi chính tả do nhận diện giọng nói "
+        "nhưng không đổi ý người phát biểu. Không ghi mốc thời gian dạng "
+        "[00:12] trong biên bản.\n"
+        "- Cấu trúc: thông tin cuộc họp; diễn biến gồm \"1. Tóm tắt nội "
+        "dung chính\" (gạch đầu dòng các ý chính) và \"2. Ý kiến phát "
+        "biểu\" (mỗi người một mục duy nhất dạng \"- Tên người nói: ý kiến "
+        "đã tóm tắt cô đọng\", gộp mọi lượt phát biểu của cùng một người); "
+        "kết luận và phân công thực hiện; khó khăn, vướng mắc, kiến nghị; "
+        "chữ ký thư ký và chủ trì.\n"
+        "- Kết luận và phân công CHỈ ghi khi cuộc họp thật sự nêu rõ (chủ "
+        "trì kết luận, thống nhất, giao việc cụ thể); không tự suy ra từ ý "
+        "kiến thảo luận. Không có thì ghi \"(chưa ghi nhận)\".\n"
         "- Chỉ trả về nội dung biên bản, không giải thích thêm.\n\n"
         f"Cơ quan: {organization}\n"
         f"Tên cuộc họp: {meeting.title}\n"
@@ -54,19 +65,24 @@ def build_prompt(meeting: Meeting, organization: str) -> str:
     )
 
 
-def rewrite_minutes_with_gemini(
-    meeting: Meeting,
-    organization: str,
-    api_key: str,
-    model: str = "gemini-2.5-flash",
-    timeout: int = 90,
-) -> str:
-    if not api_key.strip():
-        raise ValueError("Chưa nhập khóa API Gemini trong Cài đặt.")
-    if not meeting.speech_segments:
-        raise ValueError("Chưa có nội dung phát biểu để viết biên bản.")
+def _google_error_detail(exc: Exception) -> str:
+    """Rút thông báo lỗi của Google (nếu có) cho dễ hiểu."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            data = json.loads(exc.read().decode("utf-8"))
+            message = str(data.get("error", {}).get("message") or "")
+            if message:
+                return f"HTTP {exc.code}: {message}"
+        except Exception:
+            pass
+        return f"HTTP {exc.code}"
+    return str(exc)
+
+
+def _rewrite_once(prompt: str, api_key: str, model: str,
+                  timeout: int, opener=None) -> str:
     payload = {
-        "contents": [{"parts": [{"text": build_prompt(meeting, organization)}]}],
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.2},
     }
     request = urllib.request.Request(
@@ -78,7 +94,10 @@ def rewrite_minutes_with_gemini(
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context(cafile=__import__("certifi").where())) as response:
+    open_fn = opener or (
+        lambda req, timeout=timeout: urllib.request.urlopen(
+            req, timeout=timeout, context=gemini_models.ssl_context()))
+    with open_fn(request, timeout=timeout) as response:
         data = json.loads(response.read().decode("utf-8"))
     try:
         parts = data["candidates"][0]["content"]["parts"]
@@ -88,3 +107,50 @@ def rewrite_minutes_with_gemini(
     if not text:
         raise ValueError("Gemini trả về nội dung trống.")
     return text
+
+
+def rewrite_minutes_with_gemini(
+    meeting: Meeting,
+    organization: str,
+    api_key: str,
+    model: str = gemini_models.AUTO,
+    timeout: int = 90,
+    opener=None,
+    on_model_used=None,
+    cache_path: str | None = None,
+) -> str:
+    """Viết lại biên bản bằng Gemini.
+
+    ``model="auto"`` (mặc định): tự chọn mô hình Flash miễn phí tốt
+    nhất khóa này dùng được; mô hình đầu không tồn tại/hết hạn mức
+    thì tự lùi mô hình kế tiếp (tối đa 3). Tự nhập tên mô hình thì
+    chỉ dùng đúng mô hình đó. ``on_model_used`` được gọi với tên mô
+    hình đã viết thành công để giao diện hiện/nhớ lại.
+    """
+    if not api_key.strip():
+        raise ValueError("Chưa nhập khóa API Gemini trong Cài đặt.")
+    if not meeting.speech_segments:
+        raise ValueError("Chưa có nội dung phát biểu để viết biên bản.")
+    prompt = build_prompt(meeting, organization)
+    candidates = gemini_models.resolve_candidates(
+        api_key, model, opener=opener, cache_path=cache_path)[:3]
+    errors: list[str] = []
+    for candidate in candidates:
+        try:
+            text = _rewrite_once(prompt, api_key, candidate,
+                                 timeout, opener=opener)
+        except Exception as exc:
+            errors.append(f"{candidate}: {_google_error_detail(exc)}")
+            continue
+        if on_model_used is not None:
+            try:
+                on_model_used(candidate)
+            except Exception:
+                pass
+        return text
+    raise ValueError(
+        "Không viết lại được bằng Gemini (đã thử "
+        + ", ".join(candidates) + "). Lỗi gần nhất: "
+        + (errors[-1] if errors else "không rõ")
+        + ". Kiểm tra khóa API/mạng, hoặc chuyển nguồn API trong "
+          "Cài đặt.")

@@ -88,7 +88,14 @@ class Settings:
     # lời) và viết lại biên bản, không còn công tắc/ô khóa thứ hai.
     ai_enabled: bool = False
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    # Mô hình Gemini viết lại biên bản: "auto" (mặc định, khuyên dùng)
+    # = tự chọn mô hình Flash miễn phí tốt nhất khóa dùng được, lỗi
+    # thì tự lùi mô hình kế tiếp; hoặc tự nhập tên mô hình cụ thể.
+    # Cài đặt cũ đã tự nhập tên mô hình vẫn giữ nguyên.
+    gemini_model: str = "auto"
+    # Mô hình tự động đã chọn/viết thành công gần nhất (để hiện trong
+    # Cài đặt "Đang dùng: ... (tự động)").
+    gemini_model_resolved: str = ""
     # AI online MIỄN PHÍ (Groq Free) + tự chuyển đổi offline. Mặc định
     # tắt: chỉ khi người dùng tự nhập khóa miễn phí và bật cho phép thì
     # âm thanh/nội dung mới được gửi ra ngoài khi có mạng. Hết hạn mức
@@ -120,6 +127,8 @@ class Settings:
     def __post_init__(self) -> None:
         self.gemini_api_key = (self.gemini_api_key or "").strip()
         self.ai_enabled = bool(self.gemini_api_key)
+        if not (self.gemini_model or "").strip():
+            self.gemini_model = "auto"
         if self.online_source not in ("cloudflare", "groq", "gemini_live"):
             self.online_source = "groq" if self.use_personal_api else "cloudflare"
         self.use_personal_api = self.online_source == "groq"
