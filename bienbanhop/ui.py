@@ -385,8 +385,14 @@ class MeetingApp:
         online_ready = bool(self.settings.online_enabled and key)
         if online_ready:
             source = online_ai.online_source_label(self.settings)
+            counts = online_ai.usage_counts()
             self.mode_badge.configure(
-                text=f"  🌐 ONLINE MIỄN PHÍ · {source} · lỗi tự về offline  ")
+                text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
+                      f"chép {counts['stt_requests']}/"
+                      f"{online_ai.DAILY_STT_REQUESTS}, viết lại "
+                      f"{counts['chat_requests']}/"
+                      f"{online_ai.DAILY_CHAT_REQUESTS} lượt · "
+                      "lỗi tự về offline  "))
         else:
             self.mode_badge.configure(
                 text="  🏠 XỬ LÝ CỤC BỘ (offline)  ")
@@ -1837,7 +1843,7 @@ class MeetingApp:
 
         def worker() -> None:
             try:
-                models = online_ai.check_groq(
+                models, rate_limit = online_ai.check_online(
                     key, base_url=base_url,
                     client_id=self.settings.client_id)
             except Exception as exc:
@@ -1862,7 +1868,9 @@ class MeetingApp:
                    f"Lưu ý: chép lời={'có' if stt_ok else 'không thấy'}, "
                    f"viết lại={'có' if chat_ok else 'không thấy'} "
                    "trong danh sách mô hình của nguồn này. ")
-                + online_ai.usage_summary()))
+                + online_ai.usage_summary(
+                    source,
+                    rate_limit if source == "groq" else None)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2074,6 +2082,14 @@ class MeetingApp:
                     "giữ nguyên. Bấm \"Kiểm tra kết nối online\" để thử "
                     "đúng nguồn Cloudflare.")
             source_hint.configure(text=text)
+            # Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại;
+            # giá trị đã nhập vẫn nằm trong widget nên không mất.
+            visible = online_ai.source_fields_visible(selected_source())
+            for name, frame in source_frames.items():
+                if visible[name]:
+                    frame.grid(row=18, column=0, sticky="ew")
+                else:
+                    frame.grid_remove()
 
         ctk.CTkSegmentedButton(
             body, values=list(source_labels.values()),
@@ -2084,17 +2100,61 @@ class MeetingApp:
             text_color=TEXT, command=refresh_source_hint,
         ).grid(row=16, column=0, sticky="ew")
         source_hint.grid(row=17, column=0, sticky="w", pady=(4, 0))
-        refresh_source_hint()
-        label(18, "Khóa API Groq cá nhân (dùng khi chọn nguồn Groq)")
-        groq_key_entry = entry(19, self.settings.groq_api_key,
-                               "Dán khóa Groq miễn phí (gsk_...)", show="•")
-        label(20, "Địa chỉ máy chủ chung Cloudflare (dùng khi chọn nguồn Cloudflare)")
-        proxy_url_entry = entry(21, self.settings.proxy_url,
+
+        def source_frame() -> ctk.CTkFrame:
+            frame = ctk.CTkFrame(body, fg_color="transparent")
+            frame.grid_columnconfigure(0, weight=1)
+            return frame
+
+        def frame_label(frame, text):
+            ctk.CTkLabel(frame, text=text,
+                         font=_font(12, bold=True)).pack(
+                             fill="x", anchor="w", pady=(10, 4))
+
+        def frame_entry(frame, value, placeholder="", show=None):
+            widget = ctk.CTkEntry(
+                frame, fg_color=CARD_ALT, border_color=BORDER,
+                text_color=TEXT, placeholder_text=placeholder, show=show)
+            widget.pack(fill="x")
+            if value:
+                widget.insert(0, value)
+            return widget
+
+        def frame_hint(frame, text):
+            ctk.CTkLabel(
+                frame, text=text, font=_font(11), text_color=MUTED,
+                wraplength=560, justify="left").pack(
+                    fill="x", anchor="w", pady=(4, 0))
+
+        # Khung Groq: chỉ hiện khi chọn nguồn Groq.
+        groq_frame = source_frame()
+        frame_label(groq_frame, "Khóa API Groq cá nhân")
+        groq_key_entry = frame_entry(
+            groq_frame, self.settings.groq_api_key,
+            "Dán khóa Groq miễn phí (gsk_...)", show="•")
+        frame_hint(
+            groq_frame,
+            "Chưa có khóa? Tạo khóa miễn phí tại "
+            "console.groq.com/keys (không cần thẻ thanh toán) rồi dán "
+            "vào ô trên. Khóa chỉ lưu trên máy này.")
+        # Khung Cloudflare: chỉ hiện khi chọn nguồn Cloudflare.
+        cloudflare_frame = source_frame()
+        frame_label(cloudflare_frame, "Địa chỉ máy chủ chung Cloudflare")
+        proxy_url_entry = frame_entry(
+            cloudflare_frame, self.settings.proxy_url,
             "https://tro-ly-bien-ban-hop.<tên>.workers.dev")
-        label(22, "Mã truy cập chung của máy chủ Cloudflare")
-        proxy_token_entry = entry(23, self.settings.proxy_token,
-                                  "Mã do người quản trị máy chủ cấp",
-                                  show="•")
+        frame_label(cloudflare_frame,
+                    "Mã truy cập chung của máy chủ Cloudflare")
+        proxy_token_entry = frame_entry(
+            cloudflare_frame, self.settings.proxy_token,
+            "Mã do người quản trị máy chủ cấp", show="•")
+        frame_hint(
+            cloudflare_frame,
+            "Địa chỉ + mã truy cập đã điền sẵn khi cài app, không cần "
+            "khóa riêng. Chỉ sửa khi người quản trị máy chủ cấp mã mới.")
+        source_frames = {"groq": groq_frame,
+                         "cloudflare": cloudflare_frame}
+        refresh_source_hint()
         label(24, "Chép lời khi ghi âm")
         stt_labels = {
             "auto": "Tự động: online miễn phí khi có Wi-Fi, lỗi tự về offline",
@@ -2117,7 +2177,10 @@ class MeetingApp:
                 proxy_url_entry.get(), proxy_token_entry.get()),
         ).pack(side="left")
         self.groq_status_label = ctk.CTkLabel(
-            body, text=online_ai.usage_summary(), font=_font(11),
+            body,
+            text=online_ai.usage_summary(
+                online_ai.online_source_of(self.settings)),
+            font=_font(11),
             text_color=MUTED,
             wraplength=560, justify="left",
         )

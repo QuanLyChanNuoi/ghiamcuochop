@@ -97,6 +97,16 @@ def online_source_label(settings) -> str:
     return ONLINE_SOURCE_LABELS[online_source_of(settings)]
 
 
+def source_fields_visible(source: str) -> dict[str, bool]:
+    """Trường nhập nào hiện trong Cài đặt theo nguồn API đang chọn.
+
+    Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại (giá trị đã
+    nhập vẫn được giữ trong widget, chuyển lại là thấy nguyên).
+    """
+    source = source if source in ONLINE_SOURCES else "cloudflare"
+    return {"groq": source == "groq", "cloudflare": source == "cloudflare"}
+
+
 def resolve_endpoint(settings) -> tuple[str, str, bool]:
     """Đường gọi theo nguồn đã chọn: (khóa/mã, base_url, máy chủ chung?).
 
@@ -157,15 +167,83 @@ def chat_quota_left() -> bool:
     return _load_usage()["chat_requests"] < DAILY_CHAT_REQUESTS
 
 
-def usage_summary() -> str:
-    usage = _load_usage()
-    return (
-        f"Hôm nay đã dùng online miễn phí: chép lời "
-        f"{usage['stt_requests']}/{DAILY_STT_REQUESTS} yêu cầu "
-        f"({usage['stt_seconds'] / 60:.0f} phút), viết lại "
-        f"{usage['chat_requests']}/{DAILY_CHAT_REQUESTS} yêu cầu. "
-        "Hết hạn mức app tự chuyển offline, không phát sinh phí."
+def _fmt_minutes(seconds: float) -> str:
+    minutes = seconds / 60
+    return f"{minutes:.0f}" if minutes >= 10 or minutes == int(minutes) \
+        else f"{minutes:.1f}"
+
+
+def format_usage_summary(usage: dict, source: str = "",
+                         rate_limit: dict | None = None) -> str:
+    """Dòng hạn mức đã dùng/cho phép, nói rõ nguồn gốc con số.
+
+    Số đã dùng là bộ đếm trên chính máy này; trần 600/300 là giới hạn
+    app tự đặt theo gói Free (nhà cung cấp không công bố số còn lại
+    qua các cổng này), trừ khi Groq trả header x-ratelimit-* thì hiện
+    thêm số còn lại do Groq báo.
+    """
+    text = (
+        "Đã dùng hôm nay trên máy này (app tự đếm; trần là giới hạn "
+        "app tự đặt theo gói Free): chép lời "
+        f"{usage.get('stt_requests', 0)}/{DAILY_STT_REQUESTS} lượt "
+        f"({_fmt_minutes(usage.get('stt_seconds', 0))}/"
+        f"{DAILY_STT_SECONDS // 60} phút âm thanh), viết lại "
+        f"{usage.get('chat_requests', 0)}/{DAILY_CHAT_REQUESTS} lượt."
     )
+    if source == "cloudflare":
+        text += (" Máy chủ chung còn phục vụ máy khác nên hạn mức "
+                 "chung thực tế có thể hết sớm hơn số trên.")
+    if rate_limit:
+        parts = []
+        if rate_limit.get("remaining_requests") is not None:
+            limit = rate_limit.get("limit_requests")
+            parts.append(
+                f"{rate_limit['remaining_requests']}"
+                + (f"/{limit}" if limit else "") + " yêu cầu")
+        if rate_limit.get("remaining_tokens") is not None:
+            limit = rate_limit.get("limit_tokens")
+            parts.append(
+                f"{rate_limit['remaining_tokens']}"
+                + (f"/{limit}" if limit else "") + " token")
+        if parts:
+            text += (" Groq báo còn lại trong cửa sổ giới hạn hiện "
+                     "tại: " + ", ".join(parts) + ".")
+    text += " Hết hạn mức app tự chuyển offline, không phát sinh phí."
+    return text
+
+
+def usage_counts() -> dict:
+    """Số đã dùng hôm nay trên máy này (cho huy hiệu góc trên)."""
+    usage = _load_usage()
+    return {"stt_requests": usage.get("stt_requests", 0),
+            "stt_seconds": usage.get("stt_seconds", 0),
+            "chat_requests": usage.get("chat_requests", 0)}
+
+
+def usage_summary(source: str = "",
+                  rate_limit: dict | None = None) -> str:
+    return format_usage_summary(_load_usage(), source, rate_limit)
+
+
+def parse_rate_limit_headers(headers) -> dict:
+    """Lấy x-ratelimit-* (Groq) từ header phản hồi, thiếu thì bỏ qua."""
+    if headers is None:
+        return {}
+    try:
+        items = headers.items()
+    except AttributeError:
+        return {}
+    raw = {str(k).lower(): str(v).strip() for k, v in items}
+    result = {}
+    for field, header in (
+            ("limit_requests", "x-ratelimit-limit-requests"),
+            ("remaining_requests", "x-ratelimit-remaining-requests"),
+            ("limit_tokens", "x-ratelimit-limit-tokens"),
+            ("remaining_tokens", "x-ratelimit-remaining-tokens")):
+        value = raw.get(header, "")
+        if value.isdigit():
+            result[field] = int(value)
+    return result
 
 
 def _record(kind: str, seconds: float = 0) -> None:
@@ -247,8 +325,10 @@ def _headers(api_key: str, client_id: str = "",
     return headers
 
 
-def check_groq(api_key: str, timeout: float = 8, opener=None,
-               base_url: str = GROQ_BASE, client_id: str = "") -> list[str]:
+def check_online(api_key: str, timeout: float = 8, opener=None,
+                 base_url: str = GROQ_BASE,
+                 client_id: str = "") -> tuple[list[str], dict]:
+    """Kiểm tra kết nối: (danh sách mô hình, header x-ratelimit-*)."""
     request = urllib.request.Request(
         f"{base_url.rstrip('/')}/models",
         headers=_headers(api_key, client_id),
@@ -256,7 +336,16 @@ def check_groq(api_key: str, timeout: float = 8, opener=None,
     )
     with _open(request, timeout, opener) as response:
         data = json.loads(response.read().decode("utf-8"))
-    return [str(item.get("id", "")) for item in data.get("data", [])]
+        headers = getattr(response, "headers", None)
+        if headers is None and hasattr(response, "info"):
+            headers = response.info()
+    models = [str(item.get("id", "")) for item in data.get("data", [])]
+    return models, parse_rate_limit_headers(headers)
+
+
+def check_groq(api_key: str, timeout: float = 8, opener=None,
+               base_url: str = GROQ_BASE, client_id: str = "") -> list[str]:
+    return check_online(api_key, timeout, opener, base_url, client_id)[0]
 
 
 def wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
