@@ -228,49 +228,52 @@ class MeetingApp:
         self._build_status_bar()
 
     def _build_header(self) -> None:
+        # Header lưới 2 dòng cân hai bên:
+        #   dòng 1: tiêu đề app          | các nút Cập nhật/Cài đặt/Tối
+        #   dòng 2: bản quyền · tác giả  | huy hiệu trạng thái online
+        # Hai dòng cùng chiều cao cố định (34/24, tự co theo tỉ lệ màn
+        # hình) để trái-phải thẳng hàng, không bên nào cao thấp lệch nhau.
         header = ctk.CTkFrame(self.root, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 2))
-        title_block = ctk.CTkFrame(header, fg_color="transparent")
-        title_block.pack(side="left")
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 6))
+        header.grid_columnconfigure(0, weight=1)
+        header.grid_columnconfigure(1, weight=0)
         ctk.CTkLabel(
-            title_block, text=f"🎙  {APP_NAME}",
-            font=_font(19, bold=True), text_color=TEXT,
-        ).pack(anchor="w")
+            header, text=f"🎙  {APP_NAME}", height=34,
+            font=_font(19, bold=True), text_color=TEXT, anchor="w",
+        ).grid(row=0, column=0, sticky="ew")
         ctk.CTkLabel(
-            title_block,
+            header, height=24,
             text=f"{COPYRIGHT_LINE}  ·  {AUTHOR_LINE}",
-            font=_font(11), text_color=MUTED,
-        ).pack(anchor="w", pady=(1, 0))
-        # Góc phải chia 2 dòng: dòng 1 các nút, dòng 2 huy hiệu online
-        # (dài, có số lượt dùng) để không chen với tiêu đề bên trái.
-        header_right = ctk.CTkFrame(header, fg_color="transparent")
-        header_right.pack(side="right", padx=(12, 0))
-        header_actions = ctk.CTkFrame(header_right, fg_color="transparent")
-        header_actions.pack(anchor="e")
+            font=_font(11), text_color=MUTED, anchor="w",
+        ).grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        header_actions = ctk.CTkFrame(header, fg_color="transparent")
+        header_actions.grid(row=0, column=1, sticky="e", padx=(16, 0))
         self.update_button = ctk.CTkButton(
-            header_actions, text=f"Cập nhật · v{APP_VERSION}", width=150,
+            header_actions, text=f"Cập nhật · v{APP_VERSION}",
+            width=150, height=34,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.check_updates(manual=True),
         )
         self.update_button.pack(side="left")
         ctk.CTkButton(
-            header_actions, text="⚙ Cài đặt", width=92,
+            header_actions, text="⚙ Cài đặt", width=92, height=34,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.open_settings,
         ).pack(side="left", padx=(8, 0))
         self.theme_button = ctk.CTkButton(
             header_actions,
             text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
-            width=76, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            width=76, height=34, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
             text_color=TEXT, command=self._toggle_theme,
         )
         self.theme_button.pack(side="left", padx=(8, 0))
         self.mode_badge = ctk.CTkLabel(
-            header_right, text="  ● XỬ LÝ CỤC BỘ  ",
+            header, text="  ● XỬ LÝ CỤC BỘ  ", height=24,
             font=_font(11, bold=True), text_color=GREEN,
             fg_color=ACCENT_SOFT, corner_radius=10, anchor="e",
         )
-        self.mode_badge.pack(fill="x", pady=(4, 0))
+        self.mode_badge.grid(row=1, column=1, sticky="ew",
+                             padx=(16, 0), pady=(4, 0))
         self._refresh_mode_badge()
 
     def _build_left(self, main) -> None:
