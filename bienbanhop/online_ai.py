@@ -253,6 +253,65 @@ def usage_summary(source: str = "",
                   rate_limit: dict | None = None) -> str:
     return format_usage_summary(_load_usage(), source, rate_limit)
 
+def badge_model_label(settings) -> str:
+    """Tên nguồn + mô hình ngắn gọn cho huy hiệu góc trên."""
+    source = online_source_of(settings)
+    if source == "gemini_live":
+        return "Gemini Transcribe Live streaming"
+    if source == "groq":
+        model = (getattr(settings, "groq_stt_model", "") or "").strip() \
+            or DEFAULT_GROQ_STT_MODEL
+        return f"Groq {model}"
+    return "Cloudflare Workers AI (Whisper+Qwen)"
+
+
+def badge_usage_text(settings, usage: dict | None = None) -> str:
+    """Lượt miễn phí đã dùng/cho phép hôm nay, đủ ngắn cho huy hiệu."""
+    counts = usage if usage is not None else usage_counts()
+    if online_source_of(settings) == "gemini_live":
+        minutes = counts.get("gemini_live_seconds", 0) / 60
+        shown = f"{minutes:.1f}".replace(".", ",")
+        return f"hôm nay đã streaming {shown} phút"
+    return (f"hôm nay chép {counts.get('stt_requests', 0)}/"
+            f"{DAILY_STT_REQUESTS}, viết lại "
+            f"{counts.get('chat_requests', 0)}/{DAILY_CHAT_REQUESTS} lượt")
+
+
+def badge_text(settings, state: str = "idle",
+               usage: dict | None = None, phase: bool = True) -> str:
+    """Chữ huy hiệu góc trên: LUÔN có trạng thái + nguồn/mô hình +
+    lượt dùng miễn phí, kể cả khi đang gửi/kiểm tra/lỗi/offline.
+
+    Trước đây các trạng thái đèn (ok/error/đang gửi) ghi đè huy hiệu
+    bằng dòng ngắn nên mất tên mô hình và số lượt đã dùng.
+    """
+    source = online_source_of(settings)
+    key, _base_url, _using_proxy = resolve_endpoint(settings)
+    ready = bool(getattr(settings, "online_enabled", False) and key)
+    fallback = ("lỗi tự về đường dự phòng" if source == "gemini_live"
+                else "lỗi tự về offline")
+    if state == "ok":
+        status, suffix = "🟢 ONLINE THÀNH CÔNG", fallback
+    elif state == "sending":
+        status = f"{'🟢' if phase else '⚪'} ĐANG GỬI ONLINE"
+        suffix = fallback
+    elif state == "checking":
+        status = f"{'🟢' if phase else '⚪'} ĐANG KIỂM TRA"
+        suffix = fallback
+    elif state == "error":
+        status = "🔴 ONLINE LỖI"
+        suffix = ("đang dùng đường dự phòng" if source == "gemini_live"
+                  else "đang dự phòng offline")
+    elif ready:
+        status, suffix = "🌐 ONLINE MIỄN PHÍ", fallback
+    else:
+        status = "🏠 OFFLINE"
+        suffix = ("chưa bật AI online trong Cài đặt"
+                  if not getattr(settings, "online_enabled", False)
+                  else "chưa có khóa/mã của nguồn đang chọn")
+    return (f"  {status} · {badge_model_label(settings)} · "
+            f"{badge_usage_text(settings, usage)} · {suffix}  ")
+
 
 def parse_rate_limit_headers(headers) -> dict:
     """Lấy x-ratelimit-* (Groq) từ header phản hồi, thiếu thì bỏ qua."""

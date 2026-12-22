@@ -277,7 +277,7 @@ class MeetingApp:
         self.theme_button.pack(side="left", padx=(8, 0))
         self.mode_badge = ctk.CTkLabel(
             header, text="  ● XỬ LÝ CỤC BỘ  ", height=24,
-            font=_font(11, bold=True), text_color=GREEN,
+            font=_font(10, bold=True), text_color=GREEN,
             fg_color=ACCENT_SOFT, corner_radius=10, anchor="e",
         )
         self.mode_badge.grid(row=1, column=1, sticky="ew",
@@ -377,58 +377,59 @@ class MeetingApp:
         self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
         self.agenda_frame.grid(row=16, column=0, sticky="ew", pady=(6, 0))
 
+    def _badge_usage_counts(self) -> dict:
+        """Lượt dùng cho huy hiệu, cộng phút Gemini đang streaming."""
+        counts = online_ai.usage_counts()
+        if getattr(self, "_gemini_streamer", None) is not None:
+            live = max(0.0, self.recorder.elapsed
+                       - getattr(self, "_gemini_started_elapsed", 0.0))
+            counts["gemini_live_seconds"] = (
+                counts.get("gemini_live_seconds", 0) + live)
+        return counts
+
+    def _render_mode_badge(self, state: str, phase: bool = True) -> None:
+        """Vẽ huy hiệu: luôn có trạng thái + mô hình + lượt dùng."""
+        color = (RECORD_RED if state == "error"
+                 else GREEN if phase or state not in ("checking", "sending")
+                 else MUTED)
+        self.mode_badge.configure(
+            text=online_ai.badge_text(
+                self.settings, state,
+                usage=self._badge_usage_counts(), phase=phase),
+            text_color=color)
+
     def _set_online_light(self, state: str) -> None:
         """Đèn trạng thái online ở huy hiệu góc trên phải."""
         self._online_light = state
-        if state == "ok":
-            self.mode_badge.configure(
-                text="  🟢 ONLINE THÀNH CÔNG · lỗi tự về offline  ",
-                text_color=GREEN)
-        elif state == "error":
-            self.mode_badge.configure(
-                text="  🔴 ONLINE LỖI · đang xử lý cục bộ  ",
-                text_color=RECORD_RED)
-        elif state in ("checking", "sending"):
+        if state in ("checking", "sending"):
             self._blink_online_light()
         else:
-            self._refresh_mode_badge()
+            self._render_mode_badge(state)
 
     def _blink_online_light(self, phase: bool = True) -> None:
-        """Đèn chớp khi đang gửi dữ liệu lên online."""
+        """Đèn chớp khi đang gửi/kiểm tra; chữ vẫn đủ mô hình + lượt."""
         if getattr(self, "_online_light", "") not in ("checking", "sending"):
             return
-        label = ("ĐANG KIỂM TRA ONLINE..." if self._online_light == "checking"
-                 else "ĐANG GỬI LÊN ONLINE...")
-        self.mode_badge.configure(
-            text=f"  {'🟢' if phase else '⚪'} {label}  ",
-            text_color=GREEN if phase else MUTED)
+        self._render_mode_badge(self._online_light, phase=phase)
         self.root.after(450, lambda: self._blink_online_light(not phase))
 
     def _refresh_mode_badge(self) -> None:
-        """Huy hiệu góc trên: cho biết chép lời/viết lại đang đi đường nào."""
-        key, _base_url, _using_proxy = online_ai.resolve_endpoint(
-            self.settings)
-        online_ready = bool(self.settings.online_enabled and key)
-        if online_ready:
-            source = online_ai.online_source_label(self.settings)
-            counts = online_ai.usage_counts()
-            if online_ai.online_source_of(self.settings) == "gemini_live":
-                minutes = counts.get("gemini_live_seconds", 0) / 60
-                self.mode_badge.configure(
-                    text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
-                          f"đã streaming {minutes:.0f} phút · "
-                          "lỗi tự về đường dự phòng  "))
-            else:
-                self.mode_badge.configure(
-                    text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
-                          f"chép {counts['stt_requests']}/"
-                          f"{online_ai.DAILY_STT_REQUESTS}, viết lại "
-                          f"{counts['chat_requests']}/"
-                          f"{online_ai.DAILY_CHAT_REQUESTS} lượt · "
-                          "lỗi tự về offline  "))
-        else:
-            self.mode_badge.configure(
-                text="  🏠 XỬ LÝ CỤC BỘ (offline)  ")
+        """Huy hiệu góc trên: nguồn/mô hình đang dùng + lượt miễn phí."""
+        self._online_light = "idle"
+        self._render_mode_badge("idle")
+        if not getattr(self, "_badge_tick_started", False):
+            self._badge_tick_started = True
+            self.root.after(5000, self._badge_tick)
+
+    def _badge_tick(self) -> None:
+        """Cập nhật lượt dùng trực tiếp mỗi 5 giây (kể cả streaming)."""
+        try:
+            state = getattr(self, "_online_light", "idle")
+            if state not in ("checking", "sending"):
+                self._render_mode_badge(state)
+            self.root.after(5000, self._badge_tick)
+        except Exception:
+            pass  # cửa sổ đã đóng
 
     def _form_entry(self, parent, row, placeholder):
         entry = ctk.CTkEntry(parent, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder)
