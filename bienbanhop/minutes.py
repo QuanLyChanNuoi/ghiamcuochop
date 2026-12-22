@@ -152,6 +152,34 @@ def classify(text: str) -> set[str]:
     return kinds
 
 
+# Cache phân tích từng câu: biên bản dựng lại mỗi vài giây trong lúc
+# họp, quét regex phân loại/làm sạch lại toàn bộ 500 câu tốn >100ms
+# trên máy này (máy yếu nhân 3-5 lần) và chạy trên luồng giao diện
+# làm toàn bộ app đứng hình. Câu không đổi thì dùng lại kết quả cũ;
+# khóa gồm id + nội dung nên sửa chữ là tự tính lại.
+_SEGMENT_CACHE: dict = {}
+_SEGMENT_CACHE_MAX = 4000
+
+
+def _cached_segment_analysis(seg) -> tuple:
+    key = (seg.id, hash(seg.text))
+    hit = _SEGMENT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    kinds = classify(seg.text)
+    clean = _sentence(seg.text)
+    units = []
+    for unit in _split_units(seg.text):
+        cleaned = _clean_unit(unit)
+        if cleaned:
+            units.append(cleaned)
+    result = (kinds, clean, units)
+    if len(_SEGMENT_CACHE) >= _SEGMENT_CACHE_MAX:
+        _SEGMENT_CACHE.clear()
+    _SEGMENT_CACHE[key] = result
+    return result
+
+
 @dataclass
 class LiveMinutes:
     """Ảnh chụp biên bản trực tiếp tại một thời điểm của cuộc họp."""
@@ -198,8 +226,7 @@ def build_live_minutes(meeting: Meeting) -> LiveMinutes:
             continue
         if seg.kind != "speech" or not seg.text.strip():
             continue
-        kinds = classify(seg.text)
-        clean = _sentence(seg.text)
+        kinds, clean, _units = _cached_segment_analysis(seg)
         if "decision" in kinds:
             decision_texts.append(clean)
             live.decisions.append(Decision(clean, seg.id))
@@ -290,7 +317,18 @@ def _split_units(text: str) -> list[str]:
     return units
 
 
+# Điểm câu + tập từ cũng cache theo nội dung: _select_units chấm
+# điểm MỌI câu mỗi lần dựng biên bản (regex classify + từ khóa),
+# đây mới là phần nặng nhất khi họp dài (đo được ~80% thời gian).
+_SCORE_CACHE: dict = {}
+_WORD_SET_CACHE: dict = {}
+
+
 def _unit_score(text: str) -> int:
+    key = hash(text)
+    hit = _SCORE_CACHE.get(key)
+    if hit is not None:
+        return hit
     words = len(text.split())
     score = 4 * len(classify(text))
     score += min(3, len(_KEYWORD_RE.findall(text)))
@@ -300,11 +338,21 @@ def _unit_score(text: str) -> int:
         score += 2
     elif words < 6:
         score -= 3
+    if len(_SCORE_CACHE) >= _SEGMENT_CACHE_MAX:
+        _SCORE_CACHE.clear()
+    _SCORE_CACHE[key] = score
     return score
 
 
 def _word_set(text: str) -> set[str]:
-    return set(re.findall(r"\w+", text.lower()))
+    key = hash(text)
+    hit = _WORD_SET_CACHE.get(key)
+    if hit is None:
+        hit = set(re.findall(r"\w+", text.lower()))
+        if len(_WORD_SET_CACHE) >= _SEGMENT_CACHE_MAX:
+            _WORD_SET_CACHE.clear()
+        _WORD_SET_CACHE[key] = hit
+    return hit
 
 
 def _too_similar(text: str, chosen: list[str]) -> bool:
@@ -358,8 +406,7 @@ def extractive_summary(meeting: Meeting, max_sentences: int = 3) -> list[str]:
     units: list[tuple[int, str]] = []
     index = 0
     for seg in meeting.speech_segments:
-        for unit in _split_units(seg.text):
-            clean = _clean_unit(unit)
+        for clean in _cached_segment_analysis(seg)[2]:
             if len(clean.split()) >= 6:
                 units.append((index, clean))
             index += 1
@@ -387,8 +434,7 @@ def speaker_opinions(
         if speaker not in by_speaker:
             by_speaker[speaker] = []
             order.append(speaker)
-        for unit in _split_units(seg.text):
-            clean = _clean_unit(unit)
+        for clean in _cached_segment_analysis(seg)[2]:
             if len(clean.split()) >= 4:
                 by_speaker[speaker].append((index, clean))
             index += 1

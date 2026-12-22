@@ -9,6 +9,7 @@ Bố cục 3 cột phục vụ đúng luồng họp thật:
 from __future__ import annotations
 
 import copy
+import gc
 import os
 import queue
 import shutil
@@ -64,10 +65,15 @@ from .transcriber import (
     transcribe_file,
 )
 from .ui_stability import (
+    FrameTimeTracker,
+    LayoutUpdateCounter,
+    LevelWarningState,
     RateLimiter,
     TextGate,
     changed_bar_indexes,
+    diff_span,
     is_at_bottom,
+    tail_text,
     waveform_bars,
 )
 
@@ -107,26 +113,32 @@ def _font(size=13, bold=False):
                        weight="bold" if bold else "normal")
 
 
-def _bind_wraplength(container, label, pad=24, minimum=120):
+def _bind_wraplength(container, label, pad=24, minimum=120,
+                     freeze=None, registry=None):
     """Chữ tự xuống dòng theo bề ngang thật của khung chứa.
 
-    wraplength cố định là nguyên nhân chính gây tràn/chồng chữ trên
-    màn hình 13.3 inch: khung hẹp hơn số cố định thì chữ đè sang
-    widget bên cạnh. Gắn theo sự kiện Configure để luôn vừa khung,
-    nhưng gộp các sự kiện dồn dập và bỏ qua thay đổi dưới 8px: mỗi
-    lần đổi wraplength là một lần tính lại bố cục, hàng trăm nhãn
-    cùng đổi trong lúc họp dài làm giao diện chạy qua chạy lại.
+    wraplength cố định gây tràn chữ trên màn hình 13.3 inch, nhưng
+    đổi wraplength liên tục cũng là nguồn giật: mỗi lần đổi là một
+    lần tính lại bố cục, và trên Windows thanh cuộn hiện/ẩn làm bề
+    ngang khung dao động vài pixel, nhãn xuống dòng lại, khung đổi
+    cao, thanh cuộn lại đổi — vòng lặp chạy qua chạy lại. Vì vậy:
+    bỏ qua thay đổi dưới 16px, gộp sự kiện 500ms, và ĐÓNG BĂNG hẳn
+    trong lúc ghi âm (freeze) — chỉ áp dụng bề ngang mới khi cửa sổ
+    đã dừng kéo và không còn ghi âm, qua registry để vòng poll xả.
     """
     state = {"pending": None, "after": None}
 
-    def _flush():
+    def _flush(force=False):
         state["after"] = None
         width = state["pending"]
         if width is None:
             return
+        if freeze is not None and freeze() and not force:
+            return  # giữ pending, xả sau khi dừng ghi âm
+        state["pending"] = None
         try:
             current = int(label.cget("wraplength") or 0)
-            if abs(current - width) >= 8:
+            if abs(current - width) >= 16:
                 label.configure(wraplength=width)
         except Exception:
             pass
@@ -137,15 +149,20 @@ def _bind_wraplength(container, label, pad=24, minimum=120):
             current = int(label.cget("wraplength") or 0)
         except Exception:
             return
-        if abs(current - width) < 8:
+        if abs(current - width) < 16:
             return
         state["pending"] = width
+        if freeze is not None and freeze():
+            return
         if state["after"] is None:
             try:
-                state["after"] = label.after(120, _flush)
+                state["after"] = label.after(500, _flush)
             except Exception:
                 state["after"] = None
     container.bind("<Configure>", _apply, add="+")
+    if registry is not None:
+        registry.append(_flush)
+    return _flush
 
 
 class MeetingApp:
@@ -267,17 +284,40 @@ class MeetingApp:
         self._wave_center_item = None
         self._wave_bars_drawn: list[tuple] = []
         self._wave_size = (0, 0)
-        self._wave_limiter = RateLimiter(0.08)  # ~12 khung/giây
+        self._wave_limiter = RateLimiter(0.16)  # ~6 khung/giây, đủ mượt mà không giật
         self._panels_signature = None
         self._panels_refresh_at = 0.0
         self._badge_rendered: tuple | None = None
+        # Chống giật đợt 2 (máy thật v1.0.80 vẫn chạy qua chạy lại):
+        # đóng băng xuống dòng khi ghi âm, đếm cập nhật bố cục/phút
+        # ghi nhật ký chẩn đoán, cảnh báo âm lượng có trễ.
+        self._wraplength_flushers: list = []
+        self._layout_counter = LayoutUpdateCounter(window=60.0)
+        self._level_warning_state = LevelWarningState()
+        self._frozen_wrap_width: int | None = None
+        self._batching_events = False
+        # Việc nặng rời luồng giao diện: lưu SQLite + dựng biên bản
+        # theo luật chạy luồng nền; hàng chép lời ảo hóa tối đa
+        # ~80 hàng hiện, câu cũ gập sau nút "Xem thêm".
+        self._save_queue: queue.Queue = queue.Queue()
+        self._save_thread = threading.Thread(
+            target=self._save_worker, daemon=True, name="autosave")
+        self._save_thread.start()
+        self._minutes_render_running = False
+        self._minutes_render_count = -1
+        self._row_limit = 60
+        self._hidden_segment_count = 0
+        self._show_more_button = None
+        self._word_count_cached = 0
+        self._pending_events: list = []
+        self._frame_tracker = FrameTimeTracker()
 
         self._build_layout()
         self.root.bind("<Configure>", self._on_root_configure)
         self._load_initial_meeting()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._bind_shortcuts()
-        self.root.after(120, self._poll)
+        self.root.after(250, self._poll)
         if self.settings.auto_check_update:
             self.root.after(1800, lambda: self.check_updates(manual=False))
 
@@ -304,12 +344,21 @@ class MeetingApp:
         self._pending_window_size = (event.width, event.height)
         if self._resize_after is not None:
             self.root.after_cancel(self._resize_after)
+        # Chờ cửa sổ dừng kéo hẳn (500ms) mới chỉnh tỷ lệ: chỉnh
+        # giữa chừng làm toàn bộ widget CustomTkinter vẽ lại.
         self._resize_after = self.root.after(
-            160, self._apply_responsive_scale)
+            500, self._apply_responsive_scale)
 
     def _apply_responsive_scale(self) -> None:
         """Đặt lại tỷ lệ giao diện theo kích thước cửa sổ hiện tại."""
         self._resize_after = None
+        if self.recorder.recording:
+            # Đóng băng tỷ lệ trong lúc ghi âm: set_widget_scaling
+            # vẽ lại TOÀN BỘ giao diện, là cú giật lớn nhất. Áp dụng
+            # ngay khi dừng ghi (kiểm tra lại mỗi giây).
+            self._resize_after = self.root.after(
+                1000, self._apply_responsive_scale)
+            return
         width, height = self._pending_window_size
         scale = compute_ui_scale(width, height)
         if scale == self.ui_scale:
@@ -404,13 +453,17 @@ class MeetingApp:
         header.grid(row=0, column=0, sticky="ew",
                     padx=10 if self.compact else 16, pady=(8, 4))
         header.grid_columnconfigure(0, weight=1)
-        header.grid_columnconfigure(1, weight=0)
+        # Cột huy hiệu bề ngang tối thiểu cố định: chữ huy hiệu đổi
+        # mỗi 5 giây (phút streaming/lượt dùng) không kéo cột tiêu
+        # đề co giãn, bản quyền xuống dòng lại.
+        header.grid_columnconfigure(
+            1, weight=0, minsize=430 if self.compact else 700)
         self._title_label = ctk.CTkLabel(
             header, text=f"🎙  {APP_NAME}",
             font=_font(15 if self.compact else 19, bold=True),
             text_color=TEXT, anchor="w", justify="left")
         self._title_label.grid(row=0, column=0, sticky="ew")
-        _bind_wraplength(header, self._title_label, pad=340)
+        self._bind_wrap(header, self._title_label, pad=340)
         self._copyright_label = ctk.CTkLabel(
             header,
             text=(f"{COPYRIGHT_LINE} · {AUTHOR_LINE}"),
@@ -418,7 +471,7 @@ class MeetingApp:
             text_color=MUTED, anchor="w", justify="left")
         self._copyright_label.grid(row=1, column=0, sticky="ew",
                                    pady=(2, 0))
-        _bind_wraplength(header, self._copyright_label, pad=340)
+        self._bind_wrap(header, self._copyright_label, pad=340)
         header_actions = ctk.CTkFrame(header, fg_color="transparent")
         header_actions.grid(row=0, column=1, sticky="e", padx=(16, 0))
         self.update_button = ctk.CTkButton(
@@ -444,7 +497,8 @@ class MeetingApp:
             header, text="  ● XỬ LÝ CỤC BỘ  ",
             font=_font(10, bold=True), text_color=GREEN,
             fg_color=ACCENT_SOFT, corner_radius=10, anchor="e",
-            justify="right", wraplength=460 if self.compact else 720,
+            justify="right", height=22,
+            wraplength=420 if self.compact else 690,
         )
         self.mode_badge.grid(row=1, column=1, sticky="ew",
                              padx=(10, 0), pady=(2, 0))
@@ -490,6 +544,7 @@ class MeetingApp:
             height=118 if self.compact else 150)
         self.library_frame.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.library_frame.grid_columnconfigure(0, weight=1)
+        self._stabilize_scrollbar(self.library_frame)
 
         info = ctk.CTkScrollableFrame(left, fg_color="transparent")
         info.grid(row=4, column=0, sticky="nsew", padx=6, pady=(0, 8))
@@ -566,6 +621,7 @@ class MeetingApp:
         if self._label_cache.get(key) == value:
             return
         self._label_cache[key] = value
+        self._layout_counter.record("label", time.monotonic())
         try:
             if text_color is None:
                 label.configure(text=text)
@@ -573,6 +629,78 @@ class MeetingApp:
                 label.configure(text=text, text_color=text_color)
         except Exception:
             pass
+
+    def _bind_wrap(self, container, label, pad=24, minimum=120):
+        """Gắn xuống dòng có đóng băng trong lúc ghi âm."""
+        return _bind_wraplength(
+            container, label, pad=pad, minimum=minimum,
+            freeze=lambda: self.recorder.recording,
+            registry=self._wraplength_flushers)
+
+    def _fixed_height(self, parent, height: int):
+        """Khung chiều cao cố định: nội dung đổi không đẩy bố cục.
+
+        Nhãn trạng thái/chữ tạm đổi số dòng theo nội dung là nguồn
+        giật chính: khung chép lời co/giãn mỗi câu. Khung cố định
+        đúng 2 dòng, nhãn bên trong pack fill, phần thừa bị cắt.
+        """
+        frame = ctk.CTkFrame(parent, fg_color="transparent",
+                             height=height)
+        frame.grid_propagate(False)
+        frame.pack_propagate(False)
+        return frame
+
+    def _stabilize_scrollbar(self, scrollable) -> None:
+        """Thanh cuộn luôn hiện, bề ngang cố định.
+
+        Thanh cuộn hiện/ẩn theo nội dung làm bề ngang khung dao
+        động, chữ xuống dòng lại thành vòng lặp giật trên Windows.
+        """
+        try:
+            # Chỉ cố định bề ngang, KHÔNG grid lại: thanh cuộn gốc
+            # nằm ở hàng 1 cột 1 của khung cha, grid sai hàng sẽ
+            # phá bố cục nội bộ của CTkScrollableFrame.
+            scrollable._scrollbar.configure(width=14)
+        except Exception:
+            pass
+
+    # -- lưu nền: SQLite commit không chặn luồng giao diện ----------
+    def _save_worker(self) -> None:
+        while True:
+            item = self._save_queue.get()
+            if item is None:
+                return
+            try:
+                kind, payload = item
+                if kind == "segment":
+                    meeting_id, segment, idx = payload
+                    self.store.save_segment(meeting_id, segment, idx)
+                elif kind == "meeting":
+                    self.store.save_meeting(payload)
+                elif kind == "flush":
+                    payload.set()
+            except Exception:
+                pass
+            finally:
+                self._save_queue.task_done()
+
+    def _queue_save_segment(self, segment) -> None:
+        self._save_queue.put((
+            "segment",
+            (self.meeting.id, copy.copy(segment),
+             int(segment.start * 100))))
+
+    def _queue_save_meeting(self) -> None:
+        snapshot = copy.copy(self.meeting)
+        snapshot.participants = list(self.meeting.participants)
+        snapshot.agenda = list(self.meeting.agenda)
+        snapshot.segments = []
+        self._save_queue.put(("meeting", snapshot))
+
+    def _flush_saves(self, timeout: float = 5.0) -> None:
+        done = threading.Event()
+        self._save_queue.put(("flush", done))
+        done.wait(timeout)
 
     def _badge_usage_counts(self) -> dict:
         """Lượt dùng cho huy hiệu, cộng phút Gemini đang streaming."""
@@ -664,7 +792,7 @@ class MeetingApp:
             text_color=ACCENT, anchor="w", justify="left",
             wraplength=300)
         self.record_status.pack(side="left", expand=True, fill="x")
-        _bind_wraplength(top_row, self.record_status, pad=110)
+        self._bind_wrap(top_row, self.record_status, pad=110)
         self.timer_label = ctk.CTkLabel(
             top_row, text="00:00",
             font=_font(21 if self.compact else 26, bold=True))
@@ -725,13 +853,15 @@ class MeetingApp:
         self.mic_menu.grid(row=1, column=2, sticky="ew", pady=(6, 0))
         if self.settings.microphone in mic_names:
             self.mic_menu.set(self.settings.microphone)
+        _warn_box = self._fixed_height(record_card, 18)
+        _warn_box.grid(row=3, column=0, columnspan=2,
+                       sticky="ew", padx=12, pady=(0, 6))
         self.level_warning = ctk.CTkLabel(
-            record_card, text="", font=_font(11, bold=True),
+            _warn_box, text="", font=_font(11, bold=True),
             text_color=AMBER, anchor="w", justify="left",
-            wraplength=320, height=16)
-        self.level_warning.grid(row=3, column=0, columnspan=2,
-                                sticky="ew", padx=12, pady=(0, 6))
-        _bind_wraplength(record_card, self.level_warning, pad=24)
+            wraplength=320, height=18)
+        self.level_warning.pack(fill="both", expand=True)
+        self._bind_wrap(record_card, self.level_warning, pad=24)
 
         speaker_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         speaker_card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -755,12 +885,14 @@ class MeetingApp:
                      else "Bản chép lời trực tiếp",
                      font=_font(13 if self.compact else 15, bold=True)
                      ).grid(row=0, column=0, sticky="w")
+        _live_box = self._fixed_height(head, 30)
+        _live_box.grid(row=0, column=1, sticky="ew", padx=(8, 6))
         self.live_status = ctk.CTkLabel(
-            head, text="", font=_font(10 if self.compact else 11),
+            _live_box, text="", font=_font(10 if self.compact else 11),
             text_color=MUTED, anchor="nw", justify="left",
-            wraplength=170, height=24)
-        self.live_status.grid(row=0, column=1, sticky="ew", padx=(8, 6))
-        _bind_wraplength(head, self.live_status, pad=280)
+            wraplength=170, height=30)
+        self.live_status.pack(fill="both", expand=True)
+        self._bind_wrap(head, self.live_status, pad=280)
         ctk.CTkButton(
             head, text="■ Dừng", width=60 if self.compact else 78,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
@@ -777,19 +909,25 @@ class MeetingApp:
         self.transcript_frame.grid(row=1, column=0, sticky="nsew",
                                    padx=10, pady=(0, 4))
         self.transcript_frame.grid_columnconfigure(0, weight=1)
+        self._stabilize_scrollbar(self.transcript_frame)
 
         # Dòng chữ tạm của streaming thật (Gemini Live): hiện dần
         # ngay khi đang nói, chốt câu xong thì xóa chữ. Chiều cao
         # giữ cố định và luôn chiếm chỗ: grid/grid_remove mỗi câu
         # làm khung chép lời nhảy lên xuống liên tục, rất nhức mắt
         # khi họp dài.
+        # Khung cố định đúng 2 dòng: chữ tạm dài thêm dòng không
+        # còn đẩy khung chép lời co lại (nguồn giật rõ nhất trên
+        # máy thật), chữ hiện chỉ giữ đoạn cuối vừa 2 dòng.
+        _partial_box = self._fixed_height(transcript_card, 42)
+        _partial_box.grid(row=2, column=0, sticky="ew",
+                          padx=12, pady=(0, 4))
         self.partial_label = ctk.CTkLabel(
-            transcript_card, text="", font=_font(12),
+            _partial_box, text="", font=_font(12),
             text_color=MUTED, wraplength=420, justify="left",
-            anchor="nw", height=30)
-        self.partial_label.grid(row=2, column=0, sticky="ew",
-                                padx=12, pady=(0, 4))
-        _bind_wraplength(transcript_card, self.partial_label, pad=36)
+            anchor="nw", height=42)
+        self.partial_label.pack(fill="both", expand=True)
+        self._bind_wrap(transcript_card, self.partial_label, pad=36)
 
         note_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
         note_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 6))
@@ -883,12 +1021,14 @@ class MeetingApp:
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.save_minutes_override,
         ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
+        _ai_box = self._fixed_height(tools, 32)
+        _ai_box.grid(row=2, column=0, columnspan=2, sticky="ew",
+                     pady=(4, 0))
         self.auto_ai_status = ctk.CTkLabel(
-            tools, text="", font=_font(10), text_color=MUTED, anchor="nw",
-            wraplength=240, justify="left", height=28)
-        self.auto_ai_status.grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        _bind_wraplength(tools, self.auto_ai_status, pad=24)
+            _ai_box, text="", font=_font(10), text_color=MUTED,
+            anchor="nw", wraplength=240, justify="left", height=32)
+        self.auto_ai_status.pack(fill="both", expand=True)
+        self._bind_wrap(tools, self.auto_ai_status, pad=24)
         self.minutes_text = ctk.CTkTextbox(
             minutes_tab, wrap="word",
             font=_font(11 if self.compact else 12),
@@ -905,6 +1045,7 @@ class MeetingApp:
             actions_tab, fg_color="transparent")
         self.actions_frame.grid(row=0, column=0, sticky="nsew")
         self.actions_frame.grid_columnconfigure(0, weight=1)
+        self._stabilize_scrollbar(self.actions_frame)
 
         stats_tab = self.tabs.add("Thống kê")
         stats_tab.grid_rowconfigure(0, weight=1)
@@ -913,18 +1054,21 @@ class MeetingApp:
             stats_tab, fg_color="transparent")
         self.stats_frame.grid(row=0, column=0, sticky="nsew")
         self.stats_frame.grid_columnconfigure(0, weight=1)
+        self._stabilize_scrollbar(self.stats_frame)
 
     def _build_status_bar(self) -> None:
         bar = ctk.CTkFrame(self.root, fg_color="transparent")
         bar.grid(row=2, column=0, sticky="ew",
                  padx=10 if self.compact else 16, pady=(0, 8))
         bar.grid_columnconfigure(0, weight=1)
+        _status_box = self._fixed_height(bar, 32)
+        _status_box.grid(row=0, column=0, sticky="ew")
         self.status_label = ctk.CTkLabel(
-            bar, text="Sẵn sàng", font=_font(11),
-            text_color=MUTED, anchor="w", justify="left",
-            wraplength=520)
-        self.status_label.grid(row=0, column=0, sticky="ew")
-        _bind_wraplength(bar, self.status_label,
+            _status_box, text="Sẵn sàng", font=_font(11),
+            text_color=MUTED, anchor="nw", justify="left",
+            wraplength=520, height=32)
+        self.status_label.pack(fill="both", expand=True)
+        self._bind_wrap(bar, self.status_label,
                          pad=300 if self.compact else 430)
         ctk.CTkLabel(
             bar,
@@ -1009,7 +1153,7 @@ class MeetingApp:
             "draft": "Bản nháp", "recording": "Đang ghi",
             "interrupted": "Ghi dở - đã khôi phục", "done": "Hoàn tất",
         }
-        for row, item in enumerate(meetings):
+        for row, item in enumerate(meetings[:30]):  # thư viện dài không dựng hàng trăm nút CTk
             frame = ctk.CTkFrame(self.library_frame, fg_color="transparent")
             frame.grid(row=row, column=0, sticky="ew", pady=2)
             frame.grid_columnconfigure(0, weight=1)
@@ -1116,6 +1260,7 @@ class MeetingApp:
         self._auto_ai_text = ""
         self._auto_ai_meeting_id = ""
         self._last_minutes_rendered = ""
+        self._row_limit = 60
         self._set_auto_ai_status("")
         meeting = self.meeting
         for entry, value in [
@@ -1191,7 +1336,7 @@ class MeetingApp:
                                 anchor="w", justify="left",
                                 wraplength=190)
             _lbl.grid(row=0, column=0, sticky="ew")
-            _bind_wraplength(frame, _lbl, pad=36)
+            self._bind_wrap(frame, _lbl, pad=36)
             ctk.CTkButton(
                 frame, text="✕", width=24, height=22, fg_color="transparent",
                 text_color=RECORD_RED, hover_color=BTN_HOVER,
@@ -1226,7 +1371,7 @@ class MeetingApp:
                                 font=_font(11), anchor="w",
                                 wraplength=190, justify="left")
             _lbl.grid(row=0, column=0, sticky="ew")
-            _bind_wraplength(frame, _lbl, pad=36)
+            self._bind_wrap(frame, _lbl, pad=36)
             ctk.CTkButton(
                 frame, text="✕", width=24, height=22, fg_color="transparent",
                 text_color=RECORD_RED, hover_color=BTN_HOVER,
@@ -1256,11 +1401,13 @@ class MeetingApp:
                 state = (active, self._speaker_color(name))
                 if getattr(button, "_chip_state", None) != state:
                     button._chip_state = state
+                    # Chỉ đổi màu, không đổi đậm/nhạt chữ: đổi font
+                    # làm chữ vẽ lại và bề ngang thẻ dao động.
+                    self._layout_counter.record(
+                        "speaker_chip", time.monotonic())
                     button.configure(
                         fg_color=state[1] if active else BTN_SOFT,
-                        text_color="white" if active else TEXT,
-                        font=_font(11 if getattr(self, "compact", False)
-                                   else 12, bold=active))
+                        text_color="white" if active else TEXT)
             return
         self._speaker_chip_names = list(names)
         for child in self.speaker_frame.winfo_children():
@@ -1406,6 +1553,9 @@ class MeetingApp:
                 "Windows (Cài đặt > Quyền riêng tư > Micro).")
             return
         self.transcriber.start()
+        # Tắt GC tự động trong lúc ghi: thu gom rác trên hàng nghìn
+        # widget gây khựng ngẫu nhiên; dọn một lần khi dừng ghi.
+        gc.disable()
         self._gemini_fallback = False
         self._gemini_banner = ""
         self._gemini_sliced_fallback = []
@@ -1469,6 +1619,9 @@ class MeetingApp:
             self._gemini_streamer = None
         self._set_partial_text("")
         duration = self.recorder.stop()
+        gc.enable()
+        threading.Thread(target=gc.collect, daemon=True).start()
+        self._flush_saves()
         self.transcriber.flush()
         self.meeting.duration_sec = duration
         self.meeting.ended_at = time.time()
@@ -1747,7 +1900,8 @@ class MeetingApp:
         và hiện bản mới nhất sau 250ms. Xóa chữ (chốt câu) thì hiện
         ngay. Nhãn luôn chiếm chỗ cố định nên bố cục không nhảy.
         """
-        shown_text = f"🎧 Đang nghe: {text}" if text else ""
+        shown_text = (f"🎧 Đang nghe: {tail_text(text, 220)}"
+                      if text else "")
         shown = self._partial_gate.offer(
             shown_text, time.monotonic(), force=not text)
         if shown is not None:
@@ -1794,28 +1948,48 @@ class MeetingApp:
         # Ghi nhận vị trí xem TRƯỚC khi thêm hàng: người dùng đang
         # cuộn lên đọc lại thì không giật xuống cuối mỗi câu mới.
         was_at_bottom = self._transcript_at_bottom()
+        _appended = (not self.meeting.segments
+                     or segment.start >= self.meeting.segments[-1].start)
         self.meeting.segments.append(segment)
-        self.meeting.segments.sort(key=lambda s: (s.start, s.created_at))
-        self.store.save_segment(
-            self.meeting.id, segment, int(segment.start * 100))
+        if not _appended:
+            self.meeting.segments.sort(
+                key=lambda s: (s.start, s.created_at))
+        if segment.kind == "speech":
+            self._word_count_cached += len(segment.text.split())
+        # Lưu nền: commit SQLite trên luồng giao diện mỗi câu là
+        # một cú khựng, nhất là đĩa chậm/máy yếu.
+        self._queue_save_segment(segment)
         # Chỉ thêm đúng một hàng, kể cả câu đến lệch thứ tự thời
         # gian (chèn trước hàng kế tiếp). Trước đây câu lệch thứ tự
         # dựng lại toàn bộ danh sách — họp dài hàng trăm câu thì
         # giao diện nhấp nháy và nhảy vị trí rõ rệt.
-        index = self.meeting.segments.index(segment)
+        index = (len(self.meeting.segments) - 1 if _appended
+                 else self.meeting.segments.index(segment))
+        if index < self._hidden_segment_count:
+            # Câu cũ nằm trong phần đã gập: dữ liệu đã lưu, không
+            # tạo hàng; bấm "Xem thêm" sẽ hiện.
+            self._hidden_segment_count += 1
+            self._update_show_more_button()
+            if not getattr(self, "_batching_events", False):
+                self.refresh_minutes_panels()
+            return
         before = None
         for later in self.meeting.segments[index + 1:]:
             before = self._segment_rows.get(later.id)
             if before is not None:
                 break
         self._add_segment_row(segment, before=before)
+        self._prune_transcript_rows()
+        self._layout_counter.record("segment_row", time.monotonic())
         if was_at_bottom and before is None:
             self._scroll_transcript_to_end()
+        if getattr(self, "_batching_events", False):
+            return  # vòng poll làm mới biên bản/trạng thái một lần
         self.refresh_minutes_panels()
         self.set_status(
             f"Đã tự lưu lúc {datetime.now().strftime('%H:%M:%S')} · "
             f"{len(self.meeting.speech_segments)} câu · "
-            f"{self.meeting.word_count} từ")
+            f"{self._word_count_cached} từ")
 
     # ------------------------------------------------------------------
     # Transcript
@@ -1825,7 +1999,10 @@ class MeetingApp:
             child.destroy()
         self._segment_rows = {}
         self._row_text_labels = {}
+        self._show_more_button = None
+        self._word_count_cached = self.meeting.word_count
         if not self.meeting.segments:
+            self._hidden_segment_count = 0
             ctk.CTkLabel(
                 self.transcript_frame,
                 text="Chưa có nội dung. Bấm “Bắt đầu ghi âm”, chọn người đang "
@@ -1835,9 +2012,80 @@ class MeetingApp:
                 wraplength=380, justify="left", anchor="w",
             ).pack(fill="x", padx=8, pady=10)
             return
-        for segment in self.meeting.segments:
+        # Ảo hóa: chỉ dựng hàng cho _row_limit câu mới nhất. Họp dài
+        # hàng trăm câu x 6 widget/hàng làm cuộn/vẽ lại nặng dần và
+        # toàn bộ giao diện giật; câu cũ gập sau nút "Xem thêm",
+        # dữ liệu vẫn đầy đủ trong cuộc họp/biên bản/xuất file.
+        visible = self.meeting.segments[-self._row_limit:]
+        self._hidden_segment_count = (
+            len(self.meeting.segments) - len(visible))
+        if self._hidden_segment_count:
+            self._update_show_more_button()
+        for segment in visible:
             self._add_segment_row(segment)
         self._scroll_transcript_to_end()
+
+    def _update_show_more_button(self) -> None:
+        hidden = self._hidden_segment_count
+        if hidden <= 0:
+            if self._show_more_button is not None:
+                try:
+                    self._show_more_button.destroy()
+                except Exception:
+                    pass
+                self._show_more_button = None
+            return
+        text = f"▲ Xem thêm {hidden} câu trước"
+        if self._show_more_button is None:
+            self._show_more_button = tk.Button(
+                self.transcript_frame, text=text,
+                font=self._tk_font(11, bold=True), bd=0, relief="flat",
+                bg=self._theme_color(ACCENT_SOFT),
+                fg=self._theme_color(ACCENT),
+                activebackground=self._theme_color(BTN_HOVER),
+                command=self._show_more_segments)
+            first_row = None
+            for segment in self.meeting.segments:
+                first_row = self._segment_rows.get(segment.id)
+                if first_row is not None:
+                    break
+            if first_row is not None:
+                self._show_more_button.pack(
+                    fill="x", padx=4, pady=4, before=first_row)
+            else:
+                self._show_more_button.pack(fill="x", padx=4, pady=4)
+        else:
+            try:
+                self._show_more_button.configure(text=text)
+            except Exception:
+                self._show_more_button = None
+
+    def _show_more_segments(self) -> None:
+        self._row_limit += 60
+        self._rebuild_transcript()
+
+    def _prune_transcript_rows(self) -> None:
+        """Gập hàng cũ nhất khi vượt 80 hàng hiện (họp dài)."""
+        if len(self._segment_rows) <= 80:
+            return
+        pruned = 0
+        for segment in self.meeting.segments:
+            if pruned >= 20 or len(self._segment_rows) <= 60:
+                break
+            row = self._segment_rows.pop(segment.id, None)
+            if row is None:
+                continue
+            self._row_text_labels.pop(segment.id, None)
+            try:
+                row.destroy()
+            except Exception:
+                pass
+            pruned += 1
+        if pruned:
+            self._hidden_segment_count += pruned
+            self._update_show_more_button()
+            self._layout_counter.record(
+                "prune_rows", time.monotonic())
 
     def _transcript_wrap_width(self) -> int:
         """Bề ngang xuống dòng cho chữ câu, tính một lần lúc tạo hàng.
@@ -1847,13 +2095,22 @@ class MeetingApp:
         sổ đổi kích thước xong, _apply_responsive_scale cập nhật một
         lượt duy nhất.
         """
+        # Đang ghi âm: đóng băng bề ngang xuống dòng. Khung chép lời
+        # đổi bề ngang vài pixel (thanh cuộn, nhãn trạng thái) làm
+        # mỗi hàng mới xuống dòng một kiểu, chiều cao hàng dao động
+        # và cả danh sách nhảy. Chỉ tính lại khi không ghi âm.
+        if self.recorder.recording and self._frozen_wrap_width:
+            return self._frozen_wrap_width
         try:
             width = self.transcript_frame.winfo_width()
         except Exception:
             width = 0
         if width > 200:
-            return max(width - (210 if self.compact else 260), 140)
-        return 260 if self.compact else 340
+            wrap = max(width - (170 if self.compact else 220), 140)
+        else:
+            wrap = 260 if self.compact else 340
+        self._frozen_wrap_width = wrap
+        return wrap
 
     def _theme_color(self, pair) -> str:
         """Màu thật từ cặp (sáng, tối) cho widget Tk thuần."""
@@ -1866,10 +2123,11 @@ class MeetingApp:
                 "bold" if bold else "normal")
 
     def _add_segment_row(self, segment: Segment, before=None) -> None:
-        # Xóa dòng hướng dẫn trống nếu còn.
+        # Xóa dòng hướng dẫn trống nếu còn (giữ nút Xem thêm).
         if not self._segment_rows:
             for child in self.transcript_frame.winfo_children():
-                child.destroy()
+                if child is not self._show_more_button:
+                    child.destroy()
         # Hàng chép lời dùng widget Tk thuần, không dùng
         # CustomTkinter: mỗi widget CTk là một canvas riêng, họp dài
         # hàng trăm câu thành hàng nghìn canvas trên máy yếu — tạo
@@ -1890,29 +2148,27 @@ class MeetingApp:
             frame.pack(fill="x", padx=4, pady=2, before=before)
         else:
             frame.pack(fill="x", padx=4, pady=2)
-        frame.grid_columnconfigure(3, weight=1)
-        # Vạch màu người nói bên trái thay viền quanh hàng.
-        tk.Frame(frame, bg=self._speaker_color(segment.speaker),
-                 width=4).grid(row=0, column=0, sticky="ns")
-        tk.Button(
-            frame, text=format_clock(segment.start),
-            font=self._tk_font(10), bg=bg, bd=0, relief="flat",
-            fg=self._theme_color(ACCENT),
-            activebackground=self._theme_color(BTN_HOVER),
-            command=lambda s=segment: self.play_from(s.start),
-        ).grid(row=0, column=1, sticky="n", padx=(2, 0), pady=4)
+        frame.grid_columnconfigure(1, weight=1)
         speaker_label = (
             "★ MỐC" if segment.kind == "bookmark"
             else "✎ Ghi chú" if segment.kind == "note"
             else segment.speaker
         )
-        tk.Label(
-            frame, text=speaker_label, font=self._tk_font(11, bold=True),
-            bg=bg, fg=self._speaker_color(segment.speaker),
+        # Gộp vạch màu + mốc giờ + tên người nói vào MỘT nút: hàng
+        # chép lời từ 6 widget xuống 4, tạo hàng nhanh hơn rõ trên
+        # máy yếu (đo được ~20ms/câu trước đây, họp dài khựng từng
+        # câu). Bấm vào vẫn phát lại từ mốc đó.
+        tk.Button(
+            frame,
+            text=f"{format_clock(segment.start)}\n{speaker_label}",
+            font=self._tk_font(10, bold=True), bg=bg, bd=0,
+            relief="flat", fg=self._speaker_color(segment.speaker),
+            activebackground=self._theme_color(BTN_HOVER),
+            anchor="nw", justify="left",
             width=12 if self.compact else 16,
-            anchor="nw", wraplength=80 if self.compact else 112,
-            justify="left").grid(
-            row=0, column=2, sticky="nw", padx=(2, 6), pady=6)
+            wraplength=84 if self.compact else 116,
+            command=lambda s=segment: self.play_from(s.start),
+        ).grid(row=0, column=0, sticky="nw", padx=(4, 6), pady=4)
         confidence = ""
         if segment.confidence is not None and segment.confidence < 0.55:
             confidence = "  ⚠ nghe chưa rõ, nên rà soát"
@@ -1922,20 +2178,20 @@ class MeetingApp:
             fg=self._theme_color(TEXT),
             anchor="nw", wraplength=self._transcript_wrap_width(),
             justify="left")
-        _txt.grid(row=0, column=3, sticky="nw", pady=6)
+        _txt.grid(row=0, column=1, sticky="nw", pady=6)
         self._row_text_labels[segment.id] = _txt
         tk.Button(
             frame, text="✎", font=self._tk_font(11), bg=bg, bd=0,
             relief="flat", fg=self._theme_color(MUTED),
             activebackground=self._theme_color(BTN_HOVER),
             command=lambda s=segment: self.edit_segment(s),
-        ).grid(row=0, column=4, sticky="n", pady=4)
+        ).grid(row=0, column=2, sticky="n", pady=4)
         tk.Button(
             frame, text="✕", font=self._tk_font(11), bg=bg, bd=0,
             relief="flat", fg=RECORD_RED,
             activebackground=self._theme_color(BTN_HOVER),
             command=lambda s=segment: self.delete_segment(s),
-        ).grid(row=0, column=5, sticky="n", pady=4)
+        ).grid(row=0, column=3, sticky="n", pady=4)
         self._segment_rows[segment.id] = frame
 
     def _scroll_transcript_to_end(self) -> None:
@@ -1956,9 +2212,13 @@ class MeetingApp:
         def _go() -> None:
             self._scroll_after = None
             try:
-                canvas = self.transcript_frame._parent_canvas
-                canvas.configure(scrollregion=canvas.bbox("all"))
-                canvas.yview_moveto(1.0)
+                # Không đặt lại scrollregion bằng bbox("all"): tính
+                # hộp bao của hàng trăm hàng mỗi câu là việc nặng và
+                # CTkScrollableFrame tự duy trì scrollregion theo
+                # khung trong. Chỉ cuộn xuống cuối một lần.
+                self._layout_counter.record(
+                    "scroll", time.monotonic())
+                self.transcript_frame._parent_canvas.yview_moveto(1.0)
             except Exception:
                 pass
         try:
@@ -2031,6 +2291,14 @@ class MeetingApp:
             return
         self.meeting.segments = [
             s for s in self.meeting.segments if s.id != segment.id]
+        if segment.kind == "speech":
+            self._word_count_cached = max(
+                0, self._word_count_cached
+                - len(segment.text.split()))
+        if segment.id not in self._segment_rows \
+                and self._hidden_segment_count:
+            self._hidden_segment_count -= 1
+            self._update_show_more_button()
         self.store.delete_segment(segment.id)
         # Chỉ bỏ đúng hàng bị xóa, giữ nguyên vị trí cuộn của phần
         # còn lại thay vì dựng lại toàn bộ danh sách.
@@ -2090,15 +2358,32 @@ class MeetingApp:
         cập nhật; giữ yview + vị trí con trỏ để mắt không bị giật.
         Nội dung không đổi thì không động vào ô chữ.
         """
-        if content == self._last_minutes_rendered:
+        old = self._last_minutes_rendered
+        if content == old:
             return
+        self._layout_counter.record("minutes", time.monotonic())
         try:
             yview = self.minutes_text.yview()
             cursor = self.minutes_text.index("insert")
         except Exception:
             yview, cursor = None, None
-        self.minutes_text.delete("1.0", "end")
-        self.minutes_text.insert("1.0", content)
+        # Chỉ thay đoạn thật sự đổi (thường vài dòng cuối): xóa/
+        # chèn toàn bộ ô biên bản mỗi câu làm panel phải nhấp nháy
+        # và thanh cuộn nhảy, nhất là biên bản dài trên Windows.
+        # Ô chữ Tk tự thêm "\n" cuối nên bản đang hiện có thể dài
+        # hơn old một ký tự; diff tính trên old là đủ vì đoạn thay
+        # nằm trước ký tự cuối đó.
+        start, old_end, replacement = diff_span(old, content)
+        try:
+            if old_end > start:
+                self.minutes_text.delete(
+                    f"1.0+{start}c", f"1.0+{old_end}c")
+            if replacement:
+                self.minutes_text.insert(
+                    f"1.0+{start}c", replacement)
+        except Exception:
+            self.minutes_text.delete("1.0", "end")
+            self.minutes_text.insert("1.0", content)
         self._last_minutes_rendered = content
         try:
             self.minutes_text.edit_modified(False)
@@ -2106,9 +2391,12 @@ class MeetingApp:
             pass
         if yview is not None:
             try:
-                self.minutes_text.yview_moveto(yview[0])
+                # Chỉ khôi phục khi vị trí thật sự lệch, tránh ép
+                # cuộn (mỗi lần ép là một khung hình giật).
+                now_view = self.minutes_text.yview()
+                if abs(now_view[0] - yview[0]) > 0.001:
+                    self.minutes_text.yview_moveto(yview[0])
                 self.minutes_text.mark_set("insert", cursor)
-                self.minutes_text.xview_moveto(0)
             except Exception:
                 pass
 
@@ -2117,13 +2405,44 @@ class MeetingApp:
         if label is not None:
             self._set_label(label, text)
 
+    def _render_minutes_async(self) -> None:
+        """Dựng biên bản theo luật ở luồng nền, kết quả về qua sự kiện."""
+        if self._minutes_render_running:
+            self._minutes_refresh_pending = True
+            return
+        self._minutes_render_running = True
+        self._minutes_render_count = len(self.meeting.segments)
+        snapshot = copy.copy(self.meeting)
+        snapshot.segments = list(self.meeting.segments)
+        snapshot.participants = list(self.meeting.participants)
+        snapshot.agenda = list(self.meeting.agenda)
+        meeting_id = self.meeting.id
+        organization = self.settings.organization
+        place = self.settings.place
+
+        def worker() -> None:
+            try:
+                content = render_minutes_text(
+                    snapshot, organization, place)
+            except Exception:
+                content = ""
+            self.events.put(
+                ("minutes_rendered", (meeting_id, content)))
+
+        threading.Thread(target=worker, daemon=True,
+                         name="minutes-render").start()
+
     def refresh_minutes_panels(self, force: bool = False) -> None:
         # Vẽ lại 3 panel phải (dựng lại toàn bộ widget quyết định/
         # thống kê) tối đa ~1 lần/giây trong lúc họp để giao diện
         # không giật khi câu đến dồn dập; vòng poll sẽ vẽ nốt phần
         # đang chờ. force=True (dừng họp, sửa tay...) vẽ ngay.
         now = time.monotonic()
-        if not force and now - self._minutes_refresh_at < 1.0:
+        # Đang ghi âm: biên bản theo luật tối đa 5 giây/lần (bản AI
+        # đến qua sự kiện riêng, hiện ngay). Cập nhật mỗi giây chỉ
+        # để đổi số phút/số từ làm panel phải vẽ lại liên tục.
+        _interval = 5.0 if self.recorder.recording else 1.0
+        if not force and now - self._minutes_refresh_at < _interval:
             self._minutes_refresh_pending = True
             return
         self._minutes_refresh_at = now
@@ -2142,11 +2461,19 @@ class MeetingApp:
                     # Giữ bản AI gần nhất tới khi lượt tự viết lại kế
                     # tiếp xong, thay vì nhảy về bản theo luật.
                     content = self._auto_ai_text
+                elif self.recorder.recording and not force:
+                    content = None  # dựng ở luồng nền, xem dưới
                 else:
                     content = render_minutes_text(
                         self.meeting, self.settings.organization,
                         self.settings.place)
-                if content.strip() != self._last_minutes_rendered.strip():
+                if content is None:
+                    # Dựng biên bản theo luật ở luồng nền: họp dài
+                    # việc này tốn hàng chục-trăm ms, chạy trên luồng
+                    # giao diện là đứng hình toàn bộ app mỗi lần mới.
+                    self._render_minutes_async()
+                elif content.strip() != \
+                        self._last_minutes_rendered.strip():
                     self._set_minutes_text(content)
         # Panel Việc cần làm/Thống kê: chỉ dựng lại khi dữ liệu nền
         # thật sự đổi. Trước đây mỗi lần làm mới là phá và dựng lại
@@ -2159,19 +2486,30 @@ class MeetingApp:
             self.meeting.id,
             len(self.meeting.segments),
             self.meeting.segments[-1].id if self.meeting.segments else "",
-            self.meeting.word_count,
+            self._word_count_cached,
             tuple(sorted(
                 self.store.action_done_map(self.meeting.id).items())),
             int(duration // 10),
         )
-        if signature != self._panels_signature and (
-                force or now - self._panels_refresh_at >= 5.0):
+        _panel_interval = 15.0 if self.recorder.recording else 5.0
+        # Tab Việc làm/Thống kê đang ẩn thì không dựng lại widget
+        # của chúng trong lúc họp; mở tab ra vòng poll sẽ vẽ nốt.
+        _tab_visible = True
+        if self.recorder.recording and not force:
+            try:
+                _tab_visible = self.tabs.get() != "Biên bản"
+            except Exception:
+                _tab_visible = True
+        if signature != self._panels_signature and _tab_visible and (
+                force or now - self._panels_refresh_at
+                >= _panel_interval):
             self._panels_signature = signature
             self._panels_refresh_at = now
             self._refresh_actions_panel()
             self._refresh_stats_panel()
         elif signature != self._panels_signature:
-            # Đang họp: hai panel phụ tối đa 5 giây dựng lại một lần,
+            # Đang họp: hai panel phụ tối đa 15 giây dựng lại một lần
+            # và chỉ khi tab của chúng đang hiện;
             # vòng poll sẽ vẽ nốt; biên bản chính vẫn cập nhật 1 giây.
             self._minutes_refresh_pending = True
 
@@ -2318,20 +2656,23 @@ class MeetingApp:
                 fg=self._theme_color(TEXT),
                 wraplength=280, justify="left", anchor="w")
             _lbl.grid(row=row, column=0, sticky="ew", padx=10, pady=2)
-            _bind_wraplength(self.actions_frame, _lbl, pad=36)
+            self._bind_wrap(self.actions_frame, _lbl, pad=36)
             row += 1
 
         heading("✅ Nội dung đã thống nhất / quyết định")
         if live.decisions:
-            for decision in live.decisions:
+            for decision in live.decisions[-40:]:
                 bullet(decision.text)
+            if len(live.decisions) > 40:
+                bullet(f"… và {len(live.decisions) - 40} quyết định "
+                       "trước đó (xem trong biên bản).")
         else:
             bullet("Chưa ghi nhận. Khi cuộc họp nói “thống nhất…”, "
                    "“quyết định…”, nội dung sẽ tự xuất hiện tại đây.")
 
         heading("📌 Việc cần làm (tự bóc tách)")
         if live.actions:
-            for action in live.actions:
+            for action in live.actions[-40:]:
                 action.done = done_map.get(action.key, False)
                 detail = action.text
                 if action.assignee:
@@ -2358,11 +2699,11 @@ class MeetingApp:
 
         if live.issues:
             heading("⚠ Khó khăn, vướng mắc, kiến nghị")
-            for item in live.issues:
+            for item in live.issues[-20:]:
                 bullet(item)
         if live.questions:
             heading("❓ Nội dung cần làm rõ")
-            for item in live.questions:
+            for item in live.questions[-20:]:
                 bullet(item)
         if live.highlights:
             heading("★ Mốc quan trọng đã đánh dấu")
@@ -2397,7 +2738,7 @@ class MeetingApp:
                 fg=self._theme_color(TEXT),
                 wraplength=280, justify="left", anchor="w")
             _lbl.grid(row=row, column=0, sticky="ew", padx=10, pady=2)
-            _bind_wraplength(self.stats_frame, _lbl, pad=36)
+            self._bind_wrap(self.stats_frame, _lbl, pad=36)
             row += 1
 
         heading("📝 Tóm tắt tự động")
@@ -3566,6 +3907,7 @@ class MeetingApp:
     # Vòng lặp giao diện
     # ------------------------------------------------------------------
     def _poll(self) -> None:
+        _poll_started = time.perf_counter()
         for level, peak in self.level_meter.drain():
             self.current_level = level
             self.current_peak = peak
@@ -3575,16 +3917,17 @@ class MeetingApp:
             # giây, cảnh báo âm lượng chỉ khi đổi trạng thái.
             self._set_label(
                 self.timer_label, format_clock(self.recorder.elapsed))
-            if self.current_peak > 0.98:
-                self._set_label(
-                    self.level_warning,
-                    "⚠ Âm quá lớn, dễ rè - đưa micro ra xa hơn")
-            elif self.current_level < 0.008:
-                self._set_label(
-                    self.level_warning,
-                    "⚠ Âm rất nhỏ - kiểm tra micro / nói gần hơn")
-            else:
-                self._set_label(self.level_warning, "")
+            # Cảnh báo có trễ + vùng chết: micro quanh ngưỡng không
+            # còn làm dòng cảnh báo chớp tắt/bật theo từng vòng poll.
+            _warn = self._level_warning_state.update(
+                self.current_level, self.current_peak,
+                time.monotonic())
+            self._set_label(
+                self.level_warning,
+                "⚠ Âm quá lớn, dễ rè - đưa micro ra xa hơn"
+                if _warn == "loud" else
+                "⚠ Âm rất nhỏ - kiểm tra micro / nói gần hơn"
+                if _warn == "quiet" else "")
             pending = self.transcriber.pending
             if pending and self.settings.online_enabled and \
                     getattr(self, "_online_light", "") != "sending":
@@ -3624,17 +3967,76 @@ class MeetingApp:
         self._draw_waveform()
         self._flush_status_gates()
 
+        # Gộp mọi sự kiện vào MỘT nhịp 250ms: câu mới chỉ thêm hàng,
+        # biên bản/trạng thái làm mới một lần cuối nhịp; sự kiện
+        # người nói dồn dập chỉ giữ bản mới nhất (nhãn nhảy qua lại
+        # giữa hai người làm thẻ màu chớp liên tục).
+        _events = list(self._pending_events)
+        self._pending_events = []
         while True:
             try:
-                kind, payload = self.events.get_nowait()
+                _events.append(self.events.get_nowait())
             except queue.Empty:
                 break
-            self._handle_event(kind, payload)
+        _last_speaker = None
+        for _kind, _payload in _events:
+            if _kind == "speaker_detected":
+                _last_speaker = _payload
+        _segments_added = 0
+        self._batching_events = True
+        try:
+            for _index, (_kind, _payload) in enumerate(_events):
+                # Ngân sách khung hình: xử lý sự kiện tối đa ~12ms
+                # mỗi nhịp, phần còn lại để nhịp sau — một loạt câu
+                # về cùng lúc không còn đóng băng giao diện.
+                if (_index and (time.perf_counter() - _poll_started)
+                        > 0.012):
+                    self._pending_events = _events[_index:]
+                    break
+                if _kind == "speaker_detected" \
+                        and _payload is not _last_speaker:
+                    continue
+                if _kind in ("segment", "gemini_final"):
+                    _segments_added += 1
+                self._handle_event(_kind, _payload)
+        finally:
+            self._batching_events = False
+        if _segments_added:
+            self.refresh_minutes_panels()
+            self.set_status(
+                f"Đã tự lưu lúc {datetime.now().strftime('%H:%M:%S')}"
+                f" · {len(self.meeting.speech_segments)} câu · "
+                f"{self._word_count_cached} từ")
+        # Nhật ký chẩn đoán giật: mỗi phút một dòng đếm cập nhật
+        # bố cục theo loại, để lần sau nhìn số biết phần nào còn dày.
+        _summary = self._layout_counter.maybe_summary(
+            time.monotonic())
+        if _summary:
+            _summary += " | " + self._frame_tracker.summary_and_reset()
+            try:
+                os.makedirs(APP_HOME, exist_ok=True)
+                with open(os.path.join(APP_HOME,
+                                       "ui-jitter-debug.log"),
+                          "a", encoding="utf-8") as _fh:
+                    _fh.write(
+                        f"{datetime.now().isoformat(timespec='seconds')}"
+                        f" {_summary}\n")
+            except Exception:
+                pass
+        if not self.recorder.recording:
+            # Xả bề ngang xuống dòng đã đóng băng lúc ghi âm.
+            for _flush in list(self._wraplength_flushers):
+                try:
+                    _flush()
+                except Exception:
+                    pass
         self._maybe_finalize()
         if self._minutes_refresh_pending:
             self.refresh_minutes_panels()
         self._maybe_auto_rewrite()
-        self.root.after(120, self._poll)
+        self._frame_tracker.record(
+            (time.perf_counter() - _poll_started) * 1000.0)
+        self.root.after(250, self._poll)
 
     def _handle_event(self, kind: str, payload) -> None:
         if kind == "speaker_detected":
@@ -3648,6 +4050,21 @@ class MeetingApp:
                     self.record_status,
                     f"Đang ghi âm · {payload.label}",
                     text_color=payload.color)
+        elif kind == "minutes_rendered":
+            meeting_id, content = payload
+            self._minutes_render_running = False
+            if (meeting_id == self.meeting.id and content.strip()
+                    and not self._auto_ai.manual_lock
+                    and not self._minutes_user_edited()
+                    and not (self._auto_ai_text
+                             and self._auto_ai_meeting_id
+                             == self.meeting.id)):
+                if content.strip() != \
+                        self._last_minutes_rendered.strip():
+                    self._set_minutes_text(content)
+            if len(self.meeting.segments) != \
+                    self._minutes_render_count:
+                self._minutes_refresh_pending = True
         elif kind == "segment":
             self._insert_segment(payload)
         elif kind == "gemini_partial":
@@ -3895,7 +4312,7 @@ class MeetingApp:
                     # xuất Word dùng đúng bản này; lượt tự động sau vẫn
                     # cập nhật tiếp khi có nội dung mới.
                     self.meeting.summary_override = text
-                    self.store.save_meeting(self.meeting)
+                    self._queue_save_meeting()
                     self._set_minutes_text(text)
                     model_note = (
                         f" ({self.settings.gemini_model_resolved})"
@@ -3997,7 +4414,10 @@ class MeetingApp:
             self._wave_size = (width, height)
             self._wave_bars_drawn = bars
             return
-        for index in changed_bar_indexes(self._wave_bars_drawn, bars):
+        _changed = changed_bar_indexes(self._wave_bars_drawn, bars)
+        if _changed:
+            self._layout_counter.record("waveform", time.monotonic())
+        for index in _changed:
             x, y1, y2, bar_width, color = bars[index]
             item = self._wave_items[index]
             canvas.coords(item, x, y1, x, y2)
@@ -4035,6 +4455,7 @@ class MeetingApp:
                 return
             self.stop_recording()
         self.sync_form()
+        self._flush_saves()
         self.player.stop()
         self.root.destroy()
 

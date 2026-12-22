@@ -119,3 +119,142 @@ def changed_bar_indexes(previous: list, current: list) -> list[int]:
         return list(range(len(current)))
     return [i for i, (old, new) in enumerate(zip(previous, current))
             if old != new]
+
+
+def diff_span(old: str, new: str) -> tuple[int, int, str]:
+    """Đoạn khác nhau duy nhất giữa hai bản văn bản.
+
+    Trả về ``(start, old_end, replacement)``: thay ``old[start:old_end]``
+    bằng ``replacement`` sẽ được ``new``. Biên bản trực tiếp chỉ đổi
+    vài dòng mỗi lần cập nhật; thay đúng đoạn đổi thay vì xóa/chèn
+    toàn bộ ô chữ giúp thanh cuộn và vị trí đọc đứng yên trên
+    Windows (xóa toàn bộ làm ô chữ nhấp nháy, cuộn nhảy về đầu).
+    """
+    if old == new:
+        return (len(old), len(old), "")
+    start = 0
+    limit = min(len(old), len(new))
+    while start < limit and old[start] == new[start]:
+        start += 1
+    old_end = len(old)
+    new_end = len(new)
+    while (old_end > start and new_end > start
+           and old[old_end - 1] == new[new_end - 1]):
+        old_end -= 1
+        new_end -= 1
+    return (start, old_end, new[start:new_end])
+
+
+def tail_text(text: str, max_chars: int) -> str:
+    """Giữ phần cuối của chữ tạm để dòng chữ tạm không quá 2 dòng.
+
+    Chữ tạm streaming càng dài càng thêm dòng, đẩy khung chép lời
+    co lại rồi giãn ra mỗi câu chốt — nguồn giật bố cục rõ nhất
+    trên máy thật. Chỉ hiện đoạn cuối (phần đang nói) với dấu …
+    """
+    if max_chars <= 1 or len(text) <= max_chars:
+        return text
+    return "…" + text[-(max_chars - 1):]
+
+
+class LevelWarningState:
+    """Cảnh báo âm lượng có trễ + vùng chết, không chớp tắt/bật.
+
+    Micro nhỏ quanh ngưỡng 0,008 làm cảnh báo "Âm rất nhỏ" bật/tắt
+    theo từng vòng poll; mỗi lần đổi chữ là một lần tính lại bố cục
+    thẻ ghi âm. Chỉ đổi trạng thái khi mức âm giữ nguyên phía bên
+    kia ngưỡng đủ lâu, và ngưỡng ra khác ngưỡng vào.
+    """
+
+    def __init__(self, sustain: float = 0.75) -> None:
+        self.sustain = sustain
+        self.state = ""          # "", "quiet" hoặc "loud"
+        self._candidate = ""
+        self._candidate_since: float | None = None
+
+    def _raw_state(self, level: float, peak: float) -> str:
+        if peak > 0.98 or (self.state == "loud" and peak > 0.90):
+            return "loud"
+        if level < 0.008 or (self.state == "quiet" and level < 0.02):
+            return "quiet"
+        return ""
+
+    def update(self, level: float, peak: float, now: float) -> str:
+        raw = self._raw_state(level, peak)
+        if raw == self.state:
+            self._candidate = raw
+            self._candidate_since = None
+            return self.state
+        if raw != self._candidate:
+            self._candidate = raw
+            self._candidate_since = now
+            return self.state
+        if (self._candidate_since is not None
+                and now - self._candidate_since >= self.sustain):
+            self.state = raw
+            self._candidate_since = None
+        return self.state
+
+
+class LayoutUpdateCounter:
+    """Đếm cập nhật chạm vào bố cục theo loại, tổng kết mỗi phút.
+
+    Ghi nhật ký chẩn đoán để lần sau nhìn số là biết phần nào còn
+    vẽ lại dày (nhãn, chữ tạm, biên bản, sóng âm, cuộn, xuống dòng)
+    thay vì đoán mò khi giao diện còn giật trên máy thật.
+    """
+
+    def __init__(self, window: float = 60.0) -> None:
+        self.window = window
+        self._counts: dict[str, int] = {}
+        self._window_start: float | None = None
+
+    def record(self, kind: str, now: float) -> None:
+        if self._window_start is None:
+            self._window_start = now
+        self._counts[kind] = self._counts.get(kind, 0) + 1
+
+    def maybe_summary(self, now: float) -> str | None:
+        """Dòng tổng kết khi đủ một cửa sổ; ``None`` nếu chưa tới."""
+        if self._window_start is None:
+            self._window_start = now
+            return None
+        if now - self._window_start < self.window:
+            return None
+        elapsed = now - self._window_start
+        parts = ", ".join(
+            f"{kind}={count}"
+            for kind, count in sorted(self._counts.items()))
+        line = (f"ui-updates/{elapsed:.0f}s: "
+                f"{parts or 'không có cập nhật nào'}")
+        self._counts = {}
+        self._window_start = now
+        return line
+
+
+class FrameTimeTracker:
+    """Đo thời gian xử lý mỗi nhịp giao diện (poll), tổng kết/phút.
+
+    Nhịp poll phải dưới ~16ms để giao diện không đứng hình; nhật ký
+    ghi trung bình/lớn nhất/số nhịp vượt 50ms để biết còn chặn ở đâu.
+    """
+
+    def __init__(self) -> None:
+        self._samples: list[float] = []
+
+    def record(self, elapsed_ms: float) -> None:
+        self._samples.append(float(elapsed_ms))
+
+    def summary_and_reset(self) -> str:
+        if not self._samples:
+            return "frame: chưa có mẫu"
+        samples = sorted(self._samples)
+        avg = sum(samples) / len(samples)
+        p95 = samples[min(len(samples) - 1,
+                           int(len(samples) * 0.95))]
+        over = sum(1 for value in samples if value > 50.0)
+        line = (f"frame poll n={len(samples)} avg={avg:.1f}ms "
+                f"p95={p95:.1f}ms max={samples[-1]:.1f}ms "
+                f"vượt50ms={over}")
+        self._samples = []
+        return line

@@ -84,3 +84,89 @@ class WaveformTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiffSpanTests(unittest.TestCase):
+    def test_identical_and_append_only(self):
+        from bienbanhop.ui_stability import diff_span
+        self.assertEqual(diff_span("abc", "abc"), (3, 3, ""))
+        start, end, repl = diff_span("Biên bản\n- câu 1\n",
+                                     "Biên bản\n- câu 1\n- câu 2\n")
+        self.assertEqual("Biên bản\n- câu 1\n"[:start] + repl
+                         + "Biên bản\n- câu 1\n"[end:],
+                         "Biên bản\n- câu 1\n- câu 2\n")
+        # Chỉ đoạn cuối đổi, không thay toàn bộ ô biên bản.
+        self.assertGreater(start, 10)
+
+    def test_middle_change_is_minimal(self):
+        from bienbanhop.ui_stability import diff_span
+        old = "Thời gian: 00 giờ 05 phút\nNội dung giữ nguyên dài"
+        new = "Thời gian: 00 giờ 06 phút\nNội dung giữ nguyên dài"
+        start, end, repl = diff_span(old, new)
+        self.assertEqual(old[:start] + repl + old[end:], new)
+        self.assertLess(end - start, 5)
+
+
+class TailTextTests(unittest.TestCase):
+    def test_partial_keeps_only_tail_two_lines(self):
+        from bienbanhop.ui_stability import tail_text
+        long_text = "câu nói rất dài " * 40
+        shown = tail_text(long_text, 220)
+        self.assertLessEqual(len(shown), 220)
+        self.assertTrue(shown.startswith("…"))
+        self.assertTrue(long_text.endswith(shown[1:]))
+        self.assertEqual(tail_text("ngắn", 220), "ngắn")
+
+
+class LevelWarningTests(unittest.TestCase):
+    def test_quiet_warning_does_not_flicker_at_threshold(self):
+        from bienbanhop.ui_stability import LevelWarningState
+        state = LevelWarningState(sustain=0.75)
+        # Mức âm dao động quanh ngưỡng 0,008: không bật cảnh báo ngay.
+        t = 0.0
+        for level in (0.005, 0.012, 0.004, 0.015, 0.006):
+            self.assertEqual(state.update(level, 0.05, t), "")
+            t += 0.25
+        # Nhỏ hẳn và giữ lâu: bật; nhích lên 0,015 vẫn giữ (vùng chết).
+        self.assertEqual(state.update(0.05, 0.2, 1.25), "")
+        self.assertEqual(state.update(0.004, 0.05, 2.0), "")
+        self.assertEqual(state.update(0.004, 0.05, 2.8), "quiet")
+        self.assertEqual(state.update(0.015, 0.05, 3.0), "quiet")
+        self.assertEqual(state.update(0.05, 0.2, 3.2), "quiet")
+        self.assertEqual(state.update(0.05, 0.2, 4.0), "")
+
+    def test_loud_warning_sustained(self):
+        from bienbanhop.ui_stability import LevelWarningState
+        state = LevelWarningState(sustain=0.75)
+        self.assertEqual(state.update(0.5, 0.99, 0.0), "")
+        self.assertEqual(state.update(0.5, 0.99, 0.8), "loud")
+        self.assertEqual(state.update(0.4, 0.95, 1.0), "loud")
+
+
+class LayoutCounterTests(unittest.TestCase):
+    def test_summary_per_minute(self):
+        from bienbanhop.ui_stability import LayoutUpdateCounter
+        counter = LayoutUpdateCounter(window=60.0)
+        counter.record("label", 0.0)
+        counter.record("label", 10.0)
+        counter.record("minutes", 20.0)
+        self.assertIsNone(counter.maybe_summary(30.0))
+        line = counter.maybe_summary(61.0)
+        self.assertIn("label=2", line)
+        self.assertIn("minutes=1", line)
+        # Cửa sổ mới bắt đầu lại từ 0.
+        self.assertIsNone(counter.maybe_summary(90.0))
+        self.assertIn("không có", counter.maybe_summary(122.0))
+
+
+class FrameTimeTrackerTests(unittest.TestCase):
+    def test_summary_reports_slow_frames(self):
+        from bienbanhop.ui_stability import FrameTimeTracker
+        tracker = FrameTimeTracker()
+        for ms in (2.0, 4.0, 6.0, 80.0):
+            tracker.record(ms)
+        line = tracker.summary_and_reset()
+        self.assertIn("n=4", line)
+        self.assertIn("max=80.0ms", line)
+        self.assertIn("vượt50ms=1", line)
+        self.assertIn("chưa có mẫu", tracker.summary_and_reset())

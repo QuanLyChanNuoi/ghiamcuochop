@@ -185,8 +185,11 @@ def list_input_devices() -> list[dict]:
 class Recorder:
     """Ghi âm từ micro, ghi WAV tăng dần và phát câu cho bộ chuyển lời.
 
-    Các callback được gọi từ luồng âm thanh; phía giao diện chỉ nên đưa
-    dữ liệu vào hàng đợi rồi xử lý ở luồng chính.
+    Callback âm thanh (thời gian thực) CHỈ sao khối + tính mức âm rồi
+    đưa vào hàng đợi. Ghi WAV, cắt câu VAD và gọi on_utterance (nơi
+    nhận diện người nói MFCC chạy) đều ở luồng xử lý riêng: trước đây
+    MFCC chạy ngay trong callback âm thanh, chặn luồng âm thanh và
+    tranh GIL với giao diện làm toàn bộ app giật/đứng hình máy yếu.
     """
 
     def __init__(self, on_utterance, on_level, speaker_provider=None,
@@ -206,6 +209,8 @@ class Recorder:
         self.samples_recorded = 0
         self.audio_path = ""
         self._gain = 1.0  # hệ số khuếch đại tự động cho micro nhỏ tiếng
+        self._block_queue: queue.Queue = queue.Queue(maxsize=400)
+        self._worker: threading.Thread | None = None
 
     @property
     def elapsed(self) -> float:
@@ -226,6 +231,12 @@ class Recorder:
         wav.setsampwidth(2)
         wav.setframerate(SAMPLE_RATE)
         self._wav = wav
+        # Luồng xử lý: ghi WAV + cắt câu + phát câu (MFCC ở đây).
+        self._block_queue = queue.Queue(maxsize=400)
+        self._worker = threading.Thread(
+            target=self._process_loop, daemon=True,
+            name="recorder-process")
+        self._worker.start()
         try:
             self._stream = sd.InputStream(
                 samplerate=SAMPLE_RATE,
@@ -237,6 +248,7 @@ class Recorder:
             )
             self._stream.start()
         except Exception:
+            self._block_queue.put(None)
             wav.close()
             self._wav = None
             raise
@@ -265,19 +277,54 @@ class Recorder:
             pass
         if not self.recording or self.paused:
             return
-        with self._lock:
-            self.samples_recorded += block.size
-            if self._wav is not None:
-                pcm = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16)
-                self._wav.writeframes(pcm.tobytes())
-            utterances = self.segmenter.feed(block)
-        if self.on_audio_chunk is not None:
+        self.samples_recorded += block.size
+        try:
+            self._block_queue.put_nowait(block)
+        except queue.Full:
+            # Luồng xử lý tụt hậu quá xa: bỏ khối cũ nhất để âm thanh
+            # trực tiếp không trễ dần; WAV vẫn ghi phần còn lại.
             try:
-                self.on_audio_chunk(block)
+                self._block_queue.get_nowait()
+                self._block_queue.put_nowait(block)
             except Exception:
                 pass
-        for utterance in utterances:
-            self.on_utterance(utterance)
+
+    def _process_loop(self) -> None:
+        """Luồng nền: ghi WAV, cắt câu, phát câu/streaming chunk."""
+        while True:
+            block = self._block_queue.get()
+            if block is None:
+                break
+            try:
+                with self._lock:
+                    if self._wav is not None:
+                        pcm = (np.clip(block, -1.0, 1.0)
+                               * 32767).astype(np.int16)
+                        self._wav.writeframes(pcm.tobytes())
+                    utterances = self.segmenter.feed(block)
+                if self.on_audio_chunk is not None:
+                    try:
+                        self.on_audio_chunk(block)
+                    except Exception:
+                        pass
+                for utterance in utterances:
+                    try:
+                        self.on_utterance(utterance)
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+        # Dừng: xả câu cuối còn trong bộ cắt câu.
+        try:
+            with self._lock:
+                final = self.segmenter.flush()
+                if self._wav is not None:
+                    self._wav.close()
+                    self._wav = None
+            if final is not None:
+                self.on_utterance(final)
+        except Exception:
+            pass
 
     def pause(self) -> None:
         self.paused = True
@@ -286,7 +333,12 @@ class Recorder:
         self.paused = False
 
     def stop(self) -> float:
-        """Dừng ghi, trả về thời lượng đã ghi (giây)."""
+        """Dừng ghi, trả về thời lượng đã ghi (giây).
+
+        Chờ luồng xử lý xả hết khối còn đệm + câu cuối (tối đa vài
+        giây) để không mất chữ cuối buổi; việc chờ diễn ra ngoài
+        callback âm thanh nên không chặn micro.
+        """
         self.recording = False
         if self._stream is not None:
             try:
@@ -295,13 +347,11 @@ class Recorder:
             except Exception:
                 pass
             self._stream = None
-        with self._lock:
-            final = self.segmenter.flush()
-            if self._wav is not None:
-                self._wav.close()
-                self._wav = None
-        if final is not None:
-            self.on_utterance(final)
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            self._block_queue.put(None)
+            worker.join(timeout=10.0)
         return self.elapsed
 
 
