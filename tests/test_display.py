@@ -11,14 +11,16 @@ from bienbanhop.display import compute_ui_layout, scaled_dialog_size
 class ComputeUiLayoutTest(unittest.TestCase):
     # (màn hình, tỷ lệ kỳ vọng) — gồm cả trường hợp Windows phóng
     # 125-150% khiến vùng làm việc thực tế nhỏ hơn độ phân giải gốc.
+    # Tỷ lệ suy ra từ cửa sổ khởi động (84%x86% màn hình, tối đa
+    # 1440x900) chứ không phải toàn màn hình, nên nhỏ hơn trước.
     CASES = [
         ((1024, 600), 0.68),    # laptop 10 inch / phóng lớn
         ((1093, 614), 0.68),    # 1366x768 ở mức phóng 125%
-        ((1280, 720), 0.75),    # 13.3 inch HD
-        ((1366, 768), 0.80),    # 13.3-15.6 inch HD phổ biến
-        ((1536, 864), 0.90),    # 1920x1080 ở mức phóng 125%
-        ((1920, 1080), 1.0),    # Full HD không phóng: giữ nguyên
-        ((2560, 1440), 1.0),    # màn hình lớn: không phóng to thêm
+        ((1280, 720), 0.68),    # 13.3 inch HD
+        ((1366, 768), 0.70),    # 13.3-15.6 inch HD phổ biến
+        ((1536, 864), 0.80),    # 1920x1080 ở mức phóng 125%
+        ((1920, 1080), 0.90),   # Full HD: cửa sổ 1440x900
+        ((2560, 1440), 0.90),   # màn hình lớn: vẫn chặn 1440x900
     ]
 
     def test_scale_per_screen(self):
@@ -46,6 +48,27 @@ class ComputeUiLayoutTest(unittest.TestCase):
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
                 self.assertLessEqual(1270 * layout.scale, layout.min_width)
+
+    def test_launch_window_smaller_than_screen(self):
+        # Khởi động cửa sổ khoảng 84%x86% màn hình, căn giữa, không
+        # che gần hết màn hình; màn hình lớn chặn ở 1440x900.
+        expected = {
+            (1920, 1080): (1440, 900),
+            (1366, 768): (1147, 660),
+            (1280, 720): (1075, 619),
+        }
+        for (sw, sh), (width, height) in expected.items():
+            with self.subTest(screen=(sw, sh)):
+                layout = compute_ui_layout(sw, sh)
+                self.assertEqual((layout.width, layout.height),
+                                 (width, height))
+                self.assertLessEqual(layout.width / sw, 0.85)
+                self.assertLessEqual(layout.height / sh, 0.87)
+                # Căn giữa (lệch tối đa 1px do làm tròn).
+                self.assertLessEqual(abs(2 * layout.x + layout.width - sw), 1)
+                self.assertLessEqual(abs(2 * layout.y + layout.height - sh), 1)
+        layout = compute_ui_layout(2560, 1440)
+        self.assertEqual((layout.width, layout.height), (1440, 900))
 
     def test_dialog_fits_small_screen(self):
         layout = compute_ui_layout(1024, 600)
