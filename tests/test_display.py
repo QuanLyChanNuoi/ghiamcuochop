@@ -11,16 +11,16 @@ from bienbanhop.display import compute_ui_layout, scaled_dialog_size
 class ComputeUiLayoutTest(unittest.TestCase):
     # (màn hình, tỷ lệ kỳ vọng) — gồm cả trường hợp Windows phóng
     # 125-150% khiến vùng làm việc thực tế nhỏ hơn độ phân giải gốc.
-    # Tỷ lệ suy ra từ cửa sổ khởi động (84%x86% màn hình, tối đa
-    # 1440x900) chứ không phải toàn màn hình, nên nhỏ hơn trước.
+    # Cửa sổ mở phóng to tối đa nên tỷ lệ suy ra từ toàn màn hình,
+    # chặn trên 1.0.
     CASES = [
         ((1024, 600), 0.68),    # laptop 10 inch / phóng lớn
         ((1093, 614), 0.68),    # 1366x768 ở mức phóng 125%
-        ((1280, 720), 0.68),    # 13.3 inch HD
-        ((1366, 768), 0.70),    # 13.3-15.6 inch HD phổ biến
-        ((1536, 864), 0.80),    # 1920x1080 ở mức phóng 125%
-        ((1920, 1080), 0.90),   # Full HD: cửa sổ 1440x900
-        ((2560, 1440), 0.90),   # màn hình lớn: vẫn chặn 1440x900
+        ((1280, 720), 0.75),    # 13.3 inch HD
+        ((1366, 768), 0.80),    # 13.3-15.6 inch HD phổ biến
+        ((1536, 864), 0.90),    # 1920x1080 ở mức phóng 125%
+        ((1920, 1080), 1.0),    # Full HD: tỷ lệ gốc
+        ((2560, 1440), 1.0),    # màn hình lớn: chặn ở 1.0
     ]
 
     def test_scale_per_screen(self):
@@ -28,7 +28,12 @@ class ComputeUiLayoutTest(unittest.TestCase):
             with self.subTest(screen=(sw, sh)):
                 self.assertEqual(compute_ui_layout(sw, sh).scale, expected)
 
-    def test_window_always_fits_screen(self):
+    def test_opens_maximized(self):
+        for (sw, sh), _ in self.CASES:
+            with self.subTest(screen=(sw, sh)):
+                self.assertTrue(compute_ui_layout(sw, sh).maximized)
+
+    def test_restore_window_fits_screen(self):
         for (sw, sh), _ in self.CASES:
             with self.subTest(screen=(sw, sh)):
                 layout = compute_ui_layout(sw, sh)
@@ -49,9 +54,9 @@ class ComputeUiLayoutTest(unittest.TestCase):
                 layout = compute_ui_layout(sw, sh)
                 self.assertLessEqual(1270 * layout.scale, layout.min_width)
 
-    def test_launch_window_smaller_than_screen(self):
-        # Khởi động cửa sổ khoảng 84%x86% màn hình, căn giữa, không
-        # che gần hết màn hình; màn hình lớn chặn ở 1440x900.
+    def test_restore_window_smaller_than_screen(self):
+        # Thu nhỏ lại từ phóng to tối đa: cửa sổ khoảng 84%x86% màn
+        # hình, căn giữa; màn hình lớn chặn ở 1440x900.
         expected = {
             (1920, 1080): (1440, 900),
             (1366, 768): (1147, 660),

@@ -103,6 +103,8 @@ class MeetingApp:
         # Co giãn theo màn hình: laptop 10-15 inch (kể cả khi Windows
         # phóng 125-150%) thu nhỏ giao diện để vừa màn hình, màn hình
         # lớn giữ nguyên tỷ lệ 1.0. Phải đặt tỷ lệ trước khi dựng widget.
+        # Mở app phóng to tối đa (toàn màn hình làm việc); geometry đặt
+        # trước là kích thước khi thu nhỏ lại (restore down).
         self.screen_width = self.root.winfo_screenwidth()
         self.screen_height = self.root.winfo_screenheight()
         layout = compute_ui_layout(self.screen_width, self.screen_height)
@@ -110,6 +112,8 @@ class MeetingApp:
         ctk.set_widget_scaling(self.ui_scale)
         self.root.geometry(layout.geometry)
         self.root.minsize(layout.min_width, layout.min_height)
+        if layout.maximized:
+            self._maximize_window()
 
         self.store = MeetingStore()
         self.models = ModelManager()
@@ -184,6 +188,27 @@ class MeetingApp:
         self.root.after(120, self._poll)
         if self.settings.auto_check_update:
             self.root.after(1800, lambda: self.check_updates(manual=False))
+
+    def _maximize_window(self) -> None:
+        """Phóng to tối đa cửa sổ trên màn hình hiện tại khi khởi động.
+
+        Windows: state('zoomed') lấp đầy vùng làm việc của màn hình
+        chứa cửa sổ (không che thanh tác vụ, không kéo dài qua màn
+        hình thứ hai); kích thước geometry đã đặt trước đó là kích
+        thước khi thu nhỏ lại. Hệ khác thử thuộc tính -zoomed, không
+        được thì đặt geometry bằng kích thước màn hình.
+        """
+        try:
+            if sys.platform.startswith("win"):
+                self.root.state("zoomed")
+                return
+            self.root.attributes("-zoomed", True)
+        except tk.TclError:
+            try:
+                self.root.geometry(
+                    f"{self.screen_width}x{self.screen_height}+0+0")
+            except tk.TclError:
+                pass
 
     def _set_window_icon(self) -> None:
         """Gắn icon VIP Pro cho cửa sổ và thanh tác vụ."""
