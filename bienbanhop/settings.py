@@ -93,9 +93,11 @@ class Settings:
     online_enabled: bool = True  # điền sẵn máy chủ dùng chung khi cài
     # Nguồn API online miễn phí đang chọn, chuyển qua lại trong Cài đặt:
     # "cloudflare" = máy chủ chung Cloudflare Workers AI (địa chỉ + mã
-    # truy cập chung), "groq" = gọi thẳng Groq bằng khóa cá nhân.
+    # truy cập chung), "groq" = gọi thẳng Groq bằng khóa cá nhân,
+    # "gemini_live" = Gemini Transcribe Live streaming thật (khóa
+    # Gemini ở gemini_api_key, chữ hiện ngay khi đang nói).
     # Chuyển nguồn không xóa địa chỉ/mã/khóa của nguồn còn lại.
-    online_source: str = "cloudflare"  # cloudflare | groq
+    online_source: str = "cloudflare"  # cloudflare | groq | gemini_live
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_chat_model: str = "qwen/qwen3.8-27b"
@@ -113,7 +115,7 @@ class Settings:
     use_personal_api: bool = False
 
     def __post_init__(self) -> None:
-        if self.online_source not in ("cloudflare", "groq"):
+        if self.online_source not in ("cloudflare", "groq", "gemini_live"):
             self.online_source = "groq" if self.use_personal_api else "cloudflare"
         self.use_personal_api = self.online_source == "groq"
         if not self.proxy_url:
@@ -191,7 +193,7 @@ def load_settings() -> Settings:
         values = {k: v for k, v in data.items() if k in known}
         # Nâng cấp: file cài đặt cũ chưa có online_source thì suy ra từ
         # cờ use_personal_api cũ (đã đăng ký khóa cá nhân -> Groq).
-        if values.get("online_source") not in ("cloudflare", "groq"):
+        if values.get("online_source") not in ("cloudflare", "groq", "gemini_live"):
             values["online_source"] = (
                 "groq" if values.get("use_personal_api") else "cloudflare")
         settings = Settings(**values)

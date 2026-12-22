@@ -1,0 +1,474 @@
+"""Chép lời streaming thật qua Gemini Transcribe Live (Live API).
+
+Khác đường chép từng câu (Groq/Cloudflare Whisper: dứt câu mới gửi),
+module này mở một WebSocket tới Gemini Live API và gửi âm thanh micro
+liên tục theo đoạn ~100 ms; chữ tạm (partial) hiện dần ngay khi người
+đang nói, dứt lượt nói (turnComplete) thì chốt thành dòng chép lời.
+
+Giao thức (Live API / BidiGenerateContent):
+- Endpoint: wss://generativelanguage.googleapis.com/ws/
+  google.ai.generativelanguage.v1beta.GenerativeService.
+  BidiGenerateContent?key=<KHÓA GEMINI>
+- Tin đầu tiên: {"setup": {"model": "models/gemini-transcribe-live-1",
+  "generationConfig": {"responseModalities": ["TEXT"]},
+  "inputAudioTranscription": {"languageCodes": ["vi-VN"]},
+  "sessionResumption": {}}} — máy chủ trả {"setupComplete": {...}}.
+- Âm thanh: {"realtimeInput": {"audio": {"data": <base64 PCM16
+  16 kHz mono>, "mimeType": "audio/pcm;rate=16000"}}}
+- Nhận: {"serverContent": {"inputTranscription": {"text": ...},
+  "turnComplete": true}}; {"goAway": {...}} báo sắp đóng phiên;
+  {"sessionResumptionUpdate": {"newHandle": ...}} cho nối phiên.
+- Một phiên tối đa ~10 phút: app tự xoay phiên ở phút thứ 9, đệm âm
+  thanh trong lúc nối lại để không mất tiếng.
+
+Gói miễn phí Gemini API: mô hình transcribe-live dùng được, hạn mức
+theo token/phút; dữ liệu gói miễn phí có thể được Google dùng để cải
+thiện sản phẩm (họp nhạy cảm nên cân nhắc). Lỗi kết nối/xác thực/hạn
+mức: báo rõ lý do tiếng Việt và báo phía giao diện chuyển về đường
+chép từng câu dự phòng, âm thanh vẫn ghi WAV đầy đủ trên máy.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import queue
+import threading
+import time
+
+import numpy as np
+
+WS_ENDPOINT = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService."
+    "BidiGenerateContent"
+)
+# Ưu tiên mô hình chép lời streaming chuyên dụng; không có/không được
+# cấp quyền thì lùi về tên cũ, cuối cùng là mô hình Live thường kèm
+# chép lời đầu vào (âm thanh mô hình trả về bị bỏ qua).
+LIVE_MODELS = (
+    "gemini-transcribe-live-1",
+    "gemini-3.5-transcribe-live",
+    "gemini-4-live",
+)
+SAMPLE_RATE = 16000
+CHUNK_SAMPLES = SAMPLE_RATE // 10          # 100 ms mỗi đoạn gửi
+SESSION_ROTATE_SEC = 9 * 60                # xoay phiên trước hạn 10 phút
+BUFFER_CAP_SEC = 30                        # đệm tối đa khi nối lại
+CONNECT_TIMEOUT_SEC = 10.0
+
+
+class GeminiLiveError(Exception):
+    """Lỗi Gemini Live đã dịch sang tiếng Việt để hiện cho người dùng."""
+
+
+def build_setup_message(model: str, resumption_handle: str = "") -> dict:
+    """Tin setup đầu phiên theo đúng dạng dây của Live API."""
+    setup: dict = {
+        "model": f"models/{model}",
+        "generationConfig": {
+            # Mô hình transcribe trả chữ; mô hình Live thường chỉ trả
+            # âm thanh nên phải xin AUDIO và lấy inputTranscription.
+            "responseModalities": (
+                ["AUDIO"] if model == "gemini-4-live" else ["TEXT"]),
+        },
+        "inputAudioTranscription": {"languageCodes": ["vi-VN"]},
+        "sessionResumption": (
+            {"handle": resumption_handle} if resumption_handle else {}),
+    }
+    if model == "gemini-4-live":
+        setup["systemInstruction"] = {"parts": [{"text": (
+            "Bạn chỉ lắng nghe cuộc họp tiếng Việt. Không trả lời, "
+            "không bình luận; giữ im lặng tuyệt đối.")}]}
+    return {"setup": setup}
+
+
+def build_audio_message(pcm16: bytes) -> dict:
+    """Một đoạn PCM16 16 kHz mono đóng gói realtimeInput.audio."""
+    return {"realtimeInput": {"audio": {
+        "data": base64.b64encode(pcm16).decode("ascii"),
+        "mimeType": "audio/pcm;rate=16000",
+    }}}
+
+
+def float_to_pcm16(block) -> bytes:
+    audio = np.asarray(block, dtype=np.float32).reshape(-1)
+    return (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+
+def parse_server_message(message: dict) -> list[tuple[str, object]]:
+    """Bóc một tin máy chủ thành các sự kiện (loại, dữ liệu).
+
+    Loại: setup_complete | partial | final | turn_complete | go_away |
+    resumption | error. Chữ tạm đến theo mảnh inputTranscription.text
+    (hoặc modelTurn text ở mô hình transcribe); mảnh có finished=true
+    hoặc turnComplete nghĩa là chốt câu.
+    """
+    events: list[tuple[str, object]] = []
+    if not isinstance(message, dict):
+        return events
+    if "setupComplete" in message:
+        events.append(("setup_complete", message.get("setupComplete")))
+    if "goAway" in message:
+        events.append(("go_away", message.get("goAway")))
+    update = message.get("sessionResumptionUpdate") or {}
+    if update.get("newHandle"):
+        events.append(("resumption", update["newHandle"]))
+    error = message.get("error")
+    if error:
+        events.append(("error", error))
+    content = message.get("serverContent") or {}
+    transcription = content.get("inputTranscription") or {}
+    text = transcription.get("text") or ""
+    if text:
+        kind = "final" if transcription.get("finished") else "partial"
+        events.append((kind, text))
+    else:
+        # Mô hình transcribe có thể trả chữ trong modelTurn thay vì
+        # inputTranscription; chỉ lấy phần text, bỏ âm thanh.
+        parts = (content.get("modelTurn") or {}).get("parts") or []
+        model_text = "".join(
+            part.get("text", "") for part in parts
+            if isinstance(part, dict))
+        if model_text:
+            events.append(("partial", model_text))
+    if content.get("turnComplete"):
+        events.append(("turn_complete", None))
+    return events
+
+
+def _friendly_error(exc: Exception) -> str:
+    text = str(exc)
+    lowered = text.lower()
+    if any(code in text for code in ("401", "403")) or \
+            "api key" in lowered or "permission" in lowered:
+        return ("Gemini từ chối khóa API (khóa sai, chưa bật Gemini "
+                "API, hoặc dự án chưa được dùng mô hình Live). Kiểm "
+                "tra khóa trong Cài đặt hoặc tạo khóa mới tại "
+                "aistudio.google.com/apikey.")
+    if "429" in text or "quota" in lowered or "resource_exhausted" in lowered:
+        return ("Gemini báo hết hạn mức miễn phí của phút này/ngày "
+                "này (429). App chuyển về đường chép dự phòng; thử "
+                "lại sau ít phút hoặc đổi nguồn API trong Cài đặt.")
+    if "1008" in text or "policy" in lowered:
+        return ("Gemini đóng phiên streaming (1008: phiên im lặng "
+                "quá lâu hoặc vi phạm chính sách). App chuyển về "
+                "đường chép dự phòng.")
+    return f"Không kết nối được Gemini Transcribe Live: {text}"
+
+
+def _connect_ws(api_key: str, timeout: float = CONNECT_TIMEOUT_SEC):
+    """Mở WebSocket (thư viện websocket-client, nạp lười)."""
+    try:
+        import websocket
+    except ImportError as exc:
+        raise GeminiLiveError(
+            "Bản app này thiếu thư viện WebSocket cho Gemini Live. "
+            "Hãy cập nhật app lên bản mới nhất.") from exc
+    url = f"{WS_ENDPOINT}?key={api_key.strip()}"
+    try:
+        return websocket.create_connection(
+            url, timeout=timeout,
+            header=["User-Agent: TroLyBienBanHop/1.0 (Windows)"])
+    except Exception as exc:
+        raise GeminiLiveError(_friendly_error(exc)) from exc
+
+
+def _handshake(ws, model: str, resumption_handle: str = "",
+               timeout: float = CONNECT_TIMEOUT_SEC) -> None:
+    """Gửi setup và chờ setupComplete; lỗi thì ném GeminiLiveError."""
+    ws.settimeout(timeout)
+    ws.send(json.dumps(build_setup_message(model, resumption_handle)))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            raw = ws.recv()
+        except Exception as exc:
+            raise GeminiLiveError(_friendly_error(exc)) from exc
+        if not raw:
+            continue
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            continue
+        for kind, data in parse_server_message(message):
+            if kind == "setup_complete":
+                return
+            if kind == "error":
+                raise GeminiLiveError(_friendly_error(
+                    Exception(json.dumps(data, ensure_ascii=False))))
+    raise GeminiLiveError(
+        f"Gemini không xác nhận phiên streaming (mô hình {model}) "
+        f"sau {timeout:.0f} giây.")
+
+
+def check_gemini_live(api_key: str,
+                      timeout: float = CONNECT_TIMEOUT_SEC,
+                      connect_fn=None) -> str:
+    """Kiểm tra kết nối: bắt tay một phiên ngắn, không gửi âm thanh.
+
+    Trả về tên mô hình dùng được; lỗi ném GeminiLiveError tiếng Việt.
+    """
+    if not (api_key or "").strip():
+        raise GeminiLiveError(
+            "Chưa có khóa API Gemini. Tạo khóa miễn phí tại "
+            "aistudio.google.com/apikey rồi dán vào ô khóa Gemini "
+            "trong Cài đặt.")
+    connect = connect_fn or _connect_ws
+    last_error: Exception | None = None
+    for model in LIVE_MODELS:
+        ws = None
+        try:
+            ws = connect(api_key, timeout)
+            _handshake(ws, model, timeout=timeout)
+            return model
+        except GeminiLiveError as exc:
+            last_error = exc
+            # Khóa sai/hết hạn mức thì đổi mô hình cũng vậy: dừng ngay.
+            if any(word in str(exc) for word in
+                   ("từ chối khóa", "hết hạn mức")):
+                raise
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+    raise last_error or GeminiLiveError(
+        "Không kết nối được Gemini Transcribe Live.")
+
+
+class GeminiLiveStreamer:
+    """Luồng streaming: nhận PCM từ micro, phát partial/final ra ngoài.
+
+    Callback (gọi từ luồng nền, phía giao diện tự đưa vào hàng đợi):
+    - on_partial(text, start_sec): chữ tạm của câu đang nói.
+    - on_final(text, start_sec, end_sec): câu đã chốt.
+    - on_status(text): trạng thái kết nối/xoay phiên.
+    - on_fallback(reason): streaming chết hẳn, giao diện chuyển về
+      đường chép từng câu dự phòng (âm thanh vẫn còn trong WAV).
+    clock(): giây đã ghi hiện tại (đồng hồ ghi âm của giao diện).
+    """
+
+    def __init__(self, api_key: str, *, on_partial, on_final,
+                 on_status, on_fallback, clock, connect_fn=None,
+                 rotate_sec: float = SESSION_ROTATE_SEC) -> None:
+        self.api_key = (api_key or "").strip()
+        self.on_partial = on_partial
+        self.on_final = on_final
+        self.on_status = on_status
+        self.on_fallback = on_fallback
+        self.clock = clock
+        self._connect_fn = connect_fn or _connect_ws
+        self.rotate_sec = rotate_sec
+        self.model = ""
+        self.healthy = False
+        self._stopped = threading.Event()
+        self._queue: queue.Queue = queue.Queue(
+            maxsize=BUFFER_CAP_SEC * 10)  # đoạn 100 ms
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._partial_text = ""
+        self._partial_start = 0.0
+        self._resumption_handle = ""
+        self._ws = None
+        self._sender: threading.Thread | None = None
+        self._receiver: threading.Thread | None = None
+        self._session_started = 0.0
+        self._lock = threading.Lock()
+
+    # -- phía micro -------------------------------------------------
+    def feed(self, block) -> None:
+        """Nhận khối float32 16 kHz từ callback micro (không chặn)."""
+        if self._stopped.is_set():
+            return
+        audio = np.asarray(block, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return
+        self._pending = np.concatenate([self._pending, audio])
+        while self._pending.size >= CHUNK_SAMPLES:
+            chunk = self._pending[:CHUNK_SAMPLES]
+            self._pending = self._pending[CHUNK_SAMPLES:]
+            try:
+                self._queue.put_nowait(float_to_pcm16(chunk))
+            except queue.Full:
+                # Đệm đầy (mất mạng lâu): bỏ đoạn cũ nhất, giữ đoạn
+                # mới để khi nối lại chữ bám sát cuộc họp; phần bị bỏ
+                # vẫn còn trong WAV cho lượt chép lại cuối buổi.
+                try:
+                    self._queue.get_nowait()
+                    self._queue.put_nowait(float_to_pcm16(chunk))
+                except queue.Empty:
+                    pass
+
+    # -- vòng đời ---------------------------------------------------
+    def start(self) -> None:
+        self._sender = threading.Thread(
+            target=self._run, daemon=True, name="gemini-live")
+        self._sender.start()
+
+    def stop(self) -> None:
+        """Dừng sạch: chốt chữ tạm còn dở, đóng phiên."""
+        self._stopped.set()
+        self._commit_partial()
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.send(json.dumps(
+                    {"realtimeInput": {"audioStreamEnd": True}}))
+            except Exception:
+                pass
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    # -- nội bộ -----------------------------------------------------
+    def _open_session(self):
+        """Kết nối + bắt tay, thử lần lượt các mô hình Live."""
+        last_error: Exception | None = None
+        models = (self.model,) if self.model else LIVE_MODELS
+        for model in models:
+            ws = None
+            try:
+                ws = self._connect_fn(self.api_key, CONNECT_TIMEOUT_SEC)
+                _handshake(ws, model,
+                           resumption_handle=self._resumption_handle)
+                self.model = model
+                self._session_started = time.monotonic()
+                return ws
+            except GeminiLiveError as exc:
+                last_error = exc
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                if any(word in str(exc) for word in
+                       ("từ chối khóa", "hết hạn mức")):
+                    raise
+        raise last_error or GeminiLiveError(
+            "Không kết nối được Gemini Transcribe Live.")
+
+    def _run(self) -> None:
+        failures = 0
+        while not self._stopped.is_set():
+            try:
+                ws = self._open_session()
+            except GeminiLiveError as exc:
+                failures += 1
+                if failures >= 3 or any(
+                        word in str(exc) for word in
+                        ("từ chối khóa", "hết hạn mức")):
+                    self.healthy = False
+                    self.on_fallback(str(exc))
+                    return
+                self.on_status(
+                    f"Gemini Live chưa kết nối được ({exc}); đang thử "
+                    f"lại, âm thanh vẫn ghi xuống máy...")
+                self._stopped.wait(3.0)
+                continue
+            failures = 0
+            self._ws = ws
+            self.healthy = True
+            self.on_status(
+                f"🌐 Đang chép lời streaming thật bằng Gemini Live "
+                f"({self.model}) - chữ hiện ngay khi đang nói.")
+            self._receiver = threading.Thread(
+                target=self._receive_loop, args=(ws,), daemon=True,
+                name="gemini-live-recv")
+            self._receiver.start()
+            try:
+                self._send_loop(ws)
+            except Exception as exc:
+                if self._stopped.is_set():
+                    return
+                self.healthy = False
+                self.on_status(
+                    "Phiên Gemini Live bị ngắt "
+                    f"({_friendly_error(exc)}); đang nối lại, âm "
+                    "thanh được đệm lại...")
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                self._stopped.wait(1.0)
+                continue
+            if self._stopped.is_set():
+                return
+            # Xoay phiên theo lịch (trước hạn 10 phút): vòng lặp mở
+            # phiên mới kèm handle nối phiên, đệm âm thanh giữ nguyên.
+            self.on_status(
+                "Đang nối phiên Gemini Live mới (phiên cũ sắp hết "
+                "10 phút), chữ vẫn hiện liên tục...")
+
+    def _send_loop(self, ws) -> None:
+        while not self._stopped.is_set():
+            if time.monotonic() - self._session_started >= self.rotate_sec:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                return
+            try:
+                chunk = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            ws.send(json.dumps(build_audio_message(chunk)))
+
+    def _receive_loop(self, ws) -> None:
+        while not self._stopped.is_set():
+            try:
+                raw = ws.recv()
+            except Exception:
+                return
+            if not raw:
+                continue
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            for kind, data in parse_server_message(message):
+                if kind == "partial":
+                    self._append_partial(str(data))
+                elif kind == "final":
+                    self._append_partial(str(data))
+                    self._commit_partial()
+                elif kind == "turn_complete":
+                    self._commit_partial()
+                elif kind == "resumption":
+                    self._resumption_handle = str(data)
+                elif kind == "go_away":
+                    # Máy chủ sắp đóng: đóng trước để vòng gửi nối
+                    # phiên mới ngay, đệm âm thanh không mất.
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return
+                elif kind == "error":
+                    self.on_status(
+                        "Gemini Live báo lỗi: "
+                        + _friendly_error(Exception(
+                            json.dumps(data, ensure_ascii=False))))
+
+    def _append_partial(self, fragment: str) -> None:
+        with self._lock:
+            if not self._partial_text:
+                self._partial_start = float(self.clock())
+            # Mảnh chữ có thể là phần nối tiếp hoặc bản đầy đủ của
+            # câu đang nói; nhận diện bản đầy đủ để không nhân đôi.
+            if fragment.startswith(self._partial_text):
+                self._partial_text = fragment
+            elif not self._partial_text.endswith(fragment):
+                self._partial_text += fragment
+            text = self._partial_text.strip()
+            start = self._partial_start
+        if text:
+            self.on_partial(text, start)
+
+    def _commit_partial(self) -> None:
+        with self._lock:
+            text = self._partial_text.strip()
+            start = self._partial_start
+            self._partial_text = ""
+        if text:
+            self.on_final(text, start, float(self.clock()))

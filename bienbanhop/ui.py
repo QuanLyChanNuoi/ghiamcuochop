@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import ai_summary, exporter, online_ai, updater
+from . import ai_summary, exporter, gemini_live, online_ai, updater
 from .auto_rewrite import AutoRewriteState, should_auto_rewrite
 from .audio import (
     AudioImportError,
@@ -121,7 +121,15 @@ class MeetingApp:
             speaker_provider=lambda: (self._manual_speaker_override
                                       if self.settings.auto_diarization
                                       else self.current_speaker),
+            on_audio_chunk=self._on_audio_chunk,
         )
+        # Chép lời streaming thật Gemini Live (khi chọn nguồn đó):
+        # chữ tạm hiện dần, câu chốt vào transcript như thường; lỗi
+        # hẳn thì _gemini_fallback bật và câu nói quay về đường chép
+        # từng câu dự phòng (Groq/Cloudflare/offline).
+        self._gemini_streamer = None
+        self._gemini_fallback = False
+        self._gemini_started_elapsed = 0.0
         self.transcriber = StreamingTranscriber(
             models=self.models,
             on_segment=lambda seg: self.events.put(("segment", seg)),
@@ -404,13 +412,20 @@ class MeetingApp:
         if online_ready:
             source = online_ai.online_source_label(self.settings)
             counts = online_ai.usage_counts()
-            self.mode_badge.configure(
-                text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
-                      f"chép {counts['stt_requests']}/"
-                      f"{online_ai.DAILY_STT_REQUESTS}, viết lại "
-                      f"{counts['chat_requests']}/"
-                      f"{online_ai.DAILY_CHAT_REQUESTS} lượt · "
-                      "lỗi tự về offline  "))
+            if online_ai.online_source_of(self.settings) == "gemini_live":
+                minutes = counts.get("gemini_live_seconds", 0) / 60
+                self.mode_badge.configure(
+                    text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
+                          f"đã streaming {minutes:.0f} phút · "
+                          "lỗi tự về đường dự phòng  "))
+            else:
+                self.mode_badge.configure(
+                    text=(f"  🌐 ONLINE MIỄN PHÍ · {source} · hôm nay "
+                          f"chép {counts['stt_requests']}/"
+                          f"{online_ai.DAILY_STT_REQUESTS}, viết lại "
+                          f"{counts['chat_requests']}/"
+                          f"{online_ai.DAILY_CHAT_REQUESTS} lượt · "
+                          "lỗi tự về offline  "))
         else:
             self.mode_badge.configure(
                 text="  🏠 XỬ LÝ CỤC BỘ (offline)  ")
@@ -538,8 +553,18 @@ class MeetingApp:
                                    padx=10, pady=(0, 8))
         self.transcript_frame.grid_columnconfigure(0, weight=1)
 
+        # Dòng chữ tạm của streaming thật (Gemini Live): hiện dần
+        # ngay khi đang nói, chốt câu xong thì ẩn đi.
+        self.partial_label = ctk.CTkLabel(
+            transcript_card, text="", font=_font(12),
+            text_color=MUTED, wraplength=640, justify="left",
+            anchor="w")
+        self.partial_label.grid(row=2, column=0, sticky="ew",
+                                padx=14, pady=(0, 6))
+        self.partial_label.grid_remove()
+
         note_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
-        note_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
+        note_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 8))
         note_row.grid_columnconfigure(0, weight=1)
         self.note_entry = ctk.CTkEntry(note_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
              placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
@@ -550,7 +575,7 @@ class MeetingApp:
                       command=self.add_note).grid(row=0, column=1)
 
         export_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
-        export_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12))
+        export_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
         ctk.CTkButton(
             export_row, text="📄 Xuất Word", font=_font(12, bold=True),
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
@@ -1009,7 +1034,25 @@ class MeetingApp:
             self.start_recording()
 
     def _online_config(self) -> dict:
-        """Cấu hình online theo nguồn API đang chọn trong Cài đặt."""
+        """Cấu hình online theo nguồn API đang chọn trong Cài đặt.
+
+        Nguồn Gemini Live chép lời qua WebSocket riêng; cấu hình này
+        là đường dự phòng từng câu (máy chủ chung Cloudflare điền
+        sẵn) khi streaming chết giữa buổi, để không mất chữ.
+        """
+        if online_ai.online_source_of(self.settings) == "gemini_live":
+            proxy_url = self.settings.proxy_url
+            return {
+                "enabled": self.settings.online_enabled,
+                "api_key": self.settings.proxy_token,
+                "mode": self.settings.stt_mode,
+                "stt_model": self.settings.groq_stt_model,
+                "base_url": proxy_url.rstrip("/") + "/v1",
+                "proxy_url": proxy_url,
+                "proxy_token": self.settings.proxy_token,
+                "client_id": self.settings.client_id,
+                "source_label": "Cloudflare Workers AI (dự phòng)",
+            }
         key, base_url, using_proxy = online_ai.resolve_endpoint(
             self.settings)
         return {
@@ -1064,10 +1107,14 @@ class MeetingApp:
                 "Windows (Cài đặt > Quyền riêng tư > Micro).")
             return
         self.transcriber.start()
+        self._gemini_fallback = False
+        self._sync_gemini_streamer()
         # Tự kiểm tra online ngay đầu buổi (luồng nền, tối đa 5 giây):
         # lỗi thì báo rõ nguyên nhân và chép dự phòng nhanh từ câu đầu,
         # thay vì họp nhiều phút không ra chữ mới biết online chết.
-        if self.settings.online_enabled:
+        # Nguồn Gemini Live tự báo lỗi qua streamer nên không cần.
+        if self.settings.online_enabled and \
+                online_ai.online_source_of(self.settings) != "gemini_live":
             threading.Thread(
                 target=self._online_self_test_worker, daemon=True).start()
         self._auto_ai.reset(now=time.time())
@@ -1113,6 +1160,13 @@ class MeetingApp:
                 text="Đã tạm dừng ghi âm", text_color=AMBER)
 
     def stop_recording(self) -> None:
+        if self._gemini_streamer is not None:
+            self._gemini_streamer.stop()
+            online_ai.record_gemini_live_seconds(
+                max(0.0, self.recorder.elapsed
+                    - self._gemini_started_elapsed))
+            self._gemini_streamer = None
+        self._set_partial_text("")
         duration = self.recorder.stop()
         self.transcriber.flush()
         self.meeting.duration_sec = duration
@@ -1182,7 +1236,64 @@ class MeetingApp:
                 if manual and self._manual_speaker_override == manual:
                     self._manual_speaker_override = ""
                 self.events.put(("speaker_detected", assignment))
+        if self._gemini_streamer is not None and not self._gemini_fallback:
+            # Streaming thật đang chép: câu VAD chỉ dùng để nhận diện
+            # người nói/màu sóng âm, không gửi chép lần hai.
+            return
         self.transcriber.submit(utterance)
+
+    # ------------------------------------------------------------------
+    # Chép lời streaming thật Gemini Live
+    # ------------------------------------------------------------------
+    def _on_audio_chunk(self, block) -> None:
+        streamer = self._gemini_streamer
+        if streamer is not None and not self._gemini_fallback:
+            streamer.feed(block)
+
+    def _sync_gemini_streamer(self) -> None:
+        """Bật/tắt streamer theo nguồn đang chọn (ghi âm/cài đặt)."""
+        want = (self.recorder.recording
+                and self.settings.online_enabled
+                and self.settings.stt_mode != "offline"
+                and online_ai.online_source_of(self.settings)
+                == "gemini_live")
+        if want and self._gemini_streamer is None:
+            if not self.settings.gemini_api_key.strip():
+                self._gemini_fallback = True
+                self.set_status(
+                    "Chưa có khóa API Gemini cho streaming thật: app "
+                    "chép bằng đường dự phòng. Vào Cài đặt dán khóa "
+                    "Gemini miễn phí (aistudio.google.com/apikey).")
+                return
+            self._gemini_fallback = False
+            self._gemini_started_elapsed = self.recorder.elapsed
+            self._gemini_streamer = gemini_live.GeminiLiveStreamer(
+                self.settings.gemini_api_key,
+                on_partial=lambda text, start: self.events.put(
+                    ("gemini_partial", (text, start))),
+                on_final=lambda text, start, end: self.events.put(
+                    ("gemini_final", (text, start, end))),
+                on_status=lambda text: self.events.put(
+                    ("gemini_status", text)),
+                on_fallback=lambda reason: self.events.put(
+                    ("gemini_fallback", reason)),
+                clock=lambda: self.recorder.elapsed,
+            )
+            self._gemini_streamer.start()
+            self._set_online_light("sending")
+        elif not want and self._gemini_streamer is not None:
+            self._gemini_streamer.stop()
+            self._gemini_streamer = None
+            self._set_partial_text("")
+
+    def _set_partial_text(self, text: str) -> None:
+        if text:
+            self.partial_label.configure(
+                text=f"🎧 Đang nghe: {text}")
+            self.partial_label.grid()
+        else:
+            self.partial_label.configure(text="")
+            self.partial_label.grid_remove()
 
     def add_bookmark(self) -> None:
         if not self.recorder.recording:
@@ -1439,10 +1550,16 @@ class MeetingApp:
                 "Đã tắt tự viết lại bằng AI; biên bản theo luật vẫn "
                 "cập nhật, hoặc bấm “Viết lại bằng AI” khi cần.")
 
+    def _rewrite_via_gemini(self) -> bool:
+        return (self.settings.ai_provider == "gemini"
+                or online_ai.online_source_of(self.settings)
+                == "gemini_live")
+
     def _auto_ai_online_ready(self) -> bool:
-        if self.settings.ai_provider == "gemini":
-            return bool(self.settings.ai_enabled
-                        and self.settings.gemini_api_key)
+        if self._rewrite_via_gemini():
+            return bool(self.settings.gemini_api_key
+                        and (self.settings.ai_enabled
+                             or self.settings.online_enabled))
         key, _base, _proxy = online_ai.resolve_endpoint(self.settings)
         return bool(self.settings.online_enabled and key)
 
@@ -1459,7 +1576,7 @@ class MeetingApp:
             return
         ready = self._auto_ai_online_ready()
         quota = True
-        if ready and self.settings.ai_provider != "gemini":
+        if ready and not self._rewrite_via_gemini():
             quota = online_ai.chat_quota_left()
         if not should_auto_rewrite(
                 self._auto_ai,
@@ -1488,7 +1605,7 @@ class MeetingApp:
         self._set_auto_ai_status("Đang viết lại biên bản bằng AI...")
         self._set_online_light("sending")
         settings = self.settings
-        if settings.ai_provider == "gemini":
+        if self._rewrite_via_gemini():
             def worker() -> None:
                 try:
                     text = ai_summary.rewrite_minutes_with_gemini(
@@ -1684,7 +1801,7 @@ class MeetingApp:
                 "Chưa có nội dung", "Cuộc họp chưa có nội dung phát biểu.")
             return
         self.sync_form()
-        if self.settings.ai_provider == "gemini":
+        if self._rewrite_via_gemini():
             self._rewrite_with_gemini()
         else:
             self._rewrite_with_groq()
@@ -1760,7 +1877,8 @@ class MeetingApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _rewrite_with_gemini(self) -> None:
-        if not self.settings.ai_enabled or not self.settings.gemini_api_key:
+        if not self.settings.gemini_api_key or not (
+                self.settings.ai_enabled or self.settings.online_enabled):
             messagebox.showinfo(
                 "Chưa bật Gemini",
                 "Bạn đang chọn Gemini nhưng chưa bật hoặc chưa nhập khóa "
@@ -2007,7 +2125,8 @@ class MeetingApp:
     # Cài đặt
     # ------------------------------------------------------------------
     def _check_groq(self, source: str, groq_key: str,
-                    proxy_url: str, proxy_token: str) -> None:
+                    proxy_url: str, proxy_token: str,
+                    gemini_key: str = "") -> None:
         """Kiểm tra đúng nguồn API đang chọn trên dòng chuyển nguồn.
 
         Dùng giá trị đang hiện trong các ô nhập của Cài đặt (kể cả chưa
@@ -2015,6 +2134,29 @@ class MeetingApp:
         """
         source = source if source in online_ai.ONLINE_SOURCES else "cloudflare"
         label = online_ai.ONLINE_SOURCE_LABELS[source]
+        if source == "gemini_live":
+            entered_gemini = (gemini_key or "").strip()
+            self.events.put((
+                "groq_status",
+                f"Đang kiểm tra kết nối {label} (bắt tay phiên "
+                "streaming, không gửi âm thanh)..."))
+
+            def gemini_worker() -> None:
+                try:
+                    model = gemini_live.check_gemini_live(entered_gemini)
+                except Exception as exc:
+                    self.events.put((
+                        "groq_status",
+                        f"Kiểm tra {label} chưa được: {exc}"))
+                    return
+                self.events.put((
+                    "groq_status",
+                    f"Kết nối {label} thành công (mô hình {model}). "
+                    "Chữ sẽ hiện ngay khi đang nói. "
+                    + online_ai.usage_summary("gemini_live")))
+
+            threading.Thread(target=gemini_worker, daemon=True).start()
+            return
         entered_key = (groq_key or "").strip()
         if source == "groq":
             key, base_url = entered_key, online_ai.GROQ_BASE
@@ -2268,7 +2410,15 @@ class MeetingApp:
                  if value == source_var.get()), "cloudflare")
 
         def refresh_source_hint(_value=None) -> None:
-            if selected_source() == "groq":
+            if selected_source() == "gemini_live":
+                text = (
+                    "Đang dùng Gemini Transcribe Live: chữ hiện ngay "
+                    "khi đang nói (streaming thật), phiên tự nối mỗi "
+                    "10 phút. Cần khóa Gemini ở ô dưới. Lưu ý dữ liệu "
+                    "gói miễn phí có thể được Google dùng để cải "
+                    "thiện sản phẩm; họp nhạy cảm cân nhắc. Lỗi/mất "
+                    "mạng app tự về đường chép dự phòng.")
+            elif selected_source() == "groq":
                 text = (
                     "Đang dùng Groq bằng khóa cá nhân ở ô dưới. Địa chỉ "
                     "+ mã máy chủ chung Cloudflare vẫn được giữ nguyên, "
@@ -2284,6 +2434,12 @@ class MeetingApp:
             source_hint.configure(text=text)
             # Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại;
             # giá trị đã nhập vẫn nằm trong widget nên không mất.
+            if self.groq_status_label is not None:
+                try:
+                    self.groq_status_label.configure(
+                        text=online_ai.usage_summary(selected_source()))
+                except Exception:
+                    pass  # nhãn của hộp thoại Cài đặt lần trước đã đóng
             visible = online_ai.source_fields_visible(selected_source())
             for name, frame in source_frames.items():
                 if visible[name]:
@@ -2293,7 +2449,7 @@ class MeetingApp:
 
         ctk.CTkSegmentedButton(
             body, values=list(source_labels.values()),
-            variable=source_var, font=_font(12),
+            variable=source_var, font=_font(11),
             fg_color=BTN_SOFT, selected_color=ACCENT,
             selected_hover_color=ACCENT_HOVER,
             unselected_color=BTN_SOFT, unselected_hover_color=BTN_HOVER,
@@ -2352,8 +2508,21 @@ class MeetingApp:
             cloudflare_frame,
             "Địa chỉ + mã truy cập đã điền sẵn khi cài app, không cần "
             "khóa riêng. Chỉ sửa khi người quản trị máy chủ cấp mã mới.")
+        # Khung Gemini Live: chỉ hiện khi chọn nguồn streaming thật.
+        gemini_live_frame = source_frame()
+        frame_label(gemini_live_frame, "Khóa API Gemini (streaming thật)")
+        gemini_live_key_entry = frame_entry(
+            gemini_live_frame, self.settings.gemini_api_key,
+            "Dán khóa API Gemini miễn phí", show="•")
+        frame_hint(
+            gemini_live_frame,
+            "Chưa có khóa? Tạo khóa miễn phí tại "
+            "aistudio.google.com/apikey rồi dán vào ô trên. Khóa chỉ "
+            "lưu trên máy này; dữ liệu gói miễn phí có thể được "
+            "Google dùng để cải thiện sản phẩm.")
         source_frames = {"groq": groq_frame,
-                         "cloudflare": cloudflare_frame}
+                         "cloudflare": cloudflare_frame,
+                         "gemini_live": gemini_live_frame}
         refresh_source_hint()
         label(24, "Chép lời khi ghi âm")
         stt_labels = {
@@ -2374,7 +2543,8 @@ class MeetingApp:
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self._check_groq(
                 selected_source(), groq_key_entry.get(),
-                proxy_url_entry.get(), proxy_token_entry.get()),
+                proxy_url_entry.get(), proxy_token_entry.get(),
+                gemini_live_key_entry.get()),
         ).pack(side="left")
         self.groq_status_label = ctk.CTkLabel(
             body,
@@ -2469,7 +2639,10 @@ class MeetingApp:
                 (key for key, value in stt_labels.items()
                  if value == stt_var.get()), "auto")
             self.settings.ai_enabled = bool(ai_var.get())
-            self.settings.gemini_api_key = key_entry.get().strip()
+            self.settings.gemini_api_key = (
+                gemini_live_key_entry.get().strip()
+                if selected_source() == "gemini_live"
+                else key_entry.get().strip())
             self.settings.gemini_model = (
                 model_entry.get().strip() or "gemini-2.5-flash")
             self.settings.auto_final_transcribe = bool(final_var.get())
@@ -2479,6 +2652,8 @@ class MeetingApp:
             dialog.destroy()
             # Đang ghi âm mà đổi nguồn API thì áp dụng ngay.
             self.transcriber.update_online_config(self._online_config())
+            self._gemini_fallback = False
+            self._sync_gemini_streamer()
             self._refresh_mode_badge()
             self.refresh_minutes_panels(force=True)
             self.set_status(
@@ -2620,6 +2795,29 @@ class MeetingApp:
                     text_color=payload.color)
         elif kind == "segment":
             self._insert_segment(payload)
+        elif kind == "gemini_partial":
+            text, _start = payload
+            self._set_partial_text(text)
+            self._set_online_light("sending")
+        elif kind == "gemini_final":
+            text, start, end = payload
+            self._set_partial_text("")
+            self._insert_segment(Segment(
+                start=start, end=max(end, start),
+                speaker=self.current_speaker, text=text))
+        elif kind == "gemini_status":
+            self.set_status(payload)
+        elif kind == "gemini_fallback":
+            # Streaming chết hẳn: câu nói từ giờ đi đường dự phòng
+            # từng câu; phần đã stream vẫn còn trong WAV cho lượt
+            # chép lại chính xác cuối buổi.
+            self._gemini_fallback = True
+            self._gemini_streamer = None
+            self._set_partial_text("")
+            self._set_online_light("error")
+            self.set_status(
+                f"⚠ {payload} App đã chuyển về chép lời dự phòng "
+                "từng câu, âm thanh vẫn ghi đầy đủ.")
         elif kind == "status":
             self.set_status(payload)
         elif kind == "online_self_test_failed":

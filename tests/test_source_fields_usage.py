@@ -8,12 +8,12 @@ class SourceFieldsVisibleTest(unittest.TestCase):
     def test_cloudflare_hides_groq(self):
         self.assertEqual(
             online_ai.source_fields_visible("cloudflare"),
-            {"groq": False, "cloudflare": True})
+            {"groq": False, "cloudflare": True, "gemini_live": False})
 
     def test_groq_hides_cloudflare(self):
         self.assertEqual(
             online_ai.source_fields_visible("groq"),
-            {"groq": True, "cloudflare": False})
+            {"groq": True, "cloudflare": False, "gemini_live": False})
 
     def test_unknown_defaults_cloudflare(self):
         self.assertTrue(

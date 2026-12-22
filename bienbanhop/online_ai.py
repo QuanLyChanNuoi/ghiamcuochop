@@ -75,10 +75,11 @@ SHARED_BUSY_MESSAGE = (
     "miễn phí của riêng bạn để dùng cá nhân, không phải chờ người kia.")
 
 
-ONLINE_SOURCES = ("cloudflare", "groq")
+ONLINE_SOURCES = ("cloudflare", "groq", "gemini_live")
 ONLINE_SOURCE_LABELS = {
     "cloudflare": "Cloudflare Workers AI (máy chủ chung)",
     "groq": "Groq (khóa cá nhân)",
+    "gemini_live": "Gemini Transcribe Live (streaming thật)",
 }
 
 
@@ -104,7 +105,9 @@ def source_fields_visible(source: str) -> dict[str, bool]:
     nhập vẫn được giữ trong widget, chuyển lại là thấy nguyên).
     """
     source = source if source in ONLINE_SOURCES else "cloudflare"
-    return {"groq": source == "groq", "cloudflare": source == "cloudflare"}
+    return {"groq": source == "groq",
+            "cloudflare": source == "cloudflare",
+            "gemini_live": source == "gemini_live"}
 
 
 def resolve_endpoint(settings) -> tuple[str, str, bool]:
@@ -114,6 +117,11 @@ def resolve_endpoint(settings) -> tuple[str, str, bool]:
     khi cài); nguồn Groq gọi thẳng Groq bằng khóa cá nhân. Chuyển nguồn
     không xóa thông tin của nguồn còn lại.
     """
+    if online_source_of(settings) == "gemini_live":
+        # Chép lời đi đường WebSocket riêng (gemini_live.py); hàm này
+        # chỉ trả khóa Gemini để kiểm tra sẵn sàng/huy hiệu. Đường dự
+        # phòng từng câu và viết lại biên bản xử lý riêng ở giao diện.
+        return (getattr(settings, "gemini_api_key", "") or "").strip(), "", False
     if online_source_of(settings) == "groq":
         personal = (getattr(settings, "groq_api_key", "") or "").strip()
         return personal, GROQ_BASE, False
@@ -141,7 +149,7 @@ def _load_usage() -> dict:
     except (OSError, ValueError):
         pass
     return {"date": today, "stt_requests": 0, "stt_seconds": 0,
-            "chat_requests": 0}
+            "chat_requests": 0, "gemini_live_seconds": 0}
 
 
 def _save_usage(data: dict) -> None:
@@ -182,6 +190,16 @@ def format_usage_summary(usage: dict, source: str = "",
     qua các cổng này), trừ khi Groq trả header x-ratelimit-* thì hiện
     thêm số còn lại do Groq báo.
     """
+    if source == "gemini_live":
+        return (
+            "Gemini Transcribe Live gói miễn phí: hôm nay máy này đã "
+            f"streaming {_fmt_minutes(usage.get('gemini_live_seconds', 0))} "
+            "phút (app tự đếm). Google giới hạn theo token/phút của "
+            "dự án (khoảng 50.000 token/phút ở gói Free) và phiên "
+            "tối đa 10 phút, app tự nối phiên mới. Dữ liệu gói miễn "
+            "phí có thể được Google dùng để cải thiện sản phẩm; hết "
+            "hạn mức/mất mạng app tự chuyển về đường chép dự phòng, "
+            "không phát sinh phí.")
     text = (
         "Đã dùng hôm nay trên máy này (app tự đếm; trần là giới hạn "
         "app tự đặt theo gói Free): chép lời "
@@ -212,12 +230,23 @@ def format_usage_summary(usage: dict, source: str = "",
     return text
 
 
+def record_gemini_live_seconds(seconds: float) -> None:
+    """Cộng thời lượng streaming Gemini Live hôm nay (app tự đếm)."""
+    if seconds <= 0:
+        return
+    usage = _load_usage()
+    usage["gemini_live_seconds"] = (
+        usage.get("gemini_live_seconds", 0) + int(seconds))
+    _save_usage(usage)
+
+
 def usage_counts() -> dict:
     """Số đã dùng hôm nay trên máy này (cho huy hiệu góc trên)."""
     usage = _load_usage()
     return {"stt_requests": usage.get("stt_requests", 0),
             "stt_seconds": usage.get("stt_seconds", 0),
-            "chat_requests": usage.get("chat_requests", 0)}
+            "chat_requests": usage.get("chat_requests", 0),
+            "gemini_live_seconds": usage.get("gemini_live_seconds", 0)}
 
 
 def usage_summary(source: str = "",

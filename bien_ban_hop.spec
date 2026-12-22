@@ -89,6 +89,8 @@ a = Analysis(
         "bienbanhop.ai_summary",
         "bienbanhop.settings",
         "bienbanhop.online_ai",
+        "bienbanhop.gemini_live",
+        "websocket",
         "bienbanhop.models",
         "bienbanhop.icon_art",
     ],

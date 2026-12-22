@@ -189,8 +189,12 @@ class Recorder:
     dữ liệu vào hàng đợi rồi xử lý ở luồng chính.
     """
 
-    def __init__(self, on_utterance, on_level, speaker_provider=None) -> None:
+    def __init__(self, on_utterance, on_level, speaker_provider=None,
+                 on_audio_chunk=None) -> None:
         self.on_utterance = on_utterance
+        # Khối âm thanh thô (float32 16 kHz) cho chép lời streaming
+        # thật (Gemini Live); None thì không phát, không tốn gì thêm.
+        self.on_audio_chunk = on_audio_chunk
         self.on_level = on_level
         self.speaker_provider = speaker_provider
         self.segmenter = UtteranceSegmenter(speaker_provider=speaker_provider)
@@ -267,6 +271,11 @@ class Recorder:
                 pcm = (np.clip(block, -1.0, 1.0) * 32767).astype(np.int16)
                 self._wav.writeframes(pcm.tobytes())
             utterances = self.segmenter.feed(block)
+        if self.on_audio_chunk is not None:
+            try:
+                self.on_audio_chunk(block)
+            except Exception:
+                pass
         for utterance in utterances:
             self.on_utterance(utterance)
 
