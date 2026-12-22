@@ -140,7 +140,7 @@ class TestImmediateOnline(unittest.TestCase):
         online_ai.transcribe_groq = fake
         emitted = []
         transcriber = make_transcriber(emitted)
-        transcriber._transcribe_local = lambda u: [
+        transcriber._transcribe_local = lambda u, fast=False: [
             Segment(u.start, u.end, u.speaker, "câu đầu offline")]
         transcriber.submit(Utterance(
             0.0, 3.0, np.zeros(16000 * 3, dtype=np.float32), "A"))
@@ -158,7 +158,7 @@ class TestImmediateOnline(unittest.TestCase):
         emitted = []
         transcriber = make_transcriber(emitted)
         transcriber.online_config["mode"] = "offline"
-        transcriber._transcribe_local = lambda u: [
+        transcriber._transcribe_local = lambda u, fast=False: [
             Segment(u.start, u.end, u.speaker, "offline")]
         transcriber.submit(Utterance(
             0.0, 3.0, np.zeros(16000 * 3, dtype=np.float32), "A"))

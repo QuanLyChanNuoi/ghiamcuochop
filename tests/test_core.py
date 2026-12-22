@@ -366,7 +366,7 @@ class TestOnlineAI(unittest.TestCase):
             online_config={"enabled": True, "api_key": "gsk_x",
                            "mode": "auto", "stt_model": "whisper-large-v3-turbo"})
         from bienbanhop.models import Segment as _Seg
-        transcriber._transcribe_local = lambda u: [
+        transcriber._transcribe_local = lambda u, fast=False: [
             _Seg(u.start, u.end, u.speaker, "chép offline")]
         original = online_ai.transcribe_groq
 

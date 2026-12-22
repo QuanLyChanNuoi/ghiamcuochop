@@ -1021,6 +1021,7 @@ class MeetingApp:
             "proxy_url": self.settings.proxy_url if using_proxy else "",
             "proxy_token": self.settings.proxy_token if using_proxy else "",
             "client_id": self.settings.client_id,
+            "source_label": online_ai.online_source_label(self.settings),
         }
 
     def start_recording(self) -> None:
@@ -1063,6 +1064,12 @@ class MeetingApp:
                 "Windows (Cài đặt > Quyền riêng tư > Micro).")
             return
         self.transcriber.start()
+        # Tự kiểm tra online ngay đầu buổi (luồng nền, tối đa 5 giây):
+        # lỗi thì báo rõ nguyên nhân và chép dự phòng nhanh từ câu đầu,
+        # thay vì họp nhiều phút không ra chữ mới biết online chết.
+        if self.settings.online_enabled:
+            threading.Thread(
+                target=self._online_self_test_worker, daemon=True).start()
         self._auto_ai.reset(now=time.time())
         self._auto_ai_text = ""
         self._auto_ai_meeting_id = self.meeting.id
@@ -1084,6 +1091,11 @@ class MeetingApp:
             text="Chữ và biên bản sẽ hiện dần trong lúc họp...")
         self.set_status("Đang ghi âm và chuyển lời trực tiếp")
         self.refresh_library()
+
+    def _online_self_test_worker(self) -> None:
+        ok, message = self.transcriber.run_online_self_test(timeout=5.0)
+        if not ok and self.recorder.recording:
+            self.events.put(("online_self_test_failed", message))
 
     def toggle_pause(self) -> None:
         if not self.recorder.recording:
@@ -2570,10 +2582,14 @@ class MeetingApp:
                 _p, oldest_wait = self.transcriber.queue_status()
                 wait_text = (f", câu cũ nhất đã chờ {oldest_wait:.0f} giây"
                              if oldest_wait >= 5 else "")
-                hint = (" — bật AI online hoặc chuyển chất lượng Cân bằng "
-                        "để chữ kịp tốc độ họp"
-                        if pending >= 6 and not self.settings.online_enabled
-                        else "")
+                diagnostic = self.transcriber.online_diagnostic()
+                if diagnostic:
+                    hint = f" — {diagnostic}"
+                elif pending >= 6 and not self.settings.online_enabled:
+                    hint = (" — bật AI online hoặc chuyển chất lượng "
+                            "Cân bằng để chữ kịp tốc độ họp")
+                else:
+                    hint = ""
                 self.live_status.configure(
                     text=f"Đang chuyển {pending} câu{wait_text}{hint}...")
             else:
@@ -2605,6 +2621,9 @@ class MeetingApp:
         elif kind == "segment":
             self._insert_segment(payload)
         elif kind == "status":
+            self.set_status(payload)
+        elif kind == "online_self_test_failed":
+            self._set_online_light("error")
             self.set_status(payload)
         elif kind == "error":
             self.set_status(payload)

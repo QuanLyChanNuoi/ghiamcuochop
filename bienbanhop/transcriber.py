@@ -184,9 +184,46 @@ class ModelManager:
 ONLINE_MAX_CHUNK_SEC = 15.0     # câu dài hơn mức này sẽ bị cắt nhỏ
 ONLINE_TARGET_CHUNK_SEC = 12.0  # cắt quanh mốc này, tại điểm lặng nhất
 ONLINE_CONCURRENCY = 2          # yêu cầu online song song tối đa
-ONLINE_TIMEOUT_SEC = 30.0       # một câu <=15 giây không cần chờ 60 giây
+ONLINE_TIMEOUT_SEC = 12.0       # câu <=15 giây: quá 12 giây coi như treo
+ONLINE_TRANSIENT_COOLDOWN_SEC = 30.0   # lỗi mạng tạm thời: thử lại sớm
+ONLINE_QUOTA_COOLDOWN_SEC = 3600.0     # hết hạn mức: chờ lâu hơn
+ONLINE_SHARED_BUSY_COOLDOWN_SEC = 600.0
+STUCK_JOB_SEC = 15.0            # câu đầu hàng đợi không được chặn quá mức này
+PLACEHOLDER_TEXT = "[chưa chép được câu này]"
 BACKLOG_HINT_PENDING = 6        # dồn từ 6 câu thì gợi ý đổi cách chép
 BACKLOG_HINT_WAIT_SEC = 20.0    # hoặc câu cũ nhất chờ quá 20 giây
+
+
+def cached_smaller_model(selected: str,
+                         cache_roots: list[str] | None = None) -> str | None:
+    """Mô hình nhỏ hơn ĐÃ tải sẵn trong cache Hugging Face (nếu có).
+
+    Chỉ dùng cho chép dự phòng realtime khi online chết và mô hình đang
+    chọn là large-v3-turbo (quá nặng cho CPU yếu). Tuyệt đối không kích
+    hoạt tải mô hình mới giữa cuộc họp: chưa có trong cache thì trả None
+    và đường dự phòng dùng chính turbo với beam 1. Lượt chép lại cuối
+    buổi vẫn dùng mô hình đã chọn ở beam 5.
+    """
+    if selected != "large-v3-turbo":
+        return None
+    if cache_roots is None:
+        roots = []
+        for env in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+            if os.environ.get(env):
+                roots.append(os.environ[env])
+        hf_home = os.environ.get("HF_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache", "huggingface")
+        roots.append(os.path.join(hf_home, "hub"))
+        cache_roots = roots
+    import glob as _glob
+    for name in ("medium", "small"):
+        for root in cache_roots:
+            pattern = os.path.join(
+                root, f"models--*faster-whisper-{name}", "snapshots", "*",
+                "model.bin")
+            if _glob.glob(pattern):
+                return name
+    return None
 
 
 def split_utterance(utterance: Utterance,
@@ -239,6 +276,7 @@ class _Job:
     seq: int
     utterance: Utterance
     submitted_at: float
+    fast_local: bool = False  # dự phòng khi online chết: beam 1, mô hình nhẹ
 
 
 class StreamingTranscriber:
@@ -272,6 +310,7 @@ class StreamingTranscriber:
         self.glossary = ""
         self.online_config: dict | None = None
         self._online_cooldown_until = 0.0
+        self._last_online_error = ""
         self._context: deque[str] = deque(maxlen=3)
         self.pending = 0
         self._lock = threading.Lock()
@@ -279,9 +318,10 @@ class StreamingTranscriber:
         self._next_emit = 0
         self._results: dict[int, list[Segment]] = {}
         self._submitted_at: dict[int, float] = {}
+        self._jobs: dict[int, _Job] = {}
         self._online_pool: ThreadPoolExecutor | None = None
         self._local_pool: ThreadPoolExecutor | None = None
-        self._backlog_hint_at = 0.0
+        self._backlog_hint_at = -1e9
         self._started = False
 
     def configure(self, model_name: str, device: str, beam_size: int,
@@ -292,13 +332,15 @@ class StreamingTranscriber:
         self.glossary = glossary
         self.online_config = online_config
         self._online_cooldown_until = 0.0
+        self._last_online_error = ""
         self._shared_busy_notified = False
-        self._backlog_hint_at = 0.0
+        self._backlog_hint_at = -1e9
 
     def update_online_config(self, online_config: dict | None) -> None:
         """Đổi đường online giữa buổi ghi (vd vừa lưu khóa cá nhân)."""
         self.online_config = online_config
         self._online_cooldown_until = 0.0
+        self._last_online_error = ""
         self._shared_busy_notified = False
 
     def flush(self) -> None:
@@ -316,6 +358,7 @@ class StreamingTranscriber:
                 self._next_emit = 0
                 self._results.clear()
                 self._submitted_at.clear()
+                self._jobs.clear()
         # Nạp mô hình offline sớm ở luồng nền để câu đầu tiên không phải
         # chờ lâu (kể cả khi ưu tiên online, offline là đường dự phòng).
         threading.Thread(target=self._preload, daemon=True).start()
@@ -331,8 +374,17 @@ class StreamingTranscriber:
                     max_workers=1, thread_name_prefix="stt-local")
 
     def _preload(self) -> None:
+        # Online là đường chính thì không nạp turbo nặng ngay đầu buổi
+        # (tranh CPU với ghi âm); chỉ nạp sẵn mô hình nhẹ đã tải để dự
+        # phòng. Offline thuần thì nạp mô hình đã chọn như trước.
+        model_name = self.model_name
+        if self._online_configured():
+            smaller = cached_smaller_model(self.model_name)
+            if smaller is None:
+                return
+            model_name = smaller
         try:
-            self.models.get(self.model_name, self.device, self.on_status)
+            self.models.get(model_name, self.device, self.on_status)
         except Exception as exc:  # báo qua giao diện, không sập app
             self.on_error(f"Không nạp được mô hình Whisper: {exc}")
 
@@ -345,11 +397,20 @@ class StreamingTranscriber:
                            submitted_at=time.monotonic())
                 self._next_seq += 1
                 self._submitted_at[job.seq] = job.submitted_at
+                self._jobs[job.seq] = job
                 self.pending += 1
                 pending = self.pending
+            watchdog = threading.Timer(
+                STUCK_JOB_SEC, self._unblock_if_stuck, args=(job.seq,))
+            watchdog.daemon = True
+            watchdog.start()
             if self._online_usable():
                 self._online_pool.submit(self._run_online, job)
             else:
+                # Online đã bật nhưng đang chờ thử lại (hoặc tự kiểm tra
+                # đầu buổi thất bại): chép dự phòng NHANH, không dùng
+                # turbo beam cao làm dồn hàng đợi trên máy yếu.
+                job.fast_local = self._online_configured()
                 self._local_pool.submit(self._run_local, job)
             self._maybe_backlog_hint(pending)
 
@@ -361,8 +422,37 @@ class StreamingTranscriber:
             oldest = min(self._submitted_at.values())
             return self.pending, max(0.0, time.monotonic() - oldest)
 
+    def _online_configured(self) -> bool:
+        """Online đã bật + có khóa/mã (kể cả đang trong thời gian chờ)."""
+        cfg = self.online_config or {}
+        return bool(
+            cfg.get("enabled")
+            and (cfg.get("api_key") or cfg.get("proxy_url"))
+            and cfg.get("mode", "auto") != "offline"
+        )
+
+    def _online_source_label(self) -> str:
+        cfg = self.online_config or {}
+        if cfg.get("source_label"):
+            return str(cfg["source_label"])
+        return ("Cloudflare Workers AI (máy chủ chung)"
+                if cfg.get("proxy_url") else "Groq (khóa cá nhân)")
+
+    def online_diagnostic(self) -> str:
+        """Lỗi online gần nhất + trạng thái thử lại, hiện bền trên UI."""
+        if not self._last_online_error:
+            return ""
+        source = self._online_source_label()
+        remaining = self._online_cooldown_until - time.monotonic()
+        if remaining > 0:
+            return (f"Online {source} lỗi: {self._last_online_error} · "
+                    f"đang chép offline dự phòng, thử lại online sau "
+                    f"{remaining:.0f} giây")
+        return (f"Online {source} lỗi gần nhất: {self._last_online_error} · "
+                "sẽ thử lại online ở câu tiếp theo")
+
     def _maybe_backlog_hint(self, pending: int) -> None:
-        """Dồn hàng đợi kéo dài thì gợi ý MỘT lần, không tự đổi mô hình."""
+        """Dồn hàng đợi kéo dài thì gợi ý MỘT lần, đúng nguyên nhân thật."""
         _pending, oldest_wait = self.queue_status()
         if (pending < BACKLOG_HINT_PENDING
                 and oldest_wait < BACKLOG_HINT_WAIT_SEC):
@@ -371,7 +461,12 @@ class StreamingTranscriber:
         if now - self._backlog_hint_at < 180:
             return
         self._backlog_hint_at = now
-        if self._online_usable():
+        diagnostic = self.online_diagnostic()
+        if diagnostic:
+            # Online ĐÃ bật nhưng đang lỗi: không khuyên "bật AI online".
+            hint = (f"{diagnostic}. Nếu vẫn lỗi, hãy đổi nguồn API "
+                    "(Cloudflare/Groq) trong Cài đặt.")
+        elif self._online_usable():
             hint = ("Chữ đang dồn hàng đợi. Mạng online có thể đang chậm; "
                     "app vẫn chép đủ, không bỏ câu nào.")
         else:
@@ -402,21 +497,65 @@ class StreamingTranscriber:
             and time.monotonic() >= self._online_cooldown_until
         )
 
-    def _complete(self, job: _Job, segments: list[Segment]) -> None:
-        """Ghi nhận kết quả và hiển thị đúng thứ tự phát biểu."""
+    def _placeholder(self, job: _Job) -> list[Segment]:
+        utterance = job.utterance
+        return [Segment(
+            start=utterance.start, end=utterance.end,
+            speaker=utterance.speaker or self.speaker_provider(),
+            text=PLACEHOLDER_TEXT)]
+
+    def _unblock_if_stuck(self, seq: int) -> None:
+        """Câu đầu hàng đợi chờ quá STUCK_JOB_SEC: hiện placeholder để
+        các câu sau không bị chặn vô hạn. Âm thanh vẫn còn trong WAV,
+        lượt chép lại cuối buổi sẽ chép lại câu này đầy đủ."""
         with self._lock:
+            job = self._jobs.get(seq)
+            stuck = (
+                job is not None and seq == self._next_emit
+                and seq in self._submitted_at
+                and time.monotonic() - job.submitted_at >= STUCK_JOB_SEC - 0.05)
+        if stuck:
+            self.on_status(
+                "⚠ Một câu chép quá lâu nên tạm hiện "
+                f"“{PLACEHOLDER_TEXT}” để không chặn các câu sau; "
+                "lượt chép lại cuối buổi sẽ bổ sung đầy đủ.")
+            self._complete(job, self._placeholder(job))
+
+    def _complete(self, job: _Job, segments: list[Segment]) -> None:
+        """Ghi nhận kết quả và hiển thị đúng thứ tự phát biểu.
+
+        Idempotent: kết quả đến muộn của câu đã bị placeholder giải tỏa
+        (seq đã qua) bị bỏ qua, không hiện trùng/lệch thứ tự.
+        """
+        with self._lock:
+            if job.seq < self._next_emit or job.seq in self._results:
+                return
             self._results[job.seq] = segments
             ready: list[Segment] = []
-            while self._next_emit in self._results:
-                ready.extend(self._results.pop(self._next_emit))
-                self._submitted_at.pop(self._next_emit, None)
-                self._next_emit += 1
-                self.pending = max(0, self.pending - 1)
+            while True:
+                while self._next_emit in self._results:
+                    ready.extend(self._results.pop(self._next_emit))
+                    self._submitted_at.pop(self._next_emit, None)
+                    self._jobs.pop(self._next_emit, None)
+                    self._next_emit += 1
+                    self.pending = max(0, self.pending - 1)
+                # Câu kế tiếp cũng đã chờ quá lâu mà chưa có kết quả:
+                # giải tỏa luôn thay vì chờ watchdog của riêng nó.
+                nxt = self._jobs.get(self._next_emit)
+                if (nxt is not None
+                        and time.monotonic() - nxt.submitted_at
+                        >= STUCK_JOB_SEC):
+                    self._results[nxt.seq] = self._placeholder(nxt)
+                    continue
+                break
         for segment in ready:
-            self._context.append(segment.text)
+            if segment.text != PLACEHOLDER_TEXT:
+                self._context.append(segment.text)
             self.on_segment(segment)
 
     def _run_online(self, job: _Job) -> None:
+        if job.seq < self._next_emit:
+            return  # đã bị placeholder giải tỏa, không tốn lượt online
         cfg = self.online_config or {}
         utterance = job.utterance
         try:
@@ -448,12 +587,57 @@ class StreamingTranscriber:
                 end=utterance.start + float(seg.get("end", 0.0)),
                 speaker=utterance.speaker or self.speaker_provider(),
                 text=cleaned, confidence=confidence))
+        self._last_online_error = ""
         self._complete(job, segments)
 
-    def _online_failed(self, job: _Job, exc: Exception) -> None:
-        """Online lỗi: câu này về offline, các câu sau không bị chặn."""
+    def _cooldown_for(self, exc: Exception) -> float:
         if getattr(exc, "shared_busy", False):
-            self._online_cooldown_until = time.monotonic() + 600
+            return ONLINE_SHARED_BUSY_COOLDOWN_SEC
+        if getattr(exc, "quota_exhausted", False):
+            return ONLINE_QUOTA_COOLDOWN_SEC
+        return ONLINE_TRANSIENT_COOLDOWN_SEC
+
+    def note_online_failure(self, exc: Exception) -> float:
+        """Ghi nhận lỗi online (kể cả tự kiểm tra đầu buổi), đặt thời
+        gian chờ thử lại; trả về số giây chờ."""
+        cooldown = self._cooldown_for(exc)
+        self._online_cooldown_until = time.monotonic() + cooldown
+        self._last_online_error = str(exc) or exc.__class__.__name__
+        return cooldown
+
+    def run_online_self_test(self, timeout: float = 5.0) -> tuple[bool, str]:
+        """Kiểm tra nhanh endpoint online ngay khi bắt đầu ghi âm.
+
+        Chạy ở luồng nền phía giao diện. Thất bại thì ghi nhận lỗi +
+        chờ thử lại để các câu đầu đi thẳng đường dự phòng nhanh và
+        người dùng biết nguyên nhân ngay, không chờ 5 phút không chữ.
+        """
+        if not self._online_configured():
+            return True, ""
+        cfg = self.online_config or {}
+        base_url = cfg.get("base_url") or (
+            cfg.get("proxy_url", "").rstrip("/") + "/v1"
+            if cfg.get("proxy_url") else online_ai.GROQ_BASE)
+        try:
+            online_ai.check_online(
+                cfg.get("proxy_token") or cfg.get("api_key", ""),
+                timeout=timeout, base_url=base_url,
+                client_id=cfg.get("client_id", ""))
+        except Exception as exc:
+            cooldown = self.note_online_failure(exc)
+            return False, (
+                f"⚠ Online {self._online_source_label()} chưa dùng được: "
+                f"{exc} App chép offline dự phòng ngay và tự thử lại "
+                f"online sau {cooldown:.0f} giây; nếu vẫn lỗi, hãy đổi "
+                "nguồn API (Cloudflare/Groq) trong Cài đặt.")
+        self._last_online_error = ""
+        self._online_cooldown_until = 0.0
+        return True, ""
+
+    def _online_failed(self, job: _Job, exc: Exception) -> None:
+        """Online lỗi: câu này về offline nhanh, câu sau thử lại sớm."""
+        cooldown = self.note_online_failure(exc)
+        if getattr(exc, "shared_busy", False):
             self.on_status(
                 "⚠ API dùng chung đang có người sử dụng. "
                 "Hãy đăng ký khóa Groq cá nhân miễn phí trong khung "
@@ -463,36 +647,47 @@ class StreamingTranscriber:
                 if self.on_shared_busy is not None:
                     self.on_shared_busy()
         else:
-            quota = getattr(exc, "quota_exhausted", False)
-            self._online_cooldown_until = time.monotonic() + (
-                3600 if quota else 300)
             self.on_status(
-                "🏠 Online không dùng được, đã chuyển về chép lời "
-                f"offline trên máy ({exc})")
-        # Chạy offline ở pool riêng để không giữ chỗ của yêu cầu online.
+                f"🏠 Online {self._online_source_label()} lỗi: {exc} · "
+                f"đang chép offline dự phòng, tự thử lại online sau "
+                f"{cooldown:.0f} giây. Nếu vẫn lỗi, hãy đổi nguồn API "
+                "(Cloudflare/Groq) trong Cài đặt.")
+        job.fast_local = True
         self._ensure_pools()
         self._local_pool.submit(self._run_local, job)
 
     def _run_local(self, job: _Job) -> None:
+        if job.seq < self._next_emit:
+            return  # đã placeholder: không đốt CPU chép câu đã qua
         try:
-            segments = self._transcribe_local(job.utterance)
+            segments = self._transcribe_local(
+                job.utterance, fast=job.fast_local)
         except Exception as exc:
             self.on_error(f"Lỗi chuyển lời: {exc}")
             segments = []
         self._complete(job, segments)
 
-    def _transcribe_local(self, utterance: Utterance) -> list[Segment]:
-        model = self.models.get(self.model_name, self.device, self.on_status)
+    def _transcribe_local(self, utterance: Utterance,
+                          fast: bool = False) -> list[Segment]:
+        # Dự phòng nhanh khi online chết: mô hình nhẹ đã tải sẵn (nếu
+        # có) + beam 1, thay vì large-v3-turbo làm dồn hàng đợi máy yếu.
+        model_name = self.model_name
+        if fast:
+            model_name = cached_smaller_model(self.model_name) or model_name
+        model = self.models.get(model_name, self.device, self.on_status)
         segments, _info = model.transcribe(
             utterance.audio,
             language="vi",
-            beam_size=adaptive_beam_size(self.beam_size, self.pending),
+            beam_size=(1 if fast else
+                       adaptive_beam_size(self.beam_size, self.pending)),
             temperature=[0.0, 0.2, 0.4],
             condition_on_previous_text=False,
             repetition_penalty=1.1,
             no_repeat_ngram_size=3,
             initial_prompt=self._initial_prompt() or None,
-            vad_filter=False,
+            vad_filter=fast,
+            vad_parameters=({"min_silence_duration_ms": 300}
+                            if fast else None),
             no_speech_threshold=0.6,
             compression_ratio_threshold=2.4,
             log_prob_threshold=-1.0,
