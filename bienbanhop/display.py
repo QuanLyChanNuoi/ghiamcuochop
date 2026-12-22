@@ -9,9 +9,12 @@ nhỏ hơn cả kích thước tối thiểu thì cửa sổ vừa toàn bộ m�
 
 Tỷ lệ giao diện suy ra từ kích thước cửa sổ hiện tại (không phải
 toàn màn hình), làm tròn xuống theo nấc 0.05 và chặn trong
-[0.55, 1.0]. Nhờ vậy cửa sổ khởi động không bị chữ/nút
-quá khổ, còn khi người dùng tự phóng to tối đa thì giao diện tự
-tăng tỷ lệ trở lại; thu nhỏ lại thì tỷ lệ giảm theo.
+[0.55, 1.0]. Riêng màn hình nhỏ 13.3 inch (logic <=1600px, kể cả
+1920x1080 phóng 125/150%) tỷ lệ bị chặn trần 0.60-0.65: ở 0.75-0.85
+như trước, tổng chiều cao cố định vượt vùng làm việc, chân giao diện
+(hàng nút xuất + thanh trạng thái) bị thanh tác vụ che mất. Cửa sổ
+khởi động trên màn hình nhỏ cũng trừ sẵn thanh tác vụ + thanh tiêu đề
+Windows khỏi chiều cao khả dụng trước khi tính kích thước.
 """
 from __future__ import annotations
 
@@ -40,6 +43,33 @@ COMPACT_COLUMN_DESIGN_MIN_WIDTHS = (235, 430, 305)
 CONTENT_MIN_WIDTH = 1300
 CONTENT_MIN_HEIGHT = 700
 
+# Màn hình nhỏ 13.3 inch: trần tỷ lệ giao diện theo bề ngang logic.
+# 1366x768 -> 0.60, 1536x864 (Full HD phóng 125%) -> 0.65.
+SMALL_SCREEN_MAX_WIDTH = 1600
+SMALL_SCALE_CAP = 0.65
+SMALLER_SCALE_CAP = 0.60
+SMALLER_SCREEN_MAX_WIDTH = 1400
+# Chiều cao phải trừ khỏi màn hình nhỏ trước khi đặt cửa sổ:
+# thanh tác vụ Windows (~48px) + thanh tiêu đề cửa sổ (~32px).
+# Tk geometry là vùng client, không gồm thanh tiêu đề; không trừ
+# thì đáy cửa sổ trượt xuống dưới thanh tác vụ và bị che.
+WORK_AREA_RESERVE_HEIGHT = 80
+
+# Ngân sách chiều cao cố định (px thiết kế, nhân tỷ lệ khi dùng):
+# header + thẻ ghi âm + thẻ người nói + phần cố định của thẻ chép
+# lời (đầu khung, chữ tạm, ghi chú, hàng xuất) + thanh trạng thái
+# + đệm. Phần còn lại của cửa sổ dành cho khung chép lời cuộn.
+FIXED_HEIGHT_BUDGET = {
+    "header": 76,
+    "record_card": 238,
+    "speaker_card": 84,
+    "transcript_fixed": 168,
+    "footer": 44,
+    "padding": 36,
+}
+# Khung chép lời tối thiểu còn đọc được (px thật, không nhân tỷ lệ).
+TRANSCRIPT_MIN_HEIGHT = 110
+
 
 @dataclass(frozen=True)
 class UiLayout:
@@ -60,13 +90,37 @@ class UiLayout:
         return f"{self.width}x{self.height}+{self.x}+{self.y}"
 
 
-def compute_ui_scale(window_width: int, window_height: int) -> float:
-    """Tỷ lệ giao diện phù hợp với kích thước cửa sổ hiện tại."""
+def compute_ui_scale(window_width: int, window_height: int,
+                     screen_width: int | None = None) -> float:
+    """Tỷ lệ giao diện phù hợp với kích thước cửa sổ hiện tại.
+
+    screen_width (bề ngang logic của màn hình) dùng để chặn trần
+    tỷ lệ trên màn hình 13.3 inch: cửa sổ gần kín màn hình nhỏ mà
+    tỷ lệ 0.75-0.85 thì giao diện vẫn quá to, chân bị che. Không
+    truyền screen_width thì suy từ bề ngang cửa sổ.
+    """
     width = max(int(window_width), 1)
     height = max(int(window_height), 1)
     raw = min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT)
     scale = math.floor(raw / 0.05) * 0.05
-    return round(min(MAX_SCALE, max(MIN_SCALE, scale)), 2)
+    scale = min(MAX_SCALE, max(MIN_SCALE, scale))
+    reference = int(screen_width) if screen_width else width
+    if reference <= SMALLER_SCREEN_MAX_WIDTH:
+        scale = min(scale, SMALLER_SCALE_CAP)
+    elif reference <= SMALL_SCREEN_MAX_WIDTH:
+        scale = min(scale, SMALL_SCALE_CAP)
+    return round(max(MIN_SCALE, scale), 2)
+
+
+def fixed_height_total(scale: float) -> int:
+    """Tổng chiều cao cố định (px thật) ở tỷ lệ giao diện cho trước."""
+    return int(round(sum(FIXED_HEIGHT_BUDGET.values()) * scale))
+
+
+def content_fits_height(window_height: int, scale: float) -> bool:
+    """Chiều cao cố định + khung chép lời tối thiểu vừa cửa sổ?"""
+    return (fixed_height_total(scale) + TRANSCRIPT_MIN_HEIGHT
+            <= int(window_height))
 
 
 def column_min_widths(
@@ -102,9 +156,10 @@ class ResponsiveMetrics:
                 + 2 * self.column_gap)
 
 
-def responsive_metrics(window_width: int,
-                       window_height: int) -> ResponsiveMetrics:
-    scale = compute_ui_scale(window_width, window_height)
+def responsive_metrics(window_width: int, window_height: int,
+                       screen_width: int | None = None
+                       ) -> ResponsiveMetrics:
+    scale = compute_ui_scale(window_width, window_height, screen_width)
     compact = is_compact(window_width, scale)
     return ResponsiveMetrics(
         scale=scale,
@@ -128,13 +183,30 @@ def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
 
     # Màn hình 13.3 inch (1366x768, hoặc 1920x1080 phóng 125/150%
     # thành 1536x864 / 1280x720 logic): cửa sổ 75% làm 3 cột bị
-    # ép cắt chữ. Trên màn hình nhỏ mở gần kín màn hình (94% x 92%)
-    # để đủ chỗ; màn hình lớn vẫn 75% x 78% như đã chọn.
-    if sw <= 1600:
-        width_fraction, height_fraction = 0.94, 0.92
-    else:
-        width_fraction = LAUNCH_WIDTH_FRACTION
-        height_fraction = LAUNCH_HEIGHT_FRACTION
+    # ép cắt chữ nên mở rộng gần kín bề ngang (94%). Chiều cao tính
+    # trên vùng làm việc đã trừ thanh tác vụ + thanh tiêu đề, và
+    # chừa thêm một khoảng đệm đáy: trước đây lấy 92% toàn màn
+    # hình nên đáy cửa sổ (hàng xuất file, thanh trạng thái) trượt
+    # xuống dưới thanh tác vụ, bị che mất. Màn hình lớn vẫn
+    # 75% x 78% như đã chọn.
+    if sw <= SMALL_SCREEN_MAX_WIDTH:
+        work_height = max(sh - WORK_AREA_RESERVE_HEIGHT, 480)
+        width = min(max(int(sw * 0.94), min(MIN_WINDOW_WIDTH, sw)), sw)
+        height = min(int(work_height * 0.97), work_height)
+        x = max((sw - width) // 2, 0)
+        y = max((work_height - height) // 2, 0)
+        return UiLayout(
+            scale=compute_ui_scale(width, height, sw),
+            width=width,
+            height=height,
+            x=x,
+            y=y,
+            min_width=min(MIN_WINDOW_WIDTH, sw),
+            min_height=min(MIN_WINDOW_HEIGHT, height),
+            maximized=False,
+        )
+    width_fraction = LAUNCH_WIDTH_FRACTION
+    height_fraction = LAUNCH_HEIGHT_FRACTION
     min_width = min(MIN_WINDOW_WIDTH, sw)
     min_height = min(MIN_WINDOW_HEIGHT, sh)
     width = min(max(int(sw * width_fraction), min_width), sw)
@@ -143,7 +215,7 @@ def compute_ui_layout(screen_width: int, screen_height: int) -> UiLayout:
     x = max((sw - width) // 2, 0)
     y = max((sh - height) // 2, 0)
     return UiLayout(
-        scale=compute_ui_scale(width, height),
+        scale=compute_ui_scale(width, height, sw),
         width=width,
         height=height,
         x=x,

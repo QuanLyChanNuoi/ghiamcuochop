@@ -360,7 +360,7 @@ class MeetingApp:
                 1000, self._apply_responsive_scale)
             return
         width, height = self._pending_window_size
-        scale = compute_ui_scale(width, height)
+        scale = compute_ui_scale(width, height, self.screen_width)
         if scale == self.ui_scale:
             return
         self.ui_scale = scale
@@ -424,14 +424,22 @@ class MeetingApp:
     # ------------------------------------------------------------------
     def _build_layout(self) -> None:
         self.root.configure(fg_color=BG)
-        self.root.grid_rowconfigure(1, weight=1)
+        # Giữ chỗ thanh trạng thái (chân giao diện) TRƯỚC: hàng
+        # chính co lại theo phần còn lại, không bao giờ đẩy chân
+        # xuống dưới mép cửa sổ/thanh tác vụ như ảnh v1.0.81.
+        self.root.grid_rowconfigure(0, weight=0)
+        self.root.grid_rowconfigure(1, weight=1, minsize=0)
+        self.root.grid_rowconfigure(
+            2, weight=0, minsize=34 if self.compact else 44)
         self.root.grid_columnconfigure(0, weight=1)
         self._build_header()
+        self._build_status_bar()
 
         main = ctk.CTkFrame(self.root, fg_color="transparent")
         self._main_frame = main
         _pad = 8 if self.compact else 14
-        main.grid(row=1, column=0, sticky="nsew", padx=_pad, pady=(4, 8))
+        main.grid(row=1, column=0, sticky="nsew", padx=_pad,
+                  pady=(2, 4) if self.compact else (4, 8))
         main.grid_rowconfigure(0, weight=1)
         main.grid_columnconfigure(0, weight=0)
         main.grid_columnconfigure(1, weight=3)
@@ -441,7 +449,6 @@ class MeetingApp:
         self._build_left(main)
         self._build_center(main)
         self._build_right(main)
-        self._build_status_bar()
 
     def _build_header(self) -> None:
         # Header lưới 2 dòng cân hai bên:
@@ -451,7 +458,8 @@ class MeetingApp:
         # hình) để trái-phải thẳng hàng, không bên nào cao thấp lệch nhau.
         header = ctk.CTkFrame(self.root, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew",
-                    padx=10 if self.compact else 16, pady=(8, 4))
+                    padx=10 if self.compact else 16,
+                    pady=(6, 2) if self.compact else (8, 4))
         header.grid_columnconfigure(0, weight=1)
         # Cột huy hiệu bề ngang tối thiểu cố định: chữ huy hiệu đổi
         # mỗi 5 giây (phút streaming/lượt dùng) không kéo cột tiêu
@@ -476,20 +484,23 @@ class MeetingApp:
         header_actions.grid(row=0, column=1, sticky="e", padx=(16, 0))
         self.update_button = ctk.CTkButton(
             header_actions, text=f"Cập nhật · v{APP_VERSION}",
-            width=118 if self.compact else 150, height=32,
+            width=118 if self.compact else 150,
+            height=28 if self.compact else 32,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.check_updates(manual=True),
         )
         self.update_button.pack(side="left")
         ctk.CTkButton(
-            header_actions, text="⚙ Cài đặt", width=78 if self.compact else 92, height=32,
+            header_actions, text="⚙ Cài đặt", width=78 if self.compact else 92,
+            height=28 if self.compact else 32,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.open_settings,
         ).pack(side="left", padx=(8, 0))
         self.theme_button = ctk.CTkButton(
             header_actions,
             text="🌙 Tối" if self.settings.theme != "dark" else "☀ Sáng",
-            width=62 if self.compact else 76, height=32, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            width=62 if self.compact else 76,
+            height=28 if self.compact else 32, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
             text_color=TEXT, command=self._toggle_theme,
         )
         self.theme_button.pack(side="left", padx=(8, 0))
@@ -497,7 +508,8 @@ class MeetingApp:
             header, text="  ● XỬ LÝ CỤC BỘ  ",
             font=_font(10, bold=True), text_color=GREEN,
             fg_color=ACCENT_SOFT, corner_radius=10, anchor="e",
-            justify="right", height=22,
+            justify="right",
+            height=20 if self.compact else 22,
             wraplength=420 if self.compact else 690,
         )
         self.mode_badge.grid(row=1, column=1, sticky="ew",
@@ -519,7 +531,8 @@ class MeetingApp:
         left.grid_columnconfigure(0, weight=1)
 
         actions = ctk.CTkFrame(left, fg_color="transparent")
-        actions.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
+        actions.grid(row=0, column=0, sticky="ew", padx=10,
+                     pady=(8, 6) if self.compact else (12, 8))
         ctk.CTkButton(
             actions, text="＋ Cuộc họp mới", font=_font(13, bold=True),
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
@@ -541,7 +554,7 @@ class MeetingApp:
             row=2, column=0, sticky="w", padx=14)
         self.library_frame = ctk.CTkScrollableFrame(
             left, fg_color="transparent",
-            height=118 if self.compact else 150)
+            height=92 if self.compact else 150)
         self.library_frame.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.library_frame.grid_columnconfigure(0, weight=1)
         self._stabilize_scrollbar(self.library_frame)
@@ -769,13 +782,14 @@ class MeetingApp:
         center.grid_columnconfigure(0, weight=1)
 
         record_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
-        record_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        record_card.grid(row=0, column=0, sticky="ew",
+                         pady=(0, 6) if self.compact else (0, 10))
         record_card.grid_columnconfigure(1, weight=1)
 
         self.record_button = ctk.CTkButton(
             record_card, text="●\nBắt đầu\nghi âm",
-            width=84 if self.compact else 118,
-            height=76 if self.compact else 104,
+            width=76 if self.compact else 118,
+            height=68 if self.compact else 104,
             corner_radius=52, fg_color=RECORD_RED, hover_color=RECORD_HOVER,
             border_width=7, border_color=RECORD_RING, text_color="white",
             font=_font(12 if self.compact else 14, bold=True),
@@ -799,7 +813,7 @@ class MeetingApp:
         self.timer_label.pack(side="right")
 
         self.waveform = tk.Canvas(
-            record_card, height=42 if self.compact else 74,
+            record_card, height=36 if self.compact else 74,
             highlightthickness=0, bd=0,
             bg="#E7E1FF" if self.settings.theme != "dark" else "#1C2440")
         self.waveform.grid(row=1, column=1, sticky="ew", padx=(0, 14))
@@ -853,7 +867,8 @@ class MeetingApp:
         self.mic_menu.grid(row=1, column=2, sticky="ew", pady=(6, 0))
         if self.settings.microphone in mic_names:
             self.mic_menu.set(self.settings.microphone)
-        _warn_box = self._fixed_height(record_card, 18)
+        _warn_box = self._fixed_height(
+            record_card, 16 if self.compact else 18)
         _warn_box.grid(row=3, column=0, columnspan=2,
                        sticky="ew", padx=12, pady=(0, 6))
         self.level_warning = ctk.CTkLabel(
@@ -864,7 +879,8 @@ class MeetingApp:
         self._bind_wrap(record_card, self.level_warning, pad=24)
 
         speaker_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
-        speaker_card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        speaker_card.grid(row=1, column=0, sticky="ew",
+                          pady=(0, 6) if self.compact else (0, 8))
         ctk.CTkLabel(
             speaker_card,
             text=("NGƯỜI ĐANG NÓI (phím 1-9)" if self.compact else "NGƯỜI ĐANG NÓI  (bấm tên hoặc phím 1-9 khi đổi người phát biểu)"),
@@ -876,21 +892,24 @@ class MeetingApp:
 
         transcript_card = ctk.CTkFrame(center, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         transcript_card.grid(row=2, column=0, sticky="nsew")
-        transcript_card.grid_rowconfigure(1, weight=1, minsize=190)
+        transcript_card.grid_rowconfigure(
+            1, weight=1, minsize=120 if self.compact else 190)
         transcript_card.grid_columnconfigure(0, weight=1)
         head = ctk.CTkFrame(transcript_card, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+        head.grid(row=0, column=0, sticky="ew", padx=10,
+                  pady=(6, 2) if self.compact else (8, 2))
         head.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(head, text="Bản chép lời" if self.compact
                      else "Bản chép lời trực tiếp",
                      font=_font(13 if self.compact else 15, bold=True)
                      ).grid(row=0, column=0, sticky="w")
-        _live_box = self._fixed_height(head, 30)
+        _live_box = self._fixed_height(head, 26 if self.compact else 30)
         _live_box.grid(row=0, column=1, sticky="ew", padx=(8, 6))
         self.live_status = ctk.CTkLabel(
             _live_box, text="", font=_font(10 if self.compact else 11),
             text_color=MUTED, anchor="nw", justify="left",
-            wraplength=170, height=30)
+            wraplength=170,
+            height=26 if self.compact else 30)
         self.live_status.pack(fill="both", expand=True)
         self._bind_wrap(head, self.live_status, pad=280)
         ctk.CTkButton(
@@ -919,13 +938,15 @@ class MeetingApp:
         # Khung cố định đúng 2 dòng: chữ tạm dài thêm dòng không
         # còn đẩy khung chép lời co lại (nguồn giật rõ nhất trên
         # máy thật), chữ hiện chỉ giữ đoạn cuối vừa 2 dòng.
-        _partial_box = self._fixed_height(transcript_card, 42)
+        _partial_box = self._fixed_height(
+            transcript_card, 36 if self.compact else 42)
         _partial_box.grid(row=2, column=0, sticky="ew",
                           padx=12, pady=(0, 4))
         self.partial_label = ctk.CTkLabel(
             _partial_box, text="", font=_font(12),
             text_color=MUTED, wraplength=420, justify="left",
-            anchor="nw", height=42)
+            anchor="nw",
+            height=36 if self.compact else 42)
         self.partial_label.pack(fill="both", expand=True)
         self._bind_wrap(transcript_card, self.partial_label, pad=36)
 
@@ -945,7 +966,7 @@ class MeetingApp:
         # mép dưới cửa sổ 13.3 inch (ảnh v1.0.78).
         export_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
         export_row.grid(row=4, column=0, sticky="ew", padx=10,
-                        pady=(0, 8))
+                        pady=(0, 6) if self.compact else (0, 8))
         export_items = [
             ("📄 Word", "docx", True), ("TXT", "txt", False),
             ("MD", "md", False), ("SRT", "srt", False),
@@ -956,7 +977,8 @@ class MeetingApp:
                 _col, weight=2 if _col == 0 else 1)
         for _col, (label, kind, primary) in enumerate(export_items):
             ctk.CTkButton(
-                export_row, text=label, height=28,
+                export_row, text=label,
+                height=26 if self.compact else 28,
                 font=_font(11, bold=primary),
                 fg_color=ACCENT if primary else BTN_SOFT,
                 hover_color=ACCENT_HOVER if primary else BTN_HOVER,
@@ -964,7 +986,8 @@ class MeetingApp:
                 command=lambda k=kind: self.export(k),
             ).grid(row=0, column=_col, sticky="ew", padx=(0, 4))
         ctk.CTkButton(
-            export_row, text="Chuyển lại", height=28, font=_font(11),
+            export_row, text="Chuyển lại",
+            height=26 if self.compact else 28, font=_font(11),
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.retranscribe_all,
         ).grid(row=0, column=len(export_items), sticky="ew")
@@ -1021,12 +1044,13 @@ class MeetingApp:
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.save_minutes_override,
         ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
-        _ai_box = self._fixed_height(tools, 32)
+        _ai_box = self._fixed_height(tools, 28 if self.compact else 32)
         _ai_box.grid(row=2, column=0, columnspan=2, sticky="ew",
                      pady=(4, 0))
         self.auto_ai_status = ctk.CTkLabel(
             _ai_box, text="", font=_font(10), text_color=MUTED,
-            anchor="nw", wraplength=240, justify="left", height=32)
+            anchor="nw", wraplength=240, justify="left",
+            height=28 if self.compact else 32)
         self.auto_ai_status.pack(fill="both", expand=True)
         self._bind_wrap(tools, self.auto_ai_status, pad=24)
         self.minutes_text = ctk.CTkTextbox(
@@ -1059,14 +1083,17 @@ class MeetingApp:
     def _build_status_bar(self) -> None:
         bar = ctk.CTkFrame(self.root, fg_color="transparent")
         bar.grid(row=2, column=0, sticky="ew",
-                 padx=10 if self.compact else 16, pady=(0, 8))
+                 padx=10 if self.compact else 16,
+                 pady=(0, 6) if self.compact else (0, 8))
         bar.grid_columnconfigure(0, weight=1)
-        _status_box = self._fixed_height(bar, 32)
+        _status_box = self._fixed_height(
+            bar, 24 if self.compact else 32)
         _status_box.grid(row=0, column=0, sticky="ew")
         self.status_label = ctk.CTkLabel(
-            _status_box, text="Sẵn sàng", font=_font(11),
+            _status_box, text="Sẵn sàng",
+            font=_font(10 if self.compact else 11),
             text_color=MUTED, anchor="nw", justify="left",
-            wraplength=520, height=32)
+            wraplength=520, height=24 if self.compact else 32)
         self.status_label.pack(fill="both", expand=True)
         self._bind_wrap(bar, self.status_label,
                          pad=300 if self.compact else 430)
