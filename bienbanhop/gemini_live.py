@@ -189,9 +189,37 @@ def _transcription_text(node) -> tuple[str, bool]:
     if not isinstance(node, dict):
         return "", False
     text = _get(node, "text", "transcript", "content") or ""
+    if not text and isinstance(node.get("parts"), list):
+        text = "".join(str(part.get("text", ""))
+                       for part in node["parts"]
+                       if isinstance(part, dict))
     finished = bool(_get(node, "finished", "final", "isFinal",
                          "is_final"))
     return str(text), finished
+
+
+def _find_interim(node, depth: int = 0) -> str:
+    """Tìm interimInputTranscription ở bất kỳ độ sâu nào.
+
+    Dạng dây thật có thể lồng interim trong serverContent, ở cấp cao
+    nhất, hoặc trong một nút con khác tùy mô hình/phiên bản API;
+    chỉ đọc đúng một vị trí là chữ tạm không bao giờ hiện (v1.0.77:
+    nhận 120 tin, chốt 8 câu mà chữ tạm vẫn 0).
+    """
+    if depth > 4 or not isinstance(node, dict):
+        return ""
+    for key, value in node.items():
+        if key in ("interimInputTranscription",
+                   "interim_input_transcription"):
+            text, _ = _transcription_text(value)
+            if text:
+                return text
+    for value in node.values():
+        if isinstance(value, dict):
+            found = _find_interim(value, depth + 1)
+            if found:
+                return found
+    return ""
 
 
 def parse_server_message(message: dict) -> list[tuple[str, object]]:
@@ -227,9 +255,7 @@ def parse_server_message(message: dict) -> list[tuple[str, object]]:
     # Chữ tạm khi đang nói nằm ở interimInputTranscription — trường
     # bản cũ không đọc, nên panel trống suốt lúc phát biểu. Chữ chốt
     # cả câu nằm ở inputTranscription, kèm generationComplete.
-    interim, _ = _transcription_text(_get(
-        content, "interimInputTranscription",
-        "interim_input_transcription"))
+    interim = _find_interim(message)
     if interim:
         events.append(("interim", interim))
     texts: list[tuple[str, bool]] = []
@@ -412,7 +438,8 @@ class GeminiLiveStreamer:
         self.sent_seconds = 0.0
         self.received_messages = 0
         self.message_types: dict[str, int] = {}
-        self.partial_chars = 0
+        self.partial_chars = 0  # dài nhất từng nhận, không reset
+        self.interim_count = 0  # số tin chữ tạm đã nhận
         self.final_count = 0
         self.last_rms = 0.0
         self.last_peak = 0.0
@@ -443,6 +470,7 @@ class GeminiLiveStreamer:
             "received_messages": self.received_messages,
             "message_types": dict(self.message_types),
             "partial_chars": self.partial_chars,
+            "interim_count": self.interim_count,
             "final_count": self.final_count,
             "gain": round(self._gain, 2),
             "rms": round(self.last_rms, 4),
@@ -451,9 +479,11 @@ class GeminiLiveStreamer:
         }
 
     def status_text(self) -> str:
-        return (f"Gemini Live: đã gửi {self.sent_seconds:.0f} giây "
-                f"âm thanh · nhận {self.received_messages} tin · "
-                f"chữ tạm {self.partial_chars} ký tự · "
+        # Đếm tích lũy: trước đây chữ tạm reset về 0 sau mỗi câu
+        # chốt nên giữa hai câu luôn hiện 0, tưởng interim không đến.
+        return (f"Gemini Live: gửi {self.sent_seconds:.0f}s · "
+                f"nhận {self.received_messages} tin · "
+                f"chữ tạm {self.interim_count} lần · "
                 f"chốt {self.final_count} câu")
 
     # -- phía micro -------------------------------------------------
@@ -679,7 +709,14 @@ class GeminiLiveStreamer:
             except ValueError:
                 continue
             self.received_messages += 1
-            for kind, data in parse_server_message(message):
+            events = parse_server_message(message)
+            if not events:
+                self.message_types["unknown"] = \
+                    self.message_types.get("unknown", 0) + 1
+                if self.message_types["unknown"] <= 5:
+                    self._log("unknown_message",
+                              keys=",".join(sorted(message)[:6]))
+            for kind, data in events:
                 self.message_types[kind] = \
                     self.message_types.get(kind, 0) + 1
                 if kind == "interim":
@@ -717,6 +754,7 @@ class GeminiLiveStreamer:
                 self._partial_start = float(self.clock())
             self._partial_text = text
             start = self._partial_start
+        self.interim_count += 1
         self.partial_chars = max(self.partial_chars, len(text.strip()))
         if text.strip():
             self.on_partial(text.strip(), start)
@@ -748,6 +786,7 @@ class GeminiLiveStreamer:
             self._partial_text = ""
         if text:
             self.final_count += 1
-            self.partial_chars = 0
-            self._log("final", chars=len(text))
+            self._log("final", chars=len(text),
+                      interim=self.interim_count,
+                      types=self.message_types)
             self.on_final(text, start, float(self.clock()))

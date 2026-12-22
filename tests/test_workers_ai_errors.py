@@ -25,6 +25,31 @@ class ClassifyErrorTest(unittest.TestCase):
         self.assertEqual(classify_online_error("x", 401),
                          "khóa/mã truy cập không đúng")
 
+    def test_gemini_http_code_in_message(self):
+        # Mã HTTP nằm trong nội dung lỗi Gemini, không ở tham số
+        # status: trước đây bị báo "lỗi không xác định".
+        self.assertEqual(
+            classify_online_error(
+                "Không viết lại được bằng Gemini. Lỗi gần nhất: "
+                "gemini-3.8-flash: HTTP 429: quota exceeded"),
+            "hết hạn mức miễn phí")
+        self.assertEqual(
+            classify_online_error("HTTP 403: API key not valid"),
+            "khóa/mã truy cập không đúng")
+        self.assertEqual(
+            classify_online_error("HTTP 404: model not found"),
+            "mô hình AI không còn dùng được")
+        self.assertEqual(
+            classify_online_error("HTTP 503: overloaded"),
+            "lỗi máy chủ AI")
+        self.assertEqual(
+            classify_online_error("getaddrinfo failed"),
+            "mất mạng/không kết nối được")
+        self.assertEqual(
+            classify_online_error(
+                "Gemini không trả về nội dung biên bản."),
+            "AI không trả nội dung (bị chặn hoặc trả trống)")
+
     def test_diagnostic_never_contains_raw_error(self):
         tr = StreamingTranscriber.__new__(StreamingTranscriber)
         tr._last_online_error = ('Workers AI: 5006: Error: required '

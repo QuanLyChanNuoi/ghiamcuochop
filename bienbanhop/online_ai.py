@@ -79,26 +79,48 @@ def classify_online_error(message: str, status: int = 0) -> str:
     tuyệt đối không chèn vào bản chép lời/biên bản.
     """
     text = str(message or "").lower()
-    if status == 429 or any(k in text for k in (
+    # Mã HTTP thường nằm trong nội dung lỗi ("HTTP 429: ...") chứ
+    # không ở tham số status: phải đọc cả hai, nếu không lỗi Gemini
+    # hết hạn mức bị báo "lỗi không xác định" (ảnh v1.0.77).
+    code = status
+    if not code:
+        match = re.search(r"http\s*(\d{3})", text)
+        if match:
+            code = int(match.group(1))
+    if code == 429 or any(k in text for k in (
             "hạn mức", "quota", "rate limit", "neuron", "capacity",
-            "too many")):
+            "too many", "resource_exhausted", "resource exhausted")):
         return "hết hạn mức miễn phí"
-    if status in (401, 403) or any(k in text for k in (
+    if code in (401, 403) or any(k in text for k in (
             "mã truy cập", "unauthorized", "invalid api key",
-            "không khớp", "không hợp lệ", "403", "1010")):
+            "api key not valid", "permission denied",
+            "không khớp", "không hợp lệ", "1010")):
         return "khóa/mã truy cập không đúng"
-    if status == 409 or "shared_busy" in text or "đang có người" in text:
+    if code == 409 or "shared_busy" in text or "đang có người" in text:
         return "API dùng chung đang bận"
+    if code == 404 or any(k in text for k in (
+            "not found", "không tồn tại", "is not supported",
+            "not supported for generatecontent")):
+        return "mô hình AI không còn dùng được"
+    if code == 400 or "invalid_argument" in text or \
+            "invalid argument" in text:
+        return "yêu cầu gửi AI không hợp lệ (nội dung quá dài?)"
     if any(k in text for k in (
             "không có kết nối", "mất mạng", "urlerror", "timed out",
-            "timeout", "name resolution", "connection")):
+            "timeout", "name resolution", "connection", "gaierror",
+            "ssl", "eof occurred", "remote end closed",
+            "broken pipe", "network is unreachable", "getaddrinfo")):
         return "mất mạng/không kết nối được"
-    if status >= 500 or "workers ai" in text or "5006" in text:
+    if any(k in text for k in (
+            "không trả về nội dung", "nội dung trống", "safety",
+            "blocked", "finishreason", "finish_reason")):
+        return "AI không trả nội dung (bị chặn hoặc trả trống)"
+    if code >= 500 or "workers ai" in text or "5006" in text:
         return "lỗi máy chủ AI"
     return "lỗi không xác định"
 
 
-def _log_online_error(detail: str, status: int = 0) -> None:
+def log_online_error(detail: str, status: int = 0) -> None:
     """Ghi chi tiết lỗi thô vào nhật ký chẩn đoán (không hiện UI)."""
     try:
         os.makedirs(APP_HOME, exist_ok=True)
@@ -429,7 +451,7 @@ def _open(request, timeout: float, opener=None):
             detail = exc.read().decode("utf-8", "ignore")[:300]
         except Exception:
             pass
-        _log_online_error(detail, exc.code)
+        log_online_error(detail, exc.code)
         if exc.code == 409:
             raise OnlineAIError(SHARED_BUSY_MESSAGE, status=409) from exc
         if exc.code == 429:
@@ -452,7 +474,7 @@ def _open(request, timeout: float, opener=None):
             "app chuyển về đường dự phòng.",
             status=exc.code) from exc
     except (urllib.error.URLError, OSError) as exc:
-        _log_online_error(str(exc))
+        log_online_error(str(exc))
         raise OnlineAIError(
             "Không có kết nối tới máy chủ AI (mất mạng?).") from exc
 

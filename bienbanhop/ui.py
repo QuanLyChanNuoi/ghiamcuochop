@@ -609,8 +609,8 @@ class MeetingApp:
         self.pause_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         ctk.CTkButton(
             controls,
-            text="★ Đánh dấu" if self.compact else "★ Đánh dấu mốc (Ctrl+M)",
-            width=110 if self.compact else 172,
+            text="★ Đánh dấu (Ctrl+M)",
+            width=110 if self.compact else 150,
             fg_color="#E8890C", hover_color="#C96F06",
             command=self.add_bookmark,
         ).grid(row=0, column=1, sticky="ew", padx=(0, 6))
@@ -624,21 +624,16 @@ class MeetingApp:
         self.quality_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
              values=list(QUALITY_LABELS.values()), width=92,
             command=self._on_quality_changed)
-        if self.compact:
-            self.device_menu.grid(row=1, column=0, sticky="ew",
-                                  padx=(0, 6), pady=(6, 0))
-            self.quality_menu.grid(row=1, column=1, sticky="ew",
-                                   padx=(0, 6), pady=(6, 0))
-            ctk.CTkLabel(controls, text="Mô hình / CPU / chất lượng",
-                         font=_font(10), text_color=MUTED).grid(
-                row=1, column=2, sticky="w", pady=(6, 0))
-        else:
-            controls.grid_columnconfigure(3, weight=1)
-            controls.grid_columnconfigure(4, weight=1)
-            self.device_menu.grid(row=0, column=3, sticky="ew",
-                                  padx=(6, 0))
-            self.quality_menu.grid(row=0, column=4, sticky="ew",
-                                   padx=(6, 0))
+        # Luôn 2 hàng x 3 cột ở mọi kích thước: hàng 5 ô một dòng
+        # bị cắt ô chất lượng khi phóng to trên màn hình 13.3 inch
+        # (ảnh v1.0.77), còn 2 hàng thì mỗi ô đủ bề ngang hiện chữ.
+        self.device_menu.grid(row=1, column=0, sticky="ew",
+                              padx=(0, 6), pady=(6, 0))
+        self.quality_menu.grid(row=1, column=1, sticky="ew",
+                               padx=(0, 6), pady=(6, 0))
+        ctk.CTkLabel(controls, text="Mô hình / CPU / chất lượng",
+                     font=_font(10), text_color=MUTED).grid(
+            row=1, column=2, sticky="w", pady=(6, 0))
         self.device_menu.set(DEVICE_LABELS[self.settings.device])
         self.quality_menu.set(QUALITY_LABELS[self.settings.quality])
 
@@ -688,17 +683,17 @@ class MeetingApp:
         self.live_status = ctk.CTkLabel(
             head, text="", font=_font(10 if self.compact else 11),
             text_color=MUTED, anchor="w", justify="left",
-            wraplength=220)
+            wraplength=170)
         self.live_status.grid(row=0, column=1, sticky="ew", padx=(8, 6))
-        _bind_wraplength(head, self.live_status, pad=250)
+        _bind_wraplength(head, self.live_status, pad=280)
         ctk.CTkButton(
-            head, text="■ Dừng", width=64 if self.compact else 92,
+            head, text="■ Dừng", width=60 if self.compact else 78,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.player.stop,
         ).grid(row=0, column=2, sticky="e", padx=(0, 6))
         ctk.CTkButton(
             head, text="▶ Phát" if self.compact else "▶ Phát lại",
-            width=64 if self.compact else 86,
+            width=60 if self.compact else 82,
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=lambda: self.play_from(0),
         ).grid(row=0, column=3, sticky="e")
@@ -811,25 +806,31 @@ class MeetingApp:
             command=self._on_auto_minutes_toggled,
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
         self.ai_button = ctk.CTkButton(
-            tools, text="✨ Viết lại bằng AI",
+            tools, text="✨ Viết lại AI" if self.compact
+            else "✨ Viết lại bằng AI",
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
             command=self.rewrite_with_ai,
         )
         self.ai_button.grid(row=1, column=0, sticky="ew", padx=(0, 3))
         ctk.CTkButton(
-            tools, text="Lưu bản đã sửa",
+            tools, text="Lưu bản sửa" if self.compact
+            else "Lưu bản đã sửa",
             fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
             command=self.save_minutes_override,
         ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
         self.auto_ai_status = ctk.CTkLabel(
             tools, text="", font=_font(10), text_color=MUTED, anchor="w",
-            wraplength=340, justify="left")
+            wraplength=240, justify="left")
         self.auto_ai_status.grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        _bind_wraplength(tools, self.auto_ai_status, pad=16)
+        _bind_wraplength(tools, self.auto_ai_status, pad=24)
         self.minutes_text = ctk.CTkTextbox(
-            minutes_tab, wrap="word", font=_font(12), fg_color=CARD_ALT, text_color=TEXT, border_width=1, border_color=BORDER)
-        self.minutes_text.grid(row=1, column=0, sticky="nsew")
+            minutes_tab, wrap="word",
+            font=_font(11 if self.compact else 12),
+            fg_color=CARD_ALT, text_color=TEXT, border_width=1,
+            border_color=BORDER)
+        self.minutes_text.grid(row=1, column=0, sticky="nsew",
+                               padx=(0, 2))
 
         actions_tab = self.tabs.add("Việc cần làm")
         actions_tab.grid_rowconfigure(0, weight=1)
@@ -1703,17 +1704,17 @@ class MeetingApp:
                      "biên bản bên phải tự cập nhật song song.",
                 font=_font(12), text_color=MUTED,
                 wraplength=380, justify="left", anchor="w",
-            ).grid(row=0, column=0, sticky="ew", padx=8, pady=10)
+            ).pack(fill="x", padx=8, pady=10)
             return
         for segment in self.meeting.segments:
             self._add_segment_row(segment)
+        self._scroll_transcript_to_end()
 
     def _add_segment_row(self, segment: Segment) -> None:
         # Xóa dòng hướng dẫn trống nếu còn.
         if not self._segment_rows:
             for child in self.transcript_frame.winfo_children():
                 child.destroy()
-        row = len(self._segment_rows)
         frame = ctk.CTkFrame(
             self.transcript_frame,
             fg_color=AMBER_BG if segment.kind == "bookmark"
@@ -1723,7 +1724,11 @@ class MeetingApp:
             border_width=2 if segment.kind == "speech" else 0,
             border_color=self._speaker_color(segment.speaker),
         )
-        frame.grid(row=row, column=0, sticky="ew", padx=4, pady=2)
+        # pack thay grid: trong CTkScrollableFrame, hàng grid thêm
+        # dần lúc họp có thể không cập nhật vùng cuộn trên Windows
+        # khiến chỉ hàng đầu hiện, phần còn lại trống (ảnh v1.0.77
+        # báo 8 câu mà panel chỉ thấy 1 câu). pack luôn xếp nối tiếp.
+        frame.pack(fill="x", padx=4, pady=2)
         frame.grid_columnconfigure(2, weight=1)
         ctk.CTkButton(
             frame, text=format_clock(segment.start),
@@ -1749,6 +1754,7 @@ class MeetingApp:
             confidence = "  ⚠ nghe chưa rõ, nên rà soát"
         _txt = ctk.CTkLabel(
             frame, text=segment.text + confidence, font=_font(12),
+            text_color=TEXT,
             anchor="nw", wraplength=300, justify="left")
         _txt.grid(row=0, column=2, sticky="nw", pady=6)
         _bind_wraplength(frame, _txt,
@@ -1767,9 +1773,17 @@ class MeetingApp:
         self._segment_rows[segment.id] = frame
 
     def _scroll_transcript_to_end(self) -> None:
+        def _go() -> None:
+            try:
+                self.transcript_frame.update_idletasks()
+                canvas = self.transcript_frame._parent_canvas
+                canvas.configure(
+                    scrollregion=canvas.bbox("all"))
+                canvas.yview_moveto(1.0)
+            except Exception:
+                pass
         try:
-            canvas = self.transcript_frame._parent_canvas
-            self.root.after(60, lambda: canvas.yview_moveto(1.0))
+            self.root.after(60, _go)
         except Exception:
             pass
 
@@ -3615,6 +3629,7 @@ class MeetingApp:
             self._set_online_light("error")
             # Giữ nguyên biên bản hiện tại (AI gần nhất hoặc theo luật),
             # chờ backoff rồi mới thử lại, không báo lỗi dồn dập.
+            online_ai.log_online_error(str(payload))
             reason = online_ai.classify_online_error(str(payload))
             self._set_auto_ai_status(
                 f"AI online chưa viết lại được ({reason}): giữ biên "

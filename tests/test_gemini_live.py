@@ -113,6 +113,18 @@ class ProtocolShapeTest(unittest.TestCase):
         self.assertIn(("final", "Xin chào các đồng chí"), events)
         self.assertIn(("turn_complete", None), events)
 
+    def test_parse_interim_nested_and_parts(self):
+        # Interim lồng sâu / cấp cao nhất / dạng parts đều phải đọc
+        # được (v1.0.77: nhận 120 tin, chốt 8 câu, chữ tạm vẫn 0).
+        events = gemini_live.parse_server_message(
+            {"serverContent": {"x": {
+                "interimInputTranscription": {"text": "Tổng đàn"}}}})
+        self.assertEqual(events, [("interim", "Tổng đàn")])
+        events = gemini_live.parse_server_message(
+            {"interim_input_transcription": {
+                "parts": [{"text": "heo "}, {"text": "tăng"}]}})
+        self.assertEqual(events, [("interim", "heo tăng")])
+
     def test_parse_resumption_and_go_away(self):
         events = gemini_live.parse_server_message(
             {"sessionResumptionUpdate": {"newHandle": "h1"},
@@ -252,7 +264,8 @@ class GainCountersWatchdogTest(unittest.TestCase):
             stats = streamer.stats()
             self.assertGreater(stats["gain"], 5)
             self.assertGreater(stats["peak"], 0.15)
-            self.assertIn("đã gửi", streamer.status_text())
+            self.assertIn("gửi", streamer.status_text())
+            self.assertIn("chữ tạm", streamer.status_text())
             self.assertIn("nhận", streamer.status_text())
             content = open(log, encoding="utf-8").read()
             self.assertIn("session_start", content)
