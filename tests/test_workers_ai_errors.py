@@ -96,7 +96,8 @@ class SmallScreenLayoutTest(unittest.TestCase):
     def test_compact_badge_short_but_complete(self):
         settings = Settings(online_enabled=True, proxy_token="x")
         text = badge_text(settings, "ok", usage={
-            "stt_requests": 3, "chat_requests": 1}, compact=True)
+            "stt_requests": 3, "chat_requests": 1}, compact=True,
+            actual_source="cloudflare")
         self.assertIn("Cloudflare AI", text)
         self.assertIn("chép 3/600", text)
         self.assertLess(len(text), 70)

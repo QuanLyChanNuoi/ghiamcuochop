@@ -18,6 +18,7 @@ import time
 import tkinter as tk
 from collections import deque
 from datetime import datetime
+from types import SimpleNamespace
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
@@ -1637,7 +1638,7 @@ class MeetingApp:
         # thay vì họp nhiều phút không ra chữ mới biết online chết.
         # Nguồn Gemini Live tự báo lỗi qua streamer nên không cần.
         if self.settings.online_enabled and \
-                not self.settings.gemini_api_key.strip():
+                not online_ai.gemini_mode(self.settings):
             threading.Thread(
                 target=self._online_self_test_worker, daemon=True).start()
         self._auto_ai.reset(now=time.time())
@@ -1760,7 +1761,10 @@ class MeetingApp:
                         on_model_used=lambda m: self.events.put(
                             ("gemini_model_resolved", m)),
                         current_minutes=current_minutes,
-                        new_segments=new_segments)
+                        new_segments=new_segments,
+                        proxy_url=item.get("proxy_url", ""),
+                        proxy_token=item.get("proxy_token", ""),
+                        client_id=settings.client_id)
                 attempts.append((source, item["label"], gemini_fn))
             else:
                 def groq_fn(item=item):
@@ -1965,19 +1969,15 @@ class MeetingApp:
         want = (self.recorder.recording
                 and self.settings.online_enabled
                 and self.settings.stt_mode != "offline"
-                and bool(self.settings.gemini_api_key.strip()))
+                and bool(online_ai.gemini_mode(self.settings)))
         if want and self._gemini_streamer is None:
-            if not self.settings.gemini_api_key.strip():
-                self._gemini_fallback = True
-                self.set_status(
-                    "Chưa có khóa API Gemini cho streaming thật: app "
-                    "chép bằng đường dự phòng. Vào Cài đặt dán khóa "
-                    "Gemini miễn phí (aistudio.google.com/apikey).")
-                return
             self._gemini_fallback = False
             self._gemini_started_elapsed = self.recorder.elapsed
             self._gemini_streamer = gemini_live.GeminiLiveStreamer(
                 self.settings.gemini_api_key,
+                proxy_url=self.settings.proxy_url,
+                proxy_token=self.settings.proxy_token,
+                client_id=self.settings.client_id,
                 on_partial=lambda text, start: self.events.put(
                     ("gemini_partial", (text, start))),
                 on_final=lambda text, start, end: self.events.put(
@@ -2641,7 +2641,7 @@ class MeetingApp:
                 "cập nhật, hoặc bấm “Viết lại bằng AI” khi cần.")
 
     def _rewrite_via_gemini(self) -> bool:
-        return bool(self.settings.gemini_api_key.strip())
+        return bool(online_ai.gemini_mode(self.settings))
 
     def _auto_ai_online_ready(self) -> bool:
         return bool(self.settings.online_enabled
@@ -2908,8 +2908,9 @@ class MeetingApp:
             messagebox.showinfo(
                 "Chưa bật AI online miễn phí",
                 "Chưa có khóa/mã API nào hoặc AI online đang tắt. "
-                "Vào Cài đặt mục 1 dán khóa Gemini (ưu tiên 1), khóa "
-                "Groq (ưu tiên 2) hoặc kiểm tra mã Cloudflare "
+                "Vào Cài đặt mục 1 kiểm tra máy chủ dùng chung "
+                "(Gemini của Phòng, ưu tiên 1), khóa Groq (ưu tiên "
+                "2) hoặc mã Cloudflare "
                 "(ưu tiên 3). Chưa có mạng thì biên bản theo luật ở "
                 "cột phải vẫn dùng và xuất Word được.")
             self.open_settings()
@@ -3177,8 +3178,9 @@ class MeetingApp:
         được, nguồn nào lỗi vì sao. Không hiện khóa trong thông báo.
         """
         attempts = []
-        if (gemini_key or "").strip():
-            attempts.append(("gemini_live", (gemini_key or "").strip(), ""))
+        if (gemini_key or "").strip() or (proxy_token or "").strip():
+            attempts.append(("gemini_live", (gemini_key or "").strip(),
+                             (proxy_url or "").strip()))
         if (groq_key or "").strip():
             attempts.append(("groq", (groq_key or "").strip(),
                              online_ai.GROQ_BASE))
@@ -3189,9 +3191,10 @@ class MeetingApp:
         if not attempts:
             self.events.put((
                 "groq_status",
-                "Chưa có khóa/mã nào để kiểm tra. Dán khóa Gemini "
-                "(ưu tiên 1), khóa Groq (ưu tiên 2) hoặc mã "
-                "Cloudflare (ưu tiên 3) rồi kiểm tra lại."))
+                "Chưa có khóa/mã nào để kiểm tra. Kiểm tra địa "
+                "chỉ/mã máy chủ dùng chung (Gemini của Phòng, ưu "
+                "tiên 1), khóa Groq (ưu tiên 2) hoặc mã Cloudflare "
+                "(ưu tiên 3) rồi kiểm tra lại."))
             return
         self.events.put((
             "groq_status",
@@ -3201,10 +3204,16 @@ class MeetingApp:
         def worker() -> None:
             failures = []
             for src, key, base_url in attempts:
-                label = online_ai.ONLINE_SOURCE_LABELS[src]
+                label = (online_ai.gemini_label(SimpleNamespace(
+                    gemini_api_key=key, proxy_token=proxy_token))
+                    if src == "gemini_live"
+                    else online_ai.ONLINE_SOURCE_LABELS[src])
                 try:
                     if src == "gemini_live":
-                        model = gemini_live.check_gemini_live(key)
+                        model = gemini_live.check_gemini_live(
+                            key, proxy_url=base_url,
+                            proxy_token=proxy_token,
+                            client_id=self.settings.client_id)
                         detail = f"mô hình {model}, chữ hiện ngay khi nói"
                         usage = online_ai.usage_summary(src)
                     else:
@@ -3483,8 +3492,9 @@ class MeetingApp:
             "gemini_live": (
                 "Ưu tiên 1 · Gemini Transcribe Live (streaming thật)",
                 "Chữ hiện dần ngay khi đang nói như phụ đề; cũng "
-                "viết lại biên bản trước tiên. Cần khóa Gemini ở ô "
-                "dùng chung bên dưới (luôn được che)."),
+                "viết lại biên bản trước tiên. Đang dùng Gemini "
+                "dùng chung của Phòng; có khóa riêng thì nhập vào "
+                "ô bên dưới để dùng khóa riêng."),
             "groq": (
                 "Ưu tiên 2 · Groq (khóa cá nhân)",
                 "Gemini lỗi/hết hạn mức thì tự chuyển Groq. Tạo "
@@ -3532,9 +3542,12 @@ class MeetingApp:
             "Mã do người quản trị máy chủ cấp", secret=True)
         ctk.CTkLabel(
             source_frames["gemini_live"],
-            text="Nguồn này dùng khóa Gemini dùng chung ở ngay dưới "
-                 "đây — cùng một khóa cũng viết lại biên bản, không "
-                 "nhập hai lần. Dữ liệu gói miễn phí có thể được "
+            text="Đang dùng Gemini dùng chung của Phòng; có khóa "
+                 "riêng thì nhập vào đây để dùng khóa riêng (khóa "
+                 "riêng luôn được ưu tiên và cũng viết lại biên "
+                 "bản). Khóa Gemini của Phòng nằm bí mật trên máy "
+                 "chủ, không nằm trong app. Dữ liệu gói miễn phí "
+                 "có thể được "
                  "Google dùng để cải thiện sản phẩm; họp nhạy cảm "
                  "cân nhắc.",
             font=_font(11), text_color=MUTED, wraplength=540,
@@ -3570,12 +3583,13 @@ class MeetingApp:
                     pass
 
         gemini_key_entry = field(
-            sec1, "Khóa API Gemini dùng chung",
-            "Một khóa duy nhất cho ưu tiên 1: Gemini Transcribe "
-            "Live và viết lại biên bản. Khóa luôn được che bằng dấu "
-            "chấm, chỉ hiện khi bạn bấm nút mắt; app không hiện khóa "
-            "trên huy hiệu/trạng thái/nhật ký. Chưa có thì tạo miễn "
-            "phí tại aistudio.google.com/apikey.",
+            sec1, "Khóa API Gemini riêng (không bắt buộc)",
+            "Đang dùng Gemini dùng chung của Phòng; có khóa riêng "
+            "thì nhập vào đây để dùng khóa riêng cho cả Gemini "
+            "Transcribe Live và viết lại biên bản. Khóa luôn được "
+            "che bằng dấu chấm, chỉ hiện khi bạn bấm nút mắt. "
+            "Chưa có khóa riêng thì tạo miễn phí tại "
+            "aistudio.google.com/apikey.",
             settings.gemini_api_key, "Dán khóa API Gemini miễn phí",
             secret=True)
         model_mode_labels = {
@@ -3828,7 +3842,7 @@ class MeetingApp:
             settings.proxy_url = proxy_url_entry.get().strip()
             settings.proxy_token = proxy_token_entry.get().strip()
             settings.gemini_api_key = gemini_key_entry.get().strip()
-            settings.ai_enabled = bool(settings.gemini_api_key)
+            settings.ai_enabled = bool(online_ai.gemini_mode(settings))
             settings.gemini_model = (
                 "auto" if chosen(model_mode_labels, model_mode_var,
                                  "auto") == "auto"

@@ -123,6 +123,41 @@ def _rewrite_once(prompt: str, api_key: str, model: str,
     return text
 
 
+def _rewrite_once_via_proxy(prompt: str, proxy_url: str,
+                            proxy_token: str, model: str,
+                            timeout: int, opener=None,
+                            client_id: str = "") -> tuple[str, str]:
+    """Viết lại qua Gemini dùng chung trên máy chủ trung gian.
+
+    Trả (văn bản, mô hình máy chủ đã dùng). Khóa Gemini thật không
+    bao giờ xuống app; app chỉ gửi mã truy cập chung.
+    """
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {proxy_token.strip()}",
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/131.0.0.0 Safari/537.36 "
+                       "TroLyBienBanHop/1.0"),
+    }
+    if client_id:
+        headers["X-Client-Id"] = client_id
+    request = urllib.request.Request(
+        proxy_url.rstrip("/") + "/gemini/rewrite",
+        data=json.dumps({"prompt": prompt, "model": model}).encode(
+            "utf-8"),
+        headers=headers, method="POST")
+    open_fn = opener or (
+        lambda req, timeout=timeout: urllib.request.urlopen(
+            req, timeout=timeout, context=gemini_models.ssl_context()))
+    with open_fn(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    text = str(data.get("text") or "").strip()
+    if not text:
+        raise ValueError("Gemini dùng chung không trả về nội dung.")
+    return text, str(data.get("model") or model)
+
+
 def rewrite_minutes_with_gemini(
     meeting: Meeting,
     organization: str,
@@ -134,6 +169,9 @@ def rewrite_minutes_with_gemini(
     cache_path: str | None = None,
     current_minutes: str = "",
     new_segments=None,
+    proxy_url: str = "",
+    proxy_token: str = "",
+    client_id: str = "",
 ) -> str:
     """Viết lại biên bản bằng Gemini.
 
@@ -143,8 +181,12 @@ def rewrite_minutes_with_gemini(
     chỉ dùng đúng mô hình đó. ``on_model_used`` được gọi với tên mô
     hình đã viết thành công để giao diện hiện/nhớ lại.
     """
-    if not api_key.strip():
-        raise ValueError("Chưa nhập khóa API Gemini trong Cài đặt.")
+    shared = not api_key.strip() and bool(proxy_token.strip())
+    if not api_key.strip() and not shared:
+        raise ValueError(
+            "Chưa có khóa API Gemini riêng và chưa có máy chủ dùng "
+            "chung. Nhập khóa riêng trong Cài đặt hoặc kiểm tra địa "
+            "chỉ/mã máy chủ chung.")
     if not meeting.speech_segments:
         raise ValueError("Chưa có nội dung phát biểu để viết biên bản.")
     if current_minutes.strip() and new_segments:
@@ -154,13 +196,24 @@ def rewrite_minutes_with_gemini(
             meeting, organization, current_minutes, new_segments)
     else:
         prompt = build_prompt(meeting, organization)
-    candidates = gemini_models.resolve_candidates(
-        api_key, model, opener=opener, cache_path=cache_path)[:3]
+    if shared:
+        candidates = gemini_models.resolve_candidates_via_proxy(
+            proxy_url, proxy_token, model, client_id=client_id,
+            opener=opener)[:3]
+    else:
+        candidates = gemini_models.resolve_candidates(
+            api_key, model, opener=opener, cache_path=cache_path)[:3]
     errors: list[str] = []
     for candidate in candidates:
         try:
-            text = _rewrite_once(prompt, api_key, candidate,
-                                 timeout, opener=opener)
+            if shared:
+                text, used_model = _rewrite_once_via_proxy(
+                    prompt, proxy_url, proxy_token, candidate,
+                    timeout, opener=opener, client_id=client_id)
+                candidate = used_model or candidate
+            else:
+                text = _rewrite_once(prompt, api_key, candidate,
+                                     timeout, opener=opener)
         except Exception as exc:
             errors.append(f"{candidate}: {_google_error_detail(exc)}")
             continue

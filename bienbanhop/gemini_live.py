@@ -300,6 +300,17 @@ def _friendly_error(exc: Exception) -> str:
         return ("Gemini báo hết hạn mức miễn phí của phút này/ngày "
                 "này (429). App chuyển về đường chép dự phòng; thử "
                 "lại sau ít phút hoặc đổi nguồn API trong Cài đặt.")
+    if "409" in text or "shared_busy" in lowered:
+        return ("Gemini dùng chung của Phòng đang bận (đã đủ số máy "
+                "dùng cùng lúc). App chuyển về đường chép dự phòng; "
+                "có khóa Gemini riêng thì nhập vào Cài đặt để dùng "
+                "khóa riêng, không phải chờ.")
+    if "503" in text or "gemini_not_configured" in lowered \
+            or "chưa có secret" in lowered:
+        return ("Máy chủ dùng chung chưa được gắn khóa Gemini "
+                "(secret GEMINI_API_KEY). Người quản trị cần thêm "
+                "khóa vào Cloudflare rồi Deploy; trong lúc chờ, app "
+                "chuyển về đường chép dự phòng.")
     if "1008" in text or "policy" in lowered:
         return ("Gemini đóng phiên streaming (1008: phiên im lặng "
                 "quá lâu hoặc vi phạm chính sách). App chuyển về "
@@ -307,19 +318,46 @@ def _friendly_error(exc: Exception) -> str:
     return f"Không kết nối được Gemini Transcribe Live: {text}"
 
 
-def _connect_ws(api_key: str, timeout: float = CONNECT_TIMEOUT_SEC):
-    """Mở WebSocket (thư viện websocket-client, nạp lười)."""
+def _proxy_ws_url(proxy_url: str) -> str:
+    base = (proxy_url or "").strip().rstrip("/")
+    if base.startswith("https://"):
+        base = "wss://" + base[len("https://"):]
+    elif base.startswith("http://"):
+        base = "ws://" + base[len("http://"):]
+    return base + "/gemini/live"
+
+
+def _connect_ws(api_key: str, timeout: float = CONNECT_TIMEOUT_SEC,
+                proxy_url: str = "", proxy_token: str = "",
+                client_id: str = ""):
+    """Mở WebSocket (thư viện websocket-client, nạp lười).
+
+    Có khóa riêng: gọi thẳng Google. Chưa có khóa riêng: nối tới
+    /gemini/live trên máy chủ trung gian kèm mã truy cập chung;
+    Worker mở phiên tới Google bằng khóa bí mật phía máy chủ nên
+    khóa Gemini thật không bao giờ xuống app.
+    """
     try:
         import websocket
     except ImportError as exc:
         raise GeminiLiveError(
             "Bản app này thiếu thư viện WebSocket cho Gemini Live. "
             "Hãy cập nhật app lên bản mới nhất.") from exc
-    url = f"{WS_ENDPOINT}?key={api_key.strip()}"
+    headers = ["User-Agent: TroLyBienBanHop/1.0 (Windows)"]
+    if (api_key or "").strip():
+        url = f"{WS_ENDPOINT}?key={api_key.strip()}"
+    elif (proxy_token or "").strip():
+        url = _proxy_ws_url(proxy_url)
+        headers.append(f"Authorization: Bearer {proxy_token.strip()}")
+        if client_id:
+            headers.append(f"X-Client-Id: {client_id}")
+    else:
+        raise GeminiLiveError(
+            "Chưa có khóa API Gemini riêng và chưa có máy chủ dùng "
+            "chung cho streaming.")
     try:
         return websocket.create_connection(
-            url, timeout=timeout,
-            header=["User-Agent: TroLyBienBanHop/1.0 (Windows)"])
+            url, timeout=timeout, header=headers)
     except Exception as exc:
         raise GeminiLiveError(_friendly_error(exc)) from exc
 
@@ -354,17 +392,26 @@ def _handshake(ws, model: str, resumption_handle: str = "",
 
 def check_gemini_live(api_key: str,
                       timeout: float = CONNECT_TIMEOUT_SEC,
-                      connect_fn=None) -> str:
+                      connect_fn=None, proxy_url: str = "",
+                      proxy_token: str = "",
+                      client_id: str = "") -> str:
     """Kiểm tra kết nối: bắt tay một phiên ngắn, không gửi âm thanh.
 
     Trả về tên mô hình dùng được; lỗi ném GeminiLiveError tiếng Việt.
     """
-    if not (api_key or "").strip():
+    if not (api_key or "").strip() and not (proxy_token or "").strip():
         raise GeminiLiveError(
-            "Chưa có khóa API Gemini. Tạo khóa miễn phí tại "
-            "aistudio.google.com/apikey rồi dán vào ô khóa Gemini "
-            "trong Cài đặt.")
-    connect = connect_fn or _connect_ws
+            "Chưa có khóa API Gemini riêng và chưa có máy chủ dùng "
+            "chung. Tạo khóa miễn phí tại aistudio.google.com/apikey "
+            "rồi dán vào ô khóa Gemini trong Cài đặt, hoặc kiểm tra "
+            "địa chỉ/mã máy chủ chung.")
+    if connect_fn is not None:
+        connect = connect_fn
+    else:
+        def connect(key, timeout=timeout):
+            return _connect_ws(key, timeout, proxy_url=proxy_url,
+                               proxy_token=proxy_token,
+                               client_id=client_id)
     last_error: Exception | None = None
     for model in LIVE_MODELS:
         ws = None
@@ -376,7 +423,8 @@ def check_gemini_live(api_key: str,
             last_error = exc
             # Khóa sai/hết hạn mức thì đổi mô hình cũng vậy: dừng ngay.
             if any(word in str(exc) for word in
-                   ("từ chối khóa", "hết hạn mức")):
+                   ("từ chối khóa", "hết hạn mức", "đang bận",
+                    "chưa được gắn khóa")):
                 raise
         finally:
             if ws is not None:
@@ -403,15 +451,31 @@ class GeminiLiveStreamer:
     def __init__(self, api_key: str, *, on_partial, on_final,
                  on_status, on_fallback, clock, connect_fn=None,
                  rotate_sec: float = SESSION_ROTATE_SEC,
-                 on_fallback_audio=None, log_path: str | None = None
+                 on_fallback_audio=None, log_path: str | None = None,
+                 proxy_url: str = "", proxy_token: str = "",
+                 client_id: str = ""
                  ) -> None:
         self.api_key = (api_key or "").strip()
+        self.proxy_url = (proxy_url or "").strip()
+        self.proxy_token = (proxy_token or "").strip()
+        self.client_id = client_id or ""
+        # own = khóa riêng gọi thẳng Google; shared = Gemini dùng
+        # chung của Phòng qua máy chủ trung gian.
+        self.mode = "own" if self.api_key else "shared"
         self.on_partial = on_partial
         self.on_final = on_final
         self.on_status = on_status
         self.on_fallback = on_fallback
         self.clock = clock
-        self._connect_fn = connect_fn or _connect_ws
+        if connect_fn is not None:
+            self._connect_fn = connect_fn
+        else:
+            def _default_connect(key, timeout=CONNECT_TIMEOUT_SEC):
+                return _connect_ws(
+                    key, timeout, proxy_url=self.proxy_url,
+                    proxy_token=self.proxy_token,
+                    client_id=self.client_id)
+            self._connect_fn = _default_connect
         self.rotate_sec = rotate_sec
         self.model = ""
         self.healthy = False
@@ -585,7 +649,8 @@ class GeminiLiveStreamer:
                     except Exception:
                         pass
                 if any(word in str(exc) for word in
-                       ("từ chối khóa", "hết hạn mức")):
+                       ("từ chối khóa", "hết hạn mức", "đang bận",
+                        "chưa được gắn khóa")):
                     raise
         raise last_error or GeminiLiveError(
             "Không kết nối được Gemini Transcribe Live.")
@@ -599,7 +664,8 @@ class GeminiLiveStreamer:
                 failures += 1
                 if failures >= 3 or any(
                         word in str(exc) for word in
-                        ("từ chối khóa", "hết hạn mức")):
+                        ("từ chối khóa", "hết hạn mức", "đang bận",
+                         "chưa được gắn khóa")):
                     self.healthy = False
                     self.on_fallback(str(exc))
                     return
@@ -611,9 +677,12 @@ class GeminiLiveStreamer:
             failures = 0
             self._ws = ws
             self.healthy = True
+            mode_label = ("khóa riêng" if self.mode == "own"
+                          else "dùng chung của Phòng")
             self.on_status(
-                f"🌐 Đang chép lời streaming thật bằng Gemini Live "
-                f"({self.model}) - chữ hiện ngay khi đang nói.")
+                f"🌐 Đang chép lời streaming thật bằng Gemini "
+                f"({mode_label}, {self.model}) - chữ hiện ngay khi "
+                "đang nói.")
             self._receiver = threading.Thread(
                 target=self._receive_loop, args=(ws,), daemon=True,
                 name="gemini-live-recv")

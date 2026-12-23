@@ -161,6 +161,30 @@ ONLINE_SOURCE_LABELS = {
 }
 
 
+def gemini_mode(settings) -> str:
+    """Gemini dùng khóa riêng, dùng chung qua máy chủ, hay chưa có.
+
+    Khóa riêng người dùng tự nhập luôn thắng. Chưa nhập khóa riêng
+    mà app đã có địa chỉ + mã máy chủ chung thì dùng Gemini dùng
+    chung của Phòng: khóa Gemini thật nằm bí mật trên Cloudflare
+    Worker (secret GEMINI_API_KEY), không nằm trong app.
+    """
+    if (getattr(settings, "gemini_api_key", "") or "").strip():
+        return "own"
+    if (getattr(settings, "proxy_token", "") or "").strip():
+        return "shared"
+    return ""
+
+
+def gemini_label(settings) -> str:
+    mode = gemini_mode(settings)
+    if mode == "own":
+        return "Gemini (khóa riêng)"
+    if mode == "shared":
+        return "Gemini (dùng chung)"
+    return ONLINE_SOURCE_LABELS["gemini_live"]
+
+
 def online_source_of(settings) -> str:
     """Nguồn API online đang chọn: "cloudflare" hoặc "groq".
 
@@ -195,10 +219,17 @@ def resolve_endpoint(settings) -> tuple[str, str, bool]:
     không xóa thông tin của nguồn còn lại.
     """
     if online_source_of(settings) == "gemini_live":
-        # Chép lời đi đường WebSocket riêng (gemini_live.py); hàm này
-        # chỉ trả khóa Gemini để kiểm tra sẵn sàng/huy hiệu. Đường dự
-        # phòng từng câu và viết lại biên bản xử lý riêng ở giao diện.
-        return (getattr(settings, "gemini_api_key", "") or "").strip(), "", False
+        # Chép lời đi đường WebSocket riêng (gemini_live.py). Có khóa
+        # riêng thì gọi thẳng Google; chưa có thì qua máy chủ chung
+        # (khóa Gemini nằm trên Worker). Hàm này trả khóa/mã + địa
+        # chỉ máy chủ (nếu dùng chung) để kiểm tra sẵn sàng/huy hiệu.
+        own = (getattr(settings, "gemini_api_key", "") or "").strip()
+        if own:
+            return own, "", False
+        proxy_url = (getattr(settings, "proxy_url", "") or "").strip() \
+            or DEFAULT_PROXY_URL
+        token = (getattr(settings, "proxy_token", "") or "").strip()
+        return token, proxy_url.rstrip("/"), bool(token)
     if online_source_of(settings) == "groq":
         personal = (getattr(settings, "groq_api_key", "") or "").strip()
         return personal, GROQ_BASE, False
@@ -218,11 +249,23 @@ def priority_chain(settings) -> list[dict]:
     """
     chain = []
     gemini_key = (getattr(settings, "gemini_api_key", "") or "").strip()
-    if gemini_key:
-        chain.append({"source": "gemini_live",
-                      "label": ONLINE_SOURCE_LABELS["gemini_live"],
-                      "api_key": gemini_key, "base_url": "",
-                      "using_proxy": False})
+    proxy_token_early = (
+        getattr(settings, "proxy_token", "") or "").strip()
+    proxy_url_early = (getattr(settings, "proxy_url", "") or "").strip() \
+        or DEFAULT_PROXY_URL
+    if gemini_key or proxy_token_early:
+        # Ưu tiên 1 luôn là Gemini: khóa riêng nếu đã nhập, không thì
+        # Gemini dùng chung của Phòng qua máy chủ trung gian.
+        chain.append({
+            "source": "gemini_live",
+            "label": gemini_label(settings),
+            "api_key": gemini_key,
+            "base_url": "" if gemini_key else proxy_url_early.rstrip("/"),
+            "using_proxy": not bool(gemini_key),
+            "gemini_mode": "own" if gemini_key else "shared",
+            "proxy_url": proxy_url_early.rstrip("/"),
+            "proxy_token": proxy_token_early,
+        })
     groq_key = (getattr(settings, "groq_api_key", "") or "").strip()
     if groq_key:
         chain.append({"source": "groq",
@@ -408,7 +451,7 @@ def badge_model_label(settings, actual_source: str = "") -> str:
     source = actual_source if actual_source in ONLINE_SOURCES else (
         first_priority_source(settings) or online_source_of(settings))
     if source == "gemini_live":
-        return "Gemini Transcribe Live streaming"
+        return f"{gemini_label(settings)} streaming"
     if source == "groq":
         model = (getattr(settings, "groq_stt_model", "") or "").strip() \
             or DEFAULT_GROQ_STT_MODEL
@@ -479,7 +522,7 @@ def badge_text(settings, state: str = "idle",
         }.get(status, status)
         model = badge_model_label(settings, source).replace(
             "Cloudflare Workers AI (Whisper+Qwen)", "Cloudflare AI"
-        ).replace("Gemini Transcribe Live streaming", "Gemini Live")
+        ).replace(" streaming", "")
         usage_text = badge_usage_text(settings, usage, source).replace(
             "hôm nay chép ", "chép ").replace(
             "hôm nay đã streaming ", "streaming ")

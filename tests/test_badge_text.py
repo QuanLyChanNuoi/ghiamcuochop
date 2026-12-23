@@ -14,8 +14,7 @@ def settings(source, **kw):
                 proxy_token="token", gemini_api_key="gem-test",
                 groq_stt_model="whisper-large-v3-turbo",
                 use_personal_api=False)
-    if source != "gemini_live":
-        base["gemini_api_key"] = ""
+    base["gemini_api_key"] = "k" if source == "gemini_live" else ""
     if source == "cloudflare":
         base["groq_api_key"] = ""
     base.update(kw)
@@ -24,21 +23,23 @@ def settings(source, **kw):
 
 class BadgeTextTest(unittest.TestCase):
     def test_cloudflare_ok_shows_model_and_usage(self):
-        text = online_ai.badge_text(settings("cloudflare"), "ok", USAGE)
+        text = online_ai.badge_text(settings("cloudflare"), "ok", USAGE,
+                                    actual_source="cloudflare")
         self.assertIn("ONLINE THÀNH CÔNG", text)
         self.assertIn("Cloudflare Workers AI (Whisper+Qwen)", text)
         self.assertIn("hôm nay chép 13/600, viết lại 2/300 lượt", text)
         self.assertIn("lỗi tự về offline", text)
 
     def test_groq_ok_shows_model_and_usage(self):
-        text = online_ai.badge_text(settings("groq"), "ok", USAGE)
+        text = online_ai.badge_text(settings("groq"), "ok", USAGE,
+                                    actual_source="groq")
         self.assertIn("Groq whisper-large-v3-turbo", text)
         self.assertIn("chép 13/600", text)
         self.assertIn("viết lại 2/300 lượt", text)
 
     def test_gemini_live_shows_streaming_minutes_decimal_comma(self):
         text = online_ai.badge_text(settings("gemini_live"), "ok", USAGE)
-        self.assertIn("Gemini Transcribe Live streaming", text)
+        self.assertIn("Gemini (khóa riêng) streaming", text)
         self.assertIn("đã streaming 12,5 phút", text)
         self.assertIn("lỗi tự về đường dự phòng", text)
 
@@ -57,7 +58,8 @@ class BadgeTextTest(unittest.TestCase):
                         text)
 
     def test_error_state_keeps_model_and_usage(self):
-        text = online_ai.badge_text(settings("groq"), "error", USAGE)
+        text = online_ai.badge_text(settings("groq"), "error", USAGE,
+                                    actual_source="groq")
         self.assertIn("ONLINE LỖI", text)
         self.assertIn("Groq whisper-large-v3-turbo", text)
         self.assertIn("chép 13/600", text)
@@ -65,23 +67,26 @@ class BadgeTextTest(unittest.TestCase):
 
     def test_offline_states_still_show_source_and_usage(self):
         off = online_ai.badge_text(
-            settings("groq", online_enabled=False), "idle", USAGE)
+            settings("groq", online_enabled=False), "idle", USAGE,
+            actual_source="groq")
         self.assertIn("OFFLINE", off)
         self.assertIn("Groq whisper-large-v3-turbo", off)
         self.assertIn("chép 13/600", off)
         self.assertIn("chưa bật AI online", off)
         nokey = online_ai.badge_text(
             settings("gemini_live", gemini_api_key=""), "idle", USAGE)
-        # Không khóa Gemini: huy hiệu hiện nguồn dự phòng thật kế
-        # tiếp trong chuỗi ưu tiên (Groq).
-        self.assertIn("Groq whisper-large-v3-turbo", nokey)
-        self.assertIn("chép 13/600", nokey)
+        # Không khóa Gemini riêng: huy hiệu hiện Gemini dùng chung
+        # của Phòng (ưu tiên 1 qua máy chủ trung gian).
+        self.assertIn("Gemini (dùng chung)", nokey)
+        self.assertIn("streaming", nokey)
 
     def test_idle_ready_and_usage_updates(self):
-        text = online_ai.badge_text(settings("cloudflare"), "idle", USAGE)
+        text = online_ai.badge_text(settings("cloudflare"), "idle", USAGE,
+                                    actual_source="cloudflare")
         self.assertIn("ONLINE MIỄN PHÍ", text)
         later = dict(USAGE, stt_requests=14, chat_requests=3)
-        text2 = online_ai.badge_text(settings("cloudflare"), "ok", later)
+        text2 = online_ai.badge_text(settings("cloudflare"), "ok", later,
+                                     actual_source="cloudflare")
         self.assertIn("chép 14/600, viết lại 3/300 lượt", text2)
 
     def test_badge_not_too_long(self):

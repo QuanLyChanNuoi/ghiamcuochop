@@ -142,7 +142,9 @@ class Settings:
         from .display import clamp_user_ui_scale
         self.ui_scale = clamp_user_ui_scale(self.ui_scale)
         self.gemini_api_key = (self.gemini_api_key or "").strip()
-        self.ai_enabled = bool(self.gemini_api_key)
+        # Gemini sẵn sàng khi có khóa riêng HOẶC máy chủ dùng chung
+        # (khóa Gemini của Phòng nằm trên Cloudflare Worker).
+        self.ai_enabled = bool(self.gemini_api_key or self.proxy_token)
         if not (self.gemini_model or "").strip():
             self.gemini_model = "auto"
         if self.online_source not in ("cloudflare", "groq", "gemini_live"):
@@ -152,6 +154,7 @@ class Settings:
             self.proxy_url = DEFAULT_PROXY_URL
         if not self.proxy_token:
             self.proxy_token = bundled_proxy_token()
+        self.ai_enabled = bool(self.gemini_api_key or self.proxy_token)
 
     @property
     def beam_size(self) -> int:

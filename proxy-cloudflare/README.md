@@ -1,49 +1,57 @@
-# Máy chủ trung gian miễn phí (Cloudflare Workers)
+# Máy chủ trung gian miễn phí (Cloudflare Worker)
 
-Cho nhiều người dùng chung AI online miễn phí mà **không lộ khóa Groq**:
-khóa nằm bí mật trên máy chủ, app chỉ biết địa chỉ máy chủ + mã truy cập
-chung. Đổi khóa Groq chỉ sửa một chỗ trên máy chủ, mọi người được cập
-nhật ngay.
+Khóa thật chỉ nằm bí mật trên máy chủ, người dùng app không thấy khóa:
 
-## Đưa lên mạng (miễn phí, khoảng 10 phút, làm một lần)
+- **Gemini dùng chung của Phòng** (secret `GEMINI_API_KEY`): ưu tiên 1.
+  App chưa nhập khóa Gemini riêng thì tự dùng Gemini của Phòng qua
+  máy chủ này cho cả streaming chép lời (`/gemini/live`), viết lại
+  biên bản (`/gemini/rewrite`) và danh sách mô hình
+  (`/gemini/models`). Ai có khóa Gemini riêng, nhập vào Cài đặt của
+  app là khóa riêng được ưu tiên và gọi thẳng Google.
+- **Cloudflare Workers AI** (binding `AI`): ưu tiên 3, chép lời +
+  viết lại dự phòng qua `/v1/audio/transcriptions` và
+  `/v1/chat/completions`.
 
-1. Tạo tài khoản miễn phí tại dash.cloudflare.com (không cần thẻ).
-2. Vào **Workers & Pages → Create → Worker**, đặt tên
-   `tro-ly-bien-ban-hop`, bấm Deploy để tạo khung.
-3. Bấm **Edit code**, xóa code mẫu, dán toàn bộ nội dung `worker.js`
-   trong thư mục này, bấm **Deploy**.
-4. Vào **Settings → Variables and Secrets**, thêm 2 secret:
-   - `GROQ_API_KEY`: khóa Groq miễn phí của bạn (tạo tại
-     console.groq.com/keys).
-   - `APP_TOKEN`: mã truy cập chung tự đặt, dài và khó đoán
-     (ví dụ 24 ký tự ngẫu nhiên). Đây là mã phát cho người dùng app.
-5. Sao chép địa chỉ máy chủ dạng
-   `https://tro-ly-bien-ban-hop.<tên-của-bạn>.workers.dev`.
+Thứ tự ưu tiên trong app: **Gemini -> Groq -> Cloudflare -> offline**.
+Mọi đường dẫn (trừ `/health`) đều phải có mã truy cập chung
+`APP_TOKEN` mà bản cài chính thức đã điền sẵn. Nhóm 3-5 máy dùng
+chung được; quá 5 máy khác nhau trong 120 giây, máy mới nhận
+`shared_busy` và app tự chuyển nguồn dự phòng.
 
-## Phát cho người dùng
+## Cập nhật Worker + thêm khóa Gemini (làm một lần)
 
-Bản cài chính thức đã **điền sẵn địa chỉ máy chủ + mã truy cập chung**
-(mã lấy từ secret `SHARED_APP_TOKEN` của repo GitHub lúc đóng gói,
-không nằm trong mã nguồn công khai): cài xong dùng ngay, không phải
-nhập gì. Nhóm 3-5 người dùng chung được, nhưng **một thời điểm chỉ một
-máy** dùng API chung (máy chủ nhận biết qua mã định danh từng máy app
-gửi kèm, cửa sổ 120 giây). Người thứ hai dùng cùng lúc nhận thông báo
-"API dùng chung đang có người sử dụng" kèm khung đăng ký khóa Groq cá
-nhân miễn phí; lưu khóa riêng xong app của người đó dùng khóa cá nhân,
-không dùng chung nữa. Người dùng không thấy khóa Groq của bạn.
+1. Vào dash.cloudflare.com -> **Workers & Pages** -> Worker
+   `tro-ly-bien-ban-hop` -> **Edit code**.
+2. Xóa toàn bộ code cũ, dán toàn bộ nội dung `worker.js` trong thư
+   mục này, bấm **Deploy** (không bấm Save version).
+3. Vào **Settings -> Variables and Secrets -> Add**:
+   - Tên: `GEMINI_API_KEY`
+   - Giá trị: khóa Gemini của Phòng (tạo tại
+     aistudio.google.com/apikey). Chỉ dán tại đây, **không gửi khóa
+     qua chat, không ghi vào code/GitHub**.
+   - Chọn loại **Secret** (mã hóa), bấm **Deploy** để áp dụng.
+     Khi sửa secret nhớ bấm **Deploy/Promote**, không bấm
+     Save version.
+4. Giữ nguyên secret `APP_TOKEN` cũ và binding `AI` cũ
+   (Settings -> Bindings). Không cần sửa địa chỉ/mã trong app.
+5. Mở app -> Cài đặt mục 1 -> **Kiểm tra kết nối online**: phải báo
+   "Kết nối Gemini (dùng chung) thành công". Ghi thử: huy hiệu hiện
+   "Gemini (dùng chung) streaming", chữ hiện dần khi đang nói.
+
+Nếu báo máy chủ chưa có secret `GEMINI_API_KEY`, kiểm tra lại bước 3
+(đúng tên secret, đã bấm Deploy). Hết hạn mức Gemini dùng chung, app
+tự chuyển Groq -> Cloudflare -> offline, không phát sinh phí.
 
 ## Đổi khóa / đổi mã
 
-- Đổi khóa Groq: sửa secret `GROQ_API_KEY` trên Cloudflare, xong.
-  Mọi máy dùng tiếp bình thường, không cần làm gì thêm.
-- Đổi mã truy cập chung (khi mã bị phát tán ngoài ý muốn): sửa secret
-  `APP_TOKEN` trên Cloudflare và secret `SHARED_APP_TOKEN` trên GitHub
-  rồi đóng gói/phát hành bản app mới; người dùng cập nhật là có mã mới.
+- Đổi khóa Gemini: sửa secret `GEMINI_API_KEY` trên Cloudflare rồi
+  Deploy; mọi máy dùng tiếp bình thường.
+- Đổi mã truy cập chung: sửa secret `APP_TOKEN` trên Cloudflare và
+  secret `SHARED_APP_TOKEN` trên GitHub rồi phát hành bản app mới.
 
 ## Giới hạn miễn phí
 
-Cloudflare Workers Free cho 100.000 yêu cầu/ngày, thừa cho nhu cầu họp.
-Giới hạn thật nằm ở gói Groq Free dùng chung cho **tất cả** người dùng
-cộng lại; hết hạn mức app tự chuyển chép lời offline và giữ biên bản
-trực tiếp theo luật. Việc nhận biết "đang có người dùng" lưu trong bộ
-nhớ từng isolate của Cloudflare nên là xấp xỉ, đủ cho nhóm nhỏ.
+Cloudflare Workers Free cho 100.000 yêu cầu/ngày. Giới hạn thật nằm
+ở hạn mức Gemini/Workers AI miễn phí dùng chung cho tất cả người
+dùng cộng lại. Việc nhận biết số máy đang dùng lưu trong bộ nhớ
+từng isolate của Cloudflare nên là xấp xỉ, đủ cho nhóm nhỏ.
