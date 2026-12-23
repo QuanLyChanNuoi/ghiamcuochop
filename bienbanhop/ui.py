@@ -49,6 +49,7 @@ from .display import (
     scaled_dialog_size,
     tk_font_size,
 )
+from .library_selection import delete_plan, prune_selection, toggle_selection
 from .minutes import TEMPLATES, build_live_minutes, extractive_summary, render_minutes_text
 from .models import Meeting, Segment, format_clock
 from .settings import (
@@ -281,6 +282,14 @@ class MeetingApp:
         self._gemini_key_dialog = None
         self.groq_status_label = None
         self._search_after = None
+        # Chọn nhiều cuộc họp trong thư viện để xóa cùng lúc: tập id
+        # đã tích + danh sách id đang hiện (để lọc lựa chọn cũ khi
+        # tìm kiếm/xóa). Nút thanh công cụ gắn sau khi dựng cột trái.
+        self._library_selected: set[str] = set()
+        self._library_visible_ids: list[str] = []
+        self._library_select_all_button = None
+        self._library_clear_button = None
+        self._library_delete_button = None
         self._segment_rows: dict[str, ctk.CTkFrame] = {}
         self._row_text_labels: dict[str, ctk.CTkLabel] = {}
         self._speaker_buttons: dict[str, ctk.CTkButton] = {}
@@ -579,7 +588,8 @@ class MeetingApp:
         # chiều cao còn lại cho thông tin biên bản; trước đây thư
         # viện ăn 1/3 cột trái dù chỉ có vài cuộc họp.
         left.grid_rowconfigure(3, weight=0)
-        left.grid_rowconfigure(4, weight=1)
+        left.grid_rowconfigure(4, weight=0)
+        left.grid_rowconfigure(5, weight=1)
         left.grid_columnconfigure(0, weight=1)
 
         actions = ctk.CTkFrame(left, fg_color="transparent")
@@ -604,15 +614,43 @@ class MeetingApp:
         ctk.CTkLabel(left, text="THƯ VIỆN CUỘC HỌP", font=_font(11, bold=True),
                      text_color=MUTED).grid(
             row=2, column=0, sticky="w", padx=14)
+        # Thanh công cụ chọn/xóa nhiều cuộc họp cùng lúc: tích ô
+        # vuông ở từng hàng rồi bấm "Xóa đã chọn (N)".
+        library_tools = ctk.CTkFrame(left, fg_color="transparent")
+        library_tools.grid(row=3, column=0, sticky="ew", padx=10,
+                           pady=(4, 0))
+        library_tools.grid_columnconfigure(0, weight=4)
+        library_tools.grid_columnconfigure(1, weight=3)
+        library_tools.grid_columnconfigure(2, weight=5)
+        tool_font = _font(10 if self.compact else 11)
+        tool_height = 28 if self.compact else 30
+        self._library_select_all_button = ctk.CTkButton(
+            library_tools, text="Chọn tất cả", font=tool_font,
+            height=tool_height, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self._library_select_all)
+        self._library_select_all_button.grid(
+            row=0, column=0, sticky="ew", padx=(0, 4))
+        self._library_clear_button = ctk.CTkButton(
+            library_tools, text="Bỏ chọn", font=tool_font,
+            height=tool_height, fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+            text_color=TEXT, command=self._library_clear_selection)
+        self._library_clear_button.grid(
+            row=0, column=1, sticky="ew", padx=(0, 4))
+        self._library_delete_button = ctk.CTkButton(
+            library_tools, text="Xóa đã chọn (0)", font=tool_font,
+            height=tool_height, fg_color=RECORD_RED,
+            hover_color=RECORD_HOVER, text_color="white",
+            command=self.delete_selected_meetings)
+        self._library_delete_button.grid(row=0, column=2, sticky="ew")
         self.library_frame = ctk.CTkScrollableFrame(
             left, fg_color="transparent",
             height=76 if self.compact else 132)
-        self.library_frame.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        self.library_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.library_frame.grid_columnconfigure(0, weight=1)
         self._stabilize_scrollbar(self.library_frame)
 
         info = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        info.grid(row=4, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        info.grid(row=5, column=0, sticky="nsew", padx=6, pady=(0, 8))
         info.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(info, text="THÔNG TIN BIÊN BẢN", font=_font(11, bold=True),
                      text_color=MUTED).grid(
@@ -1224,11 +1262,49 @@ class MeetingApp:
                 f"hoặc đóng app): {names}.\n\nBản ghi âm và nội dung đã chuyển "
                 "vẫn còn nguyên trong thư viện.")
 
+    def _update_library_toolbar(self) -> None:
+        """Cập nhật số đã chọn + khóa/mở các nút chọn/xóa hàng loạt."""
+        count = len(self._library_selected)
+        if self._library_delete_button is not None:
+            self._library_delete_button.configure(
+                text=f"Xóa đã chọn ({count})",
+                state="normal" if count else "disabled")
+        if self._library_clear_button is not None:
+            self._library_clear_button.configure(
+                state="normal" if count else "disabled")
+        if self._library_select_all_button is not None:
+            all_selected = bool(self._library_visible_ids) and (
+                count >= len(self._library_visible_ids))
+            self._library_select_all_button.configure(
+                state="disabled" if all_selected
+                or not self._library_visible_ids else "normal")
+
+    def _on_library_checkbox(self, meeting_id: str, variable) -> None:
+        # Chỉ cập nhật lựa chọn + thanh công cụ, không dựng lại cả
+        # thư viện để tránh giật/nhảy vị trí cuộn khi tích chọn.
+        self._library_selected = toggle_selection(
+            self._library_selected, meeting_id, bool(variable.get()))
+        self._update_library_toolbar()
+
+    def _library_select_all(self) -> None:
+        self._library_selected = set(self._library_visible_ids)
+        self.refresh_library()
+
+    def _library_clear_selection(self) -> None:
+        self._library_selected = set()
+        self.refresh_library()
+
     def refresh_library(self) -> None:
         for child in self.library_frame.winfo_children():
             child.destroy()
         query = self.search_entry.get().strip()
-        meetings = self.store.list_meetings(query)
+        meetings = self.store.list_meetings(query)[:30]
+        # Lựa chọn chỉ giữ các cuộc họp còn đang hiện: tìm kiếm lọc
+        # bớt hay cuộc họp vừa bị xóa thì tự rơi khỏi danh sách chọn.
+        self._library_visible_ids = [item["id"] for item in meetings]
+        self._library_selected = prune_selection(
+            self._library_selected, self._library_visible_ids)
+        self._update_library_toolbar()
         if not meetings:
             ctk.CTkLabel(
                 self.library_frame, text="Chưa có cuộc họp nào.",
@@ -1239,14 +1315,32 @@ class MeetingApp:
             "draft": "Bản nháp", "recording": "Đang ghi",
             "interrupted": "Ghi dở - đã khôi phục", "done": "Hoàn tất",
         }
-        for row, item in enumerate(meetings[:30]):  # thư viện dài không dựng hàng trăm nút CTk
+        for row, item in enumerate(meetings):  # thư viện dài không dựng hàng trăm nút CTk
             frame = ctk.CTkFrame(self.library_frame, fg_color="transparent")
             frame.grid(row=row, column=0, sticky="ew", pady=2)
-            frame.grid_columnconfigure(0, weight=1)
+            frame.grid_columnconfigure(2, weight=1)
             when = datetime.fromtimestamp(item["created_at"]).strftime(
                 "%d/%m/%Y %H:%M")
             duration = format_clock(item["duration_sec"]) if item["duration_sec"] else "--:--"
             active = item["id"] == self.meeting.id
+            # Số thứ tự theo đúng vị trí đang hiện trong thư viện.
+            ctk.CTkLabel(
+                frame, text=f"{row + 1}.", width=28,
+                font=_font(11, bold=True),
+                text_color=ACCENT if active else MUTED,
+            ).grid(row=0, column=0, padx=(0, 2))
+            # Ô tích chọn để xóa nhiều cuộc họp cùng lúc; tích ô
+            # không mở cuộc họp, nhấn vào tên mới mở như trước.
+            checked = tk.BooleanVar(
+                value=item["id"] in self._library_selected)
+            ctk.CTkCheckBox(
+                frame, text="", width=24, checkbox_width=18,
+                checkbox_height=18, variable=checked,
+                fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                border_color=BORDER,
+                command=lambda mid=item["id"], var=checked:
+                    self._on_library_checkbox(mid, var),
+            ).grid(row=0, column=1, padx=(0, 4))
             button = ctk.CTkButton(
                 frame,
                 text=f"{'▶ ' if active else ''}{item['title']}\n"
@@ -1256,14 +1350,14 @@ class MeetingApp:
                 text_color="white" if active else TEXT,
                 command=lambda mid=item["id"]: self.open_meeting(mid),
             )
-            button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            button.grid(row=0, column=2, sticky="ew", padx=(0, 4))
             ctk.CTkButton(
                 frame, text="✕", width=30, height=54,
                 fg_color="transparent", text_color=RECORD_RED,
                 hover_color=BTN_HOVER,
                 command=lambda mid=item["id"], title=item["title"]:
                     self.delete_meeting(mid, title),
-            ).grid(row=0, column=1)
+            ).grid(row=0, column=3)
 
     def _on_search_typed(self, _event=None) -> None:
         if self._search_after:
@@ -1302,6 +1396,7 @@ class MeetingApp:
             "Xóa file ghi âm",
             "Xóa luôn file ghi âm của cuộc họp này khỏi máy?")
         self.store.delete_meeting(meeting_id, delete_audio=delete_audio)
+        self._library_selected.discard(meeting_id)
         if meeting_id == self.meeting.id:
             self.meeting = Meeting(
                 template=self.settings.template,
@@ -1312,6 +1407,60 @@ class MeetingApp:
             self._show_meeting()
         self.refresh_library()
         self.set_status(f"Đã xóa cuộc họp: {title}")
+
+    def delete_selected_meetings(self) -> None:
+        """Xóa một lần tất cả cuộc họp đã tích chọn trong thư viện."""
+        ids, current_deleted, next_id = delete_plan(
+            self._library_selected, self._library_visible_ids,
+            self.meeting.id)
+        if not ids:
+            return
+        if self.recorder.recording and self.meeting.id in ids:
+            messagebox.showwarning(
+                "Đang ghi âm",
+                "Danh sách đã chọn có cuộc họp đang ghi âm.\n"
+                "Hãy dừng ghi âm hoặc bỏ chọn cuộc họp đó rồi xóa lại.")
+            return
+        titles = {item["id"]: item["title"]
+                  for item in self.store.list_meetings()}
+        lines = [f"• {titles.get(mid, 'Cuộc họp')}" for mid in ids[:10]]
+        if len(ids) > 10:
+            lines.append(f"• … và {len(ids) - 10} cuộc họp khác")
+        if not messagebox.askyesno(
+                "Xóa các cuộc họp đã chọn",
+                f"Xóa {len(ids)} cuộc họp đã chọn khỏi thư viện?\n\n"
+                + "\n".join(lines)
+                + "\n\nBiên bản và bản chép lời sẽ bị xóa vĩnh viễn."):
+            return
+        delete_audio = messagebox.askyesno(
+            "Xóa file ghi âm",
+            f"Xóa luôn file ghi âm của {len(ids)} cuộc họp này khỏi máy?")
+        for meeting_id in ids:
+            self.store.delete_meeting(
+                meeting_id, delete_audio=delete_audio)
+        self._library_selected = set()
+        if current_deleted:
+            # Cuộc họp đang mở vừa bị xóa: mở cuộc họp còn lại đầu
+            # tiên trong thư viện, không còn thì tạo cuộc họp mới
+            # trống để giao diện không trỏ vào dữ liệu đã xóa.
+            loaded = (self.store.load_meeting(next_id)
+                      if next_id else None)
+            if loaded is not None:
+                self.player.stop()
+                self.meeting = loaded
+                self.current_speaker = "Chưa xác định"
+                self.diarizer.reset()
+                self._manual_speaker_override = ""
+            else:
+                self.meeting = Meeting(
+                    template=self.settings.template,
+                    chair=self.settings.default_chair,
+                    secretary=self.settings.default_secretary,
+                )
+                self.store.save_meeting(self.meeting)
+            self._show_meeting()
+        self.refresh_library()
+        self.set_status(f"Đã xóa {len(ids)} cuộc họp đã chọn")
 
     def new_meeting(self, copy_from_current: bool = False) -> None:
         if self.recorder.recording:
