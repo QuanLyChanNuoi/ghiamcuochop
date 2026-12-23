@@ -24,18 +24,18 @@ class PriorityChainTest(unittest.TestCase):
                              ["gemini_live", "groq", "cloudflare"])
 
     def test_missing_keys_skip_to_next(self):
-        # Chưa có khóa Gemini riêng: ưu tiên 1 là Gemini dùng chung
-        # của Phòng qua máy chủ trung gian (proxy_token điền sẵn).
+        # Chưa có khóa Gemini riêng: bỏ qua Gemini (không có Gemini
+        # dùng chung), đi tiếp Groq -> Cloudflare.
         chain = online_ai.priority_chain(make(gemini_api_key=""))
         self.assertEqual([c["source"] for c in chain],
-                         ["gemini_live", "groq", "cloudflare"])
-        self.assertEqual(chain[0]["gemini_mode"], "shared")
-        self.assertTrue(chain[0]["using_proxy"])
+                         ["groq", "cloudflare"])
+        self.assertEqual(online_ai.gemini_mode(make(gemini_api_key="")), "")
         chain = online_ai.priority_chain(
-            make(gemini_api_key="", groq_api_key=""))
+            make(groq_api_key=""))
         self.assertEqual([c["source"] for c in chain],
                          ["gemini_live", "cloudflare"])
-        # Không khóa riêng, không máy chủ chung: mới nhảy nguồn sau.
+        self.assertEqual(chain[0]["gemini_mode"], "own")
+        self.assertFalse(chain[0]["using_proxy"])
         chain = online_ai.priority_chain(make(
             gemini_api_key="", proxy_token=""))
         self.assertEqual([c["source"] for c in chain], ["groq"])

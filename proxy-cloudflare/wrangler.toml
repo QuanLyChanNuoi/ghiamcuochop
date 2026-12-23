@@ -2,11 +2,11 @@ name = "tro-ly-bien-ban-hop"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
-# Hai secret đặt trên Cloudflare (KHÔNG ghi vào file này):
-#   GEMINI_API_KEY - khóa Gemini dùng chung của Phòng
-#   APP_TOKEN      - mã truy cập chung phát cho người dùng app
-# Đặt bằng: wrangler secret put GEMINI_API_KEY
-#           wrangler secret put APP_TOKEN
+# Chỉ một secret đặt trên Cloudflare (KHÔNG ghi vào file này):
+#   APP_TOKEN - mã truy cập chung phát cho người dùng app
+# Đặt bằng: wrangler secret put APP_TOKEN
+# Khóa Gemini là khóa riêng của từng người, lưu trên máy của họ,
+# không đặt trên Cloudflare.
 
 [ai]
 binding = "AI"

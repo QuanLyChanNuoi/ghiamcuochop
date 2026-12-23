@@ -95,10 +95,13 @@ class Settings:
     # Viết lại biên bản bằng AI online miễn phí (Groq). Máy cơ quan yếu
     # không chạy AI cục bộ nữa; Gemini là lựa chọn thay thế.
     ai_provider: str = "auto"  # auto | groq | gemini ("local" cũ -> auto)
-    # Cờ tương thích bản cũ, nay suy ra từ việc đã có khóa Gemini hay
-    # chưa: một khóa dùng chung cho cả Transcribe Live (streaming chép
-    # lời) và viết lại biên bản, không còn công tắc/ô khóa thứ hai.
+    # Cờ tương thích bản cũ, nay suy ra từ việc đã có khóa Gemini
+    # riêng của người dùng trên máy này hay chưa: một khóa riêng cho
+    # cả Transcribe Live (streaming) và viết lại biên bản.
     ai_enabled: bool = False
+    # Đã hiện hộp nhắc nhập khóa Gemini riêng lần đầu (hoặc bấm
+    # "Để sau"): không nhắc lại nữa, nhập sau trong Cài đặt mục 1.
+    gemini_prompt_dismissed: bool = False
     gemini_api_key: str = ""
     # Mô hình Gemini viết lại biên bản: "auto" (mặc định, khuyên dùng)
     # = tự chọn mô hình Flash miễn phí tốt nhất khóa dùng được, lỗi
@@ -142,9 +145,9 @@ class Settings:
         from .display import clamp_user_ui_scale
         self.ui_scale = clamp_user_ui_scale(self.ui_scale)
         self.gemini_api_key = (self.gemini_api_key or "").strip()
-        # Gemini sẵn sàng khi có khóa riêng HOẶC máy chủ dùng chung
-        # (khóa Gemini của Phòng nằm trên Cloudflare Worker).
-        self.ai_enabled = bool(self.gemini_api_key or self.proxy_token)
+        # Gemini chỉ sẵn sàng khi người dùng đã nhập khóa riêng
+        # của họ trên máy này; không có khóa Gemini dùng chung.
+        self.ai_enabled = bool(self.gemini_api_key)
         if not (self.gemini_model or "").strip():
             self.gemini_model = "auto"
         if self.online_source not in ("cloudflare", "groq", "gemini_live"):
@@ -154,7 +157,7 @@ class Settings:
             self.proxy_url = DEFAULT_PROXY_URL
         if not self.proxy_token:
             self.proxy_token = bundled_proxy_token()
-        self.ai_enabled = bool(self.gemini_api_key or self.proxy_token)
+        self.ai_enabled = bool(self.gemini_api_key)
 
     @property
     def beam_size(self) -> int:
@@ -214,7 +217,7 @@ def _unprotect_secret(value: str) -> str:
 
 
 def resolve_shared_gemini_key(values: dict) -> str:
-    """Gộp khóa Gemini cũ/mới thành một khóa dùng chung duy nhất.
+    """Gộp khóa Gemini cũ/mới thành một khóa riêng duy nhất trên máy.
 
     Bản cũ từng hiển thị hai ô khóa Gemini (streaming và viết lại biên
     bản). Nếu file cài đặt còn trường khóa riêng cho streaming, ô nào
@@ -236,6 +239,19 @@ def resolve_shared_gemini_key(values: dict) -> str:
     return shared or legacy
 
 
+
+def should_prompt_gemini_key(settings) -> bool:
+    """Hiện hộp nhắc nhập khóa Gemini riêng đúng một lần.
+
+    Chỉ khi chưa có khóa riêng, chưa từng bấm "Để sau"/đóng hộp
+    nhắc và AI online đang bật. Có khóa rồi hoặc đã từ chối thì
+    không bao giờ nhắc lại; muốn nhập sau vào Cài đặt mục 1.
+    """
+    return bool(getattr(settings, "online_enabled", False)
+                and not (getattr(settings, "gemini_api_key", "") or "").strip()
+                and not getattr(settings, "gemini_prompt_dismissed", False))
+
+
 def settings_path() -> str:
     return os.path.join(APP_HOME, "settings.json")
 
@@ -252,7 +268,7 @@ def load_settings() -> Settings:
         if values.get("online_source") not in ("cloudflare", "groq", "gemini_live"):
             values["online_source"] = (
                 "groq" if values.get("use_personal_api") else "cloudflare")
-        # Một khóa Gemini dùng chung cho streaming + viết lại biên bản;
+        # Một khóa Gemini riêng cho streaming + viết lại biên bản;
         # khóa điền ở bất kỳ ô cũ nào cũng được chuyển về trường này.
         values["gemini_api_key"] = resolve_shared_gemini_key(
             {**data, "online_source": values["online_source"]})

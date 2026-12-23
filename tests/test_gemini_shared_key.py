@@ -56,12 +56,13 @@ class SharedGeminiKeyTest(unittest.TestCase):
             os.path.dirname(__file__), "..", "bienbanhop", "ui.py"
         ).read_text(encoding="utf-8")
         self.assertEqual(
-            ui_source.count('"Khóa API Gemini riêng (không bắt buộc)"'), 1)
+            ui_source.count('"Khóa API Gemini riêng của bạn"'), 1)
         self.assertNotIn("Bật Gemini (chỉ khi chọn Gemini ở trên)",
                          ui_source)
         self.assertNotIn("gemini_live_key_entry", ui_source)
-        self.assertIn("Đang dùng Gemini dùng chung của Phòng; có ",
+        self.assertIn("Mỗi người dùng khóa Gemini riêng của mình",
                       ui_source)
+        self.assertNotIn("dùng chung của Phòng", ui_source)
         self.assertIn("secret=True", ui_source)
         self.assertIn("👁 Hiện", ui_source)
 

@@ -162,26 +162,20 @@ ONLINE_SOURCE_LABELS = {
 
 
 def gemini_mode(settings) -> str:
-    """Gemini dùng khóa riêng, dùng chung qua máy chủ, hay chưa có.
+    """Gemini chỉ dùng khóa riêng của người dùng trên máy này.
 
-    Khóa riêng người dùng tự nhập luôn thắng. Chưa nhập khóa riêng
-    mà app đã có địa chỉ + mã máy chủ chung thì dùng Gemini dùng
-    chung của Phòng: khóa Gemini thật nằm bí mật trên Cloudflare
-    Worker (secret GEMINI_API_KEY), không nằm trong app.
+    Chưa nhập khóa riêng thì bước Gemini bị bỏ qua, chuỗi đi tiếp
+    Groq -> Cloudflare -> offline. Không có khóa Gemini dùng
+    chung trên máy chủ hay điền sẵn trong app.
     """
     if (getattr(settings, "gemini_api_key", "") or "").strip():
         return "own"
-    if (getattr(settings, "proxy_token", "") or "").strip():
-        return "shared"
     return ""
 
 
 def gemini_label(settings) -> str:
-    mode = gemini_mode(settings)
-    if mode == "own":
+    if gemini_mode(settings) == "own":
         return "Gemini (khóa riêng)"
-    if mode == "shared":
-        return "Gemini (dùng chung)"
     return ONLINE_SOURCE_LABELS["gemini_live"]
 
 
@@ -219,17 +213,11 @@ def resolve_endpoint(settings) -> tuple[str, str, bool]:
     không xóa thông tin của nguồn còn lại.
     """
     if online_source_of(settings) == "gemini_live":
-        # Chép lời đi đường WebSocket riêng (gemini_live.py). Có khóa
-        # riêng thì gọi thẳng Google; chưa có thì qua máy chủ chung
-        # (khóa Gemini nằm trên Worker). Hàm này trả khóa/mã + địa
-        # chỉ máy chủ (nếu dùng chung) để kiểm tra sẵn sàng/huy hiệu.
+        # Chép lời đi đường WebSocket riêng (gemini_live.py) bằng
+        # khóa Gemini riêng của người dùng, gọi thẳng Google.
+        # Chưa có khóa riêng thì Gemini chưa sẵn sàng.
         own = (getattr(settings, "gemini_api_key", "") or "").strip()
-        if own:
-            return own, "", False
-        proxy_url = (getattr(settings, "proxy_url", "") or "").strip() \
-            or DEFAULT_PROXY_URL
-        token = (getattr(settings, "proxy_token", "") or "").strip()
-        return token, proxy_url.rstrip("/"), bool(token)
+        return own, "", False
     if online_source_of(settings) == "groq":
         personal = (getattr(settings, "groq_api_key", "") or "").strip()
         return personal, GROQ_BASE, False
@@ -249,22 +237,16 @@ def priority_chain(settings) -> list[dict]:
     """
     chain = []
     gemini_key = (getattr(settings, "gemini_api_key", "") or "").strip()
-    proxy_token_early = (
-        getattr(settings, "proxy_token", "") or "").strip()
-    proxy_url_early = (getattr(settings, "proxy_url", "") or "").strip() \
-        or DEFAULT_PROXY_URL
-    if gemini_key or proxy_token_early:
-        # Ưu tiên 1 luôn là Gemini: khóa riêng nếu đã nhập, không thì
-        # Gemini dùng chung của Phòng qua máy chủ trung gian.
+    if gemini_key:
+        # Ưu tiên 1 là Gemini bằng khóa riêng của người dùng trên
+        # máy này; chưa nhập khóa thì bỏ qua bước Gemini.
         chain.append({
             "source": "gemini_live",
             "label": gemini_label(settings),
             "api_key": gemini_key,
-            "base_url": "" if gemini_key else proxy_url_early.rstrip("/"),
-            "using_proxy": not bool(gemini_key),
-            "gemini_mode": "own" if gemini_key else "shared",
-            "proxy_url": proxy_url_early.rstrip("/"),
-            "proxy_token": proxy_token_early,
+            "base_url": "",
+            "using_proxy": False,
+            "gemini_mode": "own",
         })
     groq_key = (getattr(settings, "groq_api_key", "") or "").strip()
     if groq_key:
@@ -442,14 +424,22 @@ def usage_summary(source: str = "",
                   rate_limit: dict | None = None) -> str:
     return format_usage_summary(_load_usage(), source, rate_limit)
 
+def _badge_source(settings, actual_source: str = "") -> str:
+    """Nguồn hiện trên huy hiệu; Gemini chỉ hiện khi có khóa riêng."""
+    source = actual_source if actual_source in ONLINE_SOURCES else (
+        first_priority_source(settings) or online_source_of(settings))
+    if source == "gemini_live" and not gemini_mode(settings):
+        source = first_priority_source(settings) or "cloudflare"
+    return source
+
+
 def badge_model_label(settings, actual_source: str = "") -> str:
     """Tên nguồn + mô hình ngắn gọn cho huy hiệu góc trên.
 
     actual_source là nguồn THẬT đang dùng (sau dự phòng); chưa biết
     thì hiện nguồn đầu chuỗi ưu tiên Gemini -> Groq -> Cloudflare.
     """
-    source = actual_source if actual_source in ONLINE_SOURCES else (
-        first_priority_source(settings) or online_source_of(settings))
+    source = _badge_source(settings, actual_source)
     if source == "gemini_live":
         return f"{gemini_label(settings)} streaming"
     if source == "groq":
@@ -463,8 +453,7 @@ def badge_usage_text(settings, usage: dict | None = None,
                      actual_source: str = "") -> str:
     """Lượt miễn phí đã dùng/cho phép hôm nay, đủ ngắn cho huy hiệu."""
     counts = usage if usage is not None else usage_counts()
-    source = actual_source if actual_source in ONLINE_SOURCES else (
-        first_priority_source(settings) or online_source_of(settings))
+    source = _badge_source(settings, actual_source)
     if source == "gemini_live":
         minutes = counts.get("gemini_live_seconds", 0) / 60
         shown = f"{minutes:.1f}".replace(".", ",")
@@ -484,8 +473,7 @@ def badge_text(settings, state: str = "idle",
     Trước đây các trạng thái đèn (ok/error/đang gửi) ghi đè huy hiệu
     bằng dòng ngắn nên mất tên mô hình và số lượt đã dùng.
     """
-    source = actual_source if actual_source in ONLINE_SOURCES else (
-        first_priority_source(settings) or online_source_of(settings))
+    source = _badge_source(settings, actual_source)
     ready = bool(getattr(settings, "online_enabled", False)
                  and priority_chain(settings))
     fallback = ("lỗi tự về đường dự phòng" if source == "gemini_live"

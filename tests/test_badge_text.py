@@ -75,10 +75,11 @@ class BadgeTextTest(unittest.TestCase):
         self.assertIn("chưa bật AI online", off)
         nokey = online_ai.badge_text(
             settings("gemini_live", gemini_api_key=""), "idle", USAGE)
-        # Không khóa Gemini riêng: huy hiệu hiện Gemini dùng chung
-        # của Phòng (ưu tiên 1 qua máy chủ trung gian).
-        self.assertIn("Gemini (dùng chung)", nokey)
-        self.assertIn("streaming", nokey)
+        # Không khóa Gemini riêng: huy hiệu không hiện Gemini dùng
+        # chung nữa mà hiện nguồn dự phòng kế tiếp (Groq).
+        self.assertNotIn("dùng chung", nokey)
+        self.assertNotIn("Gemini", nokey)
+        self.assertIn("Groq", nokey)
 
     def test_idle_ready_and_usage_updates(self):
         text = online_ai.badge_text(settings("cloudflare"), "idle", USAGE,
