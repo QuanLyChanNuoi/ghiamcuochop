@@ -5,19 +5,13 @@ from bienbanhop import online_ai
 
 
 class SourceFieldsVisibleTest(unittest.TestCase):
-    def test_cloudflare_hides_groq(self):
-        self.assertEqual(
-            online_ai.source_fields_visible("cloudflare"),
-            {"groq": False, "cloudflare": True, "gemini_live": False})
-
-    def test_groq_hides_cloudflare(self):
-        self.assertEqual(
-            online_ai.source_fields_visible("groq"),
-            {"groq": True, "cloudflare": False, "gemini_live": False})
-
-    def test_unknown_defaults_cloudflare(self):
-        self.assertTrue(
-            online_ai.source_fields_visible("")["cloudflare"])
+    def test_all_fields_visible_for_priority_chain(self):
+        # Chuỗi Gemini -> Groq -> Cloudflare cần khóa cả ba nguồn.
+        for source in ("gemini_live", "groq", "cloudflare", ""):
+            self.assertEqual(
+                online_ai.source_fields_visible(source),
+                {"groq": True, "cloudflare": True,
+                 "gemini_live": True})
 
 
 class UsageSummaryTest(unittest.TestCase):

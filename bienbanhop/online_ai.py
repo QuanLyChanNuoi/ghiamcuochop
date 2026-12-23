@@ -120,15 +120,25 @@ def classify_online_error(message: str, status: int = 0) -> str:
     return "lỗi không xác định"
 
 
+def _redact_secrets(text: str) -> str:
+    """Xóa mọi dạng khóa khỏi nhật ký/trạng thái trước khi ghi/hiện."""
+    text = re.sub(r"AIza[\w\-]{10,}", "AIza•••", str(text or ""))
+    text = re.sub(r"gsk_[\w\-]{10,}", "gsk_•••", text)
+    text = re.sub(r"(?i)(bearer\s+)[\w\-\.]+", r"\1•••", text)
+    text = re.sub(r"(?i)(key=)[^&\s]+", r"\1•••", text)
+    return text
+
+
 def log_online_error(detail: str, status: int = 0) -> None:
-    """Ghi chi tiết lỗi thô vào nhật ký chẩn đoán (không hiện UI)."""
+    """Ghi chi tiết lỗi thô vào nhật ký chẩn đoán (không hiện UI,
+    khóa API luôn bị che)."""
     try:
         os.makedirs(APP_HOME, exist_ok=True)
         with open(os.path.join(APP_HOME, "online-debug.log"),
                   "a", encoding="utf-8") as handle:
             handle.write(
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')} HTTP {status}: "
-                f"{str(detail)[:500]}\n")
+                f"{_redact_secrets(str(detail))[:500]}\n")
     except OSError:
         pass
 
@@ -138,7 +148,12 @@ SHARED_BUSY_MESSAGE = (
     "miễn phí của riêng bạn để dùng cá nhân, không phải chờ người kia.")
 
 
-ONLINE_SOURCES = ("cloudflare", "groq", "gemini_live")
+# Thứ tự ưu tiên cố định (Nguyễn chốt 23/12/2026): Gemini trước,
+# lỗi/hết hạn mức thì Groq, rồi Cloudflare, cuối cùng offline/luật.
+# Nguồn "đang chọn" trong Cài đặt không đổi thứ tự này; nó chỉ còn
+# là lựa chọn hiển thị/kiểm tra, chuỗi dự phòng luôn theo ưu tiên.
+ONLINE_SOURCES = ("gemini_live", "groq", "cloudflare")
+PRIORITY_SOURCES = ONLINE_SOURCES
 ONLINE_SOURCE_LABELS = {
     "cloudflare": "Cloudflare Workers AI (máy chủ chung)",
     "groq": "Groq (khóa cá nhân)",
@@ -167,10 +182,9 @@ def source_fields_visible(source: str) -> dict[str, bool]:
     Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại (giá trị đã
     nhập vẫn được giữ trong widget, chuyển lại là thấy nguyên).
     """
-    source = source if source in ONLINE_SOURCES else "cloudflare"
-    return {"groq": source == "groq",
-            "cloudflare": source == "cloudflare",
-            "gemini_live": source == "gemini_live"}
+    # Chuỗi ưu tiên cần khóa của cả ba nguồn nên hiện mọi ô nhập,
+    # không ẩn theo nguồn đang chọn như trước.
+    return {"groq": True, "cloudflare": True, "gemini_live": True}
 
 
 def resolve_endpoint(settings) -> tuple[str, str, bool]:
@@ -192,6 +206,75 @@ def resolve_endpoint(settings) -> tuple[str, str, bool]:
         or DEFAULT_PROXY_URL
     token = (getattr(settings, "proxy_token", "") or "").strip()
     return token, proxy_url.rstrip("/") + "/v1", True
+
+
+def priority_chain(settings) -> list[dict]:
+    """Chuỗi API theo ưu tiên Gemini -> Groq -> Cloudflare.
+
+    Chỉ gồm nguồn đã có khóa/mã; nguồn đang chọn trong Cài đặt
+    không đổi thứ tự. Mỗi mục: source, label, api_key, base_url,
+    using_proxy. Gemini là streaming riêng (gemini_live.py), Groq/
+    Cloudflare dùng chung giao thức OpenAI-compatible.
+    """
+    chain = []
+    gemini_key = (getattr(settings, "gemini_api_key", "") or "").strip()
+    if gemini_key:
+        chain.append({"source": "gemini_live",
+                      "label": ONLINE_SOURCE_LABELS["gemini_live"],
+                      "api_key": gemini_key, "base_url": "",
+                      "using_proxy": False})
+    groq_key = (getattr(settings, "groq_api_key", "") or "").strip()
+    if groq_key:
+        chain.append({"source": "groq",
+                      "label": ONLINE_SOURCE_LABELS["groq"],
+                      "api_key": groq_key, "base_url": GROQ_BASE,
+                      "using_proxy": False})
+    proxy_token = (getattr(settings, "proxy_token", "") or "").strip()
+    if proxy_token:
+        proxy_url = (getattr(settings, "proxy_url", "") or "").strip() \
+            or DEFAULT_PROXY_URL
+        chain.append({"source": "cloudflare",
+                      "label": ONLINE_SOURCE_LABELS["cloudflare"],
+                      "api_key": proxy_token,
+                      "base_url": proxy_url.rstrip("/") + "/v1",
+                      "using_proxy": True})
+    return chain
+
+
+def first_priority_source(settings) -> str:
+    """Nguồn sẽ dùng đầu tiên theo chuỗi ưu tiên (rỗng nếu chưa có)."""
+    chain = priority_chain(settings)
+    return chain[0]["source"] if chain else ""
+
+
+def mask_secret(value: str) -> str:
+    """Che khóa: chỉ hiện dấu chấm cố định, không lộ độ dài/nội dung."""
+    return "••••••••" if (value or "").strip() else ""
+
+
+def run_priority_chain(attempts):
+    """Thử lần lượt (source, label, hàm) theo thứ tự đã sắp ưu tiên.
+
+    Trả (kết quả, source đã dùng, [(source, lý do lỗi đã phân loại)]).
+    Hết chuỗi mới ném OnlineAIError tóm tắt cả chuỗi để tầng trên
+    chuyển offline/biên bản theo luật.
+    """
+    failures = []
+    for source, _label, fn in attempts:
+        try:
+            return fn(), source, failures
+        except RewriteCancelled:
+            raise
+        except Exception as exc:
+            failures.append(
+                (source, classify_online_error(str(exc),
+                                               getattr(exc, "status", 0))))
+            log_online_error(f"{source}: {exc}",
+                             getattr(exc, "status", 0))
+    detail = "; ".join(f"{src}: {reason}" for src, reason in failures)
+    raise OnlineAIError(
+        "Cả chuỗi API ưu tiên đều chưa dùng được "
+        f"(Gemini -> Groq -> Cloudflare): {detail}")
 
 
 # ----------------------------------------------------------------------
@@ -316,9 +399,14 @@ def usage_summary(source: str = "",
                   rate_limit: dict | None = None) -> str:
     return format_usage_summary(_load_usage(), source, rate_limit)
 
-def badge_model_label(settings) -> str:
-    """Tên nguồn + mô hình ngắn gọn cho huy hiệu góc trên."""
-    source = online_source_of(settings)
+def badge_model_label(settings, actual_source: str = "") -> str:
+    """Tên nguồn + mô hình ngắn gọn cho huy hiệu góc trên.
+
+    actual_source là nguồn THẬT đang dùng (sau dự phòng); chưa biết
+    thì hiện nguồn đầu chuỗi ưu tiên Gemini -> Groq -> Cloudflare.
+    """
+    source = actual_source if actual_source in ONLINE_SOURCES else (
+        first_priority_source(settings) or online_source_of(settings))
     if source == "gemini_live":
         return "Gemini Transcribe Live streaming"
     if source == "groq":
@@ -328,10 +416,13 @@ def badge_model_label(settings) -> str:
     return "Cloudflare Workers AI (Whisper+Qwen)"
 
 
-def badge_usage_text(settings, usage: dict | None = None) -> str:
+def badge_usage_text(settings, usage: dict | None = None,
+                     actual_source: str = "") -> str:
     """Lượt miễn phí đã dùng/cho phép hôm nay, đủ ngắn cho huy hiệu."""
     counts = usage if usage is not None else usage_counts()
-    if online_source_of(settings) == "gemini_live":
+    source = actual_source if actual_source in ONLINE_SOURCES else (
+        first_priority_source(settings) or online_source_of(settings))
+    if source == "gemini_live":
         minutes = counts.get("gemini_live_seconds", 0) / 60
         shown = f"{minutes:.1f}".replace(".", ",")
         return f"hôm nay đã streaming {shown} phút"
@@ -342,16 +433,18 @@ def badge_usage_text(settings, usage: dict | None = None) -> str:
 
 def badge_text(settings, state: str = "idle",
                usage: dict | None = None, phase: bool = True,
-               compact: bool = False) -> str:
+               compact: bool = False, actual_source: str = "",
+               fallback_reason: str = "") -> str:
     """Chữ huy hiệu góc trên: LUÔN có trạng thái + nguồn/mô hình +
     lượt dùng miễn phí, kể cả khi đang gửi/kiểm tra/lỗi/offline.
 
     Trước đây các trạng thái đèn (ok/error/đang gửi) ghi đè huy hiệu
     bằng dòng ngắn nên mất tên mô hình và số lượt đã dùng.
     """
-    source = online_source_of(settings)
-    key, _base_url, _using_proxy = resolve_endpoint(settings)
-    ready = bool(getattr(settings, "online_enabled", False) and key)
+    source = actual_source if actual_source in ONLINE_SOURCES else (
+        first_priority_source(settings) or online_source_of(settings))
+    ready = bool(getattr(settings, "online_enabled", False)
+                 and priority_chain(settings))
     fallback = ("lỗi tự về đường dự phòng" if source == "gemini_live"
                 else "lỗi tự về offline")
     if state == "ok":
@@ -372,7 +465,9 @@ def badge_text(settings, state: str = "idle",
         status = "🏠 OFFLINE"
         suffix = ("chưa bật AI online trong Cài đặt"
                   if not getattr(settings, "online_enabled", False)
-                  else "chưa có khóa/mã của nguồn đang chọn")
+                  else "chưa có khóa/mã API nào")
+    if fallback_reason:
+        suffix = f"dự phòng do {fallback_reason}"
     if compact:
         # Màn hình 13.3 inch: rút gọn nhưng vẫn đủ trạng thái +
         # mô hình + lượt dùng, không cắt chữ huy hiệu/tiêu đề.
@@ -382,15 +477,16 @@ def badge_text(settings, state: str = "idle",
             "🔴 ONLINE LỖI": "🔴 LỖI",
             "🏠 OFFLINE": "🏠 OFFLINE",
         }.get(status, status)
-        model = badge_model_label(settings).replace(
+        model = badge_model_label(settings, source).replace(
             "Cloudflare Workers AI (Whisper+Qwen)", "Cloudflare AI"
         ).replace("Gemini Transcribe Live streaming", "Gemini Live")
-        usage_text = badge_usage_text(settings, usage).replace(
+        usage_text = badge_usage_text(settings, usage, source).replace(
             "hôm nay chép ", "chép ").replace(
             "hôm nay đã streaming ", "streaming ")
-        return f"  {short_status} · {model} · {usage_text}  "
-    return (f"  {status} · {badge_model_label(settings)} · "
-            f"{badge_usage_text(settings, usage)} · {suffix}  ")
+        tail = f" · {suffix}" if fallback_reason else ""
+        return f"  {short_status} · {model} · {usage_text}{tail}  "
+    return (f"  {status} · {badge_model_label(settings, source)} · "
+            f"{badge_usage_text(settings, usage, source)} · {suffix}  ")
 
 
 def parse_rate_limit_headers(headers) -> dict:

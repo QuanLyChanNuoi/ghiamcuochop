@@ -106,10 +106,11 @@ class TestRetryAfterCooldown(unittest.TestCase):
         self.assertIn("Groq", diagnostic)
         self.assertIn("khóa/mã truy cập không đúng", diagnostic)
         self.assertNotIn("403", diagnostic)
-        self.assertIn("thử lại online sau", diagnostic)
-        self.assertTrue(any("đổi nguồn API" in s for s in statuses))
+        self.assertIn("thử lại chuỗi Gemini -> Groq -> Cloudflare sau", diagnostic)
+        self.assertTrue(any("Gemini -> Groq -> Cloudflare" in s for s in statuses))
         # Hết cooldown (giả lập tua nhanh): câu sau tự thử online lại.
         transcriber._online_cooldown_until = time.monotonic() - 1
+        transcriber._source_cooldown_until = {}
         transcriber.submit(utt(3.0))
         self.assertTrue(wait_pending(transcriber))
         self.assertEqual(calls["n"], 2)
@@ -165,7 +166,7 @@ class TestHintAndDiagnostic(unittest.TestCase):
         self.assertEqual(len(statuses), 1)
         self.assertIn("khóa/mã truy cập không đúng", statuses[0])
         self.assertNotIn("1010", statuses[0])
-        self.assertIn("đổi nguồn API", statuses[0])
+        self.assertIn("Gemini -> Groq -> Cloudflare", statuses[0])
         self.assertNotIn("Hãy bật AI online", statuses[0])
 
     def test_self_test_failure_sets_diagnostic_and_cooldown(self):
@@ -179,7 +180,7 @@ class TestHintAndDiagnostic(unittest.TestCase):
             online_ai.check_online = original
         self.assertFalse(ok)
         self.assertIn("Groq", message)
-        self.assertIn("đổi nguồn API", message)
+        self.assertIn("Groq -> Cloudflare", message)
         self.assertFalse(transcriber._online_usable())
         self.assertIn("mất mạng", transcriber.online_diagnostic())
 

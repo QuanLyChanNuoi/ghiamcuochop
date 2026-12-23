@@ -60,8 +60,10 @@ class SharedGeminiKeyTest(unittest.TestCase):
         self.assertNotIn("Bật Gemini (chỉ khi chọn Gemini ở trên)",
                          ui_source)
         self.assertNotIn("gemini_live_key_entry", ui_source)
-        self.assertIn("Một khóa duy nhất dùng cho cả Gemini "
-                      "Transcribe Live", ui_source)
+        self.assertIn("Một khóa duy nhất cho ưu tiên 1: Gemini "
+                      "Transcribe", ui_source)
+        self.assertIn("secret=True", ui_source)
+        self.assertIn("👁 Hiện", ui_source)
 
 
 if __name__ == "__main__":

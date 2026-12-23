@@ -219,7 +219,7 @@ class SourceIntegrationTest(unittest.TestCase):
     def test_third_source_fields_and_label(self):
         self.assertIn("gemini_live", online_ai.ONLINE_SOURCES)
         visible = online_ai.source_fields_visible("gemini_live")
-        self.assertEqual(visible, {"groq": False, "cloudflare": False,
+        self.assertEqual(visible, {"groq": True, "cloudflare": True,
                                    "gemini_live": True})
         settings = Settings(online_source="gemini_live",
                             gemini_api_key="k")

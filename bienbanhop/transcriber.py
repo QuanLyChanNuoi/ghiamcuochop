@@ -296,6 +296,7 @@ class StreamingTranscriber:
         on_error,
         speaker_provider,
         on_shared_busy=None,
+        on_source=None,
     ) -> None:
         self.models = models
         self.on_segment = on_segment
@@ -303,6 +304,11 @@ class StreamingTranscriber:
         self.on_error = on_error
         self.speaker_provider = speaker_provider
         self.on_shared_busy = on_shared_busy
+        # Báo nguồn THẬT đang dùng + lý do dự phòng cho huy hiệu.
+        self.on_source = on_source
+        self.actual_source = ""
+        self.fallback_reason = ""
+        self._source_cooldown_until: dict[str, float] = {}
         self._shared_busy_notified = False
         self.model_name = "large-v3-turbo"
         self.device = "cpu"
@@ -332,6 +338,7 @@ class StreamingTranscriber:
         self.glossary = glossary
         self.online_config = online_config
         self._online_cooldown_until = 0.0
+        self._source_cooldown_until = {}
         self._last_online_error = ""
         self._shared_busy_notified = False
         self._backlog_hint_at = -1e9
@@ -340,6 +347,7 @@ class StreamingTranscriber:
         """Đổi đường online giữa buổi ghi (vd vừa lưu khóa cá nhân)."""
         self.online_config = online_config
         self._online_cooldown_until = 0.0
+        self._source_cooldown_until = {}
         self._last_online_error = ""
         self._shared_busy_notified = False
 
@@ -422,21 +430,55 @@ class StreamingTranscriber:
             oldest = min(self._submitted_at.values())
             return self.pending, max(0.0, time.monotonic() - oldest)
 
-    def _online_configured(self) -> bool:
-        """Online đã bật + có khóa/mã (kể cả đang trong thời gian chờ)."""
+    def _chain(self) -> list[dict]:
+        """Chuỗi dự phòng từng câu Groq -> Cloudflare (Gemini là
+        streaming riêng ở giao diện, đứng đầu chuỗi ưu tiên)."""
         cfg = self.online_config or {}
-        return bool(
-            cfg.get("enabled")
-            and (cfg.get("api_key") or cfg.get("proxy_url"))
-            and cfg.get("mode", "auto") != "offline"
-        )
+        chain = [dict(item) for item in cfg.get("chain") or []
+                 if item.get("source") in ("groq", "cloudflare")
+                 and item.get("api_key")]
+        if chain:
+            return chain
+        if cfg.get("api_key") or cfg.get("proxy_url"):
+            source = "cloudflare" if cfg.get("proxy_url") else "groq"
+            return [{"source": source,
+                     "label": cfg.get("source_label") or source,
+                     "api_key": cfg.get("proxy_token")
+                     or cfg.get("api_key", ""),
+                     "base_url": cfg.get("base_url") or (
+                         cfg.get("proxy_url", "").rstrip("/") + "/v1"
+                         if cfg.get("proxy_url")
+                         else online_ai.GROQ_BASE)}]
+        return []
+
+    def _online_configured(self) -> bool:
+        """Online đã bật + có ít nhất một nguồn trong chuỗi."""
+        cfg = self.online_config or {}
+        return bool(cfg.get("enabled") and self._chain()
+                    and cfg.get("mode", "auto") != "offline")
 
     def _online_source_label(self) -> str:
+        actual = getattr(self, "actual_source", "")
+        if actual:
+            return online_ai.ONLINE_SOURCE_LABELS.get(actual, actual)
+        chain = self._chain()
+        if chain:
+            return str(chain[0].get("label") or chain[0]["source"])
         cfg = self.online_config or {}
         if cfg.get("source_label"):
             return str(cfg["source_label"])
-        return ("Cloudflare Workers AI (máy chủ chung)"
-                if cfg.get("proxy_url") else "Groq (khóa cá nhân)")
+        return "Groq (khóa cá nhân)"
+
+    def _note_actual_source(self, source: str, reason: str = "") -> None:
+        changed = (source != getattr(self, "actual_source", "")
+                   or reason != getattr(self, "fallback_reason", ""))
+        self.actual_source = source
+        self.fallback_reason = reason
+        if changed and getattr(self, "on_source", None) is not None:
+            try:
+                self.on_source(source, reason)
+            except Exception:
+                pass
 
     def online_diagnostic(self) -> str:
         """Lỗi online gần nhất + trạng thái thử lại, hiện bền trên UI."""
@@ -451,7 +493,8 @@ class StreamingTranscriber:
         remaining = self._online_cooldown_until - time.monotonic()
         if remaining > 0:
             return (f"Online {source} lỗi ({reason}) · "
-                    f"đang chép offline dự phòng, thử lại online sau "
+                    f"đang chép offline dự phòng, thử lại chuỗi "
+                    f"Gemini -> Groq -> Cloudflare sau "
                     f"{remaining:.0f} giây")
         return (f"Online {source} lỗi gần nhất ({reason}) · "
                 "sẽ thử lại online ở câu tiếp theo")
@@ -469,8 +512,8 @@ class StreamingTranscriber:
         diagnostic = self.online_diagnostic()
         if diagnostic:
             # Online ĐÃ bật nhưng đang lỗi: không khuyên "bật AI online".
-            hint = (f"{diagnostic}. Nếu vẫn lỗi, hãy đổi nguồn API "
-                    "(Cloudflare/Groq) trong Cài đặt.")
+            hint = (f"{diagnostic}. Kiểm tra khóa Gemini/Groq và "
+                    "mã Cloudflare trong Cài đặt.")
         elif self._online_usable():
             hint = ("Chữ đang dồn hàng đợi. Mạng online có thể đang chậm; "
                     "app vẫn chép đủ, không bỏ câu nào.")
@@ -494,13 +537,11 @@ class StreamingTranscriber:
     # Lai online / offline
     # ------------------------------------------------------------------
     def _online_usable(self) -> bool:
-        cfg = self.online_config or {}
-        return bool(
-            cfg.get("enabled")
-            and (cfg.get("api_key") or cfg.get("proxy_url"))
-            and cfg.get("mode", "auto") != "offline"
-            and time.monotonic() >= self._online_cooldown_until
-        )
+        if not self._online_configured():
+            return False
+        now = time.monotonic()
+        return any(now >= self._source_cooldown_until.get(
+            item["source"], 0.0) for item in self._chain())
 
     def _placeholder(self, job: _Job) -> list[Segment]:
         utterance = job.utterance
@@ -560,27 +601,58 @@ class StreamingTranscriber:
 
     def _run_online(self, job: _Job) -> None:
         if job.seq < self._next_emit:
-            return  # đã bị placeholder giải tỏa, không tốn lượt online
+            return
         cfg = self.online_config or {}
         utterance = job.utterance
-        try:
-            base_url = cfg.get("base_url") or (
-                cfg.get("proxy_url", "").rstrip("/") + "/v1"
-                if cfg.get("proxy_url") else online_ai.GROQ_BASE)
-            raw_segments = online_ai.transcribe_groq(
-                utterance.audio,
-                api_key=cfg.get("proxy_token") or cfg.get("api_key", ""),
-                model=cfg.get("stt_model", online_ai.DEFAULT_GROQ_STT_MODEL),
-                prompt=self._initial_prompt(),
-                timeout=ONLINE_TIMEOUT_SEC,
-                base_url=base_url,
-                client_id=cfg.get("client_id", ""),
-            )
-        except Exception as exc:
-            self._online_failed(job, exc)
+        failures: list[tuple[str, str]] = []
+        raw_segments = None
+        used = None
+        for item in self._chain():  # Groq -> Cloudflare
+            source = item["source"]
+            if time.monotonic() < self._source_cooldown_until.get(
+                    source, 0.0):
+                failures.append((source, "đang chờ thử lại"))
+                continue
+            try:
+                raw_segments = online_ai.transcribe_groq(
+                    utterance.audio, api_key=item["api_key"],
+                    model=cfg.get("stt_model",
+                                  online_ai.DEFAULT_GROQ_STT_MODEL),
+                    prompt=self._initial_prompt(),
+                    timeout=ONLINE_TIMEOUT_SEC,
+                    base_url=item["base_url"],
+                    client_id=cfg.get("client_id", ""))
+                used = item
+                break
+            except Exception as exc:
+                self._source_cooldown_until[source] = (
+                    time.monotonic() + self._cooldown_for(exc))
+                failures.append((source, online_ai.classify_online_error(
+                    str(exc), getattr(exc, "status", 0))))
+                online_ai.log_online_error(
+                    f"{source}: {exc}", getattr(exc, "status", 0))
+                if getattr(exc, "shared_busy", False) \
+                        and not self._shared_busy_notified:
+                    self._shared_busy_notified = True
+                    if self.on_shared_busy is not None:
+                        self.on_shared_busy()
+        if used is None:
+            detail = "; ".join(f"{src}: {why}" for src, why in failures)
+            self._online_failed(job, online_ai.OnlineAIError(
+                "Chuỗi Groq -> Cloudflare chưa dùng được: " + detail))
             return
+        reason = ""
+        if failures:
+            reason = "; ".join(
+                f"{online_ai.ONLINE_SOURCE_LABELS.get(src, src)} {why}"
+                for src, why in failures)
+            self.on_status(
+                f"⚠ {reason} · đã chuyển dự phòng "
+                f"{used['label']} theo thứ tự ưu tiên "
+                "Gemini -> Groq -> Cloudflare.")
+        self._note_actual_source(used["source"], reason)
         segments: list[Segment] = []
-        for seg in raw_segments:
+        for seg in raw_segments or []:
             cleaned = clean_transcript(seg["text"])
             if not cleaned:
                 continue
@@ -603,60 +675,52 @@ class StreamingTranscriber:
         return ONLINE_TRANSIENT_COOLDOWN_SEC
 
     def note_online_failure(self, exc: Exception) -> float:
-        """Ghi nhận lỗi online (kể cả tự kiểm tra đầu buổi), đặt thời
-        gian chờ thử lại; trả về số giây chờ."""
         cooldown = self._cooldown_for(exc)
         self._online_cooldown_until = time.monotonic() + cooldown
         self._last_online_error = str(exc) or exc.__class__.__name__
         return cooldown
 
     def run_online_self_test(self, timeout: float = 5.0) -> tuple[bool, str]:
-        """Kiểm tra nhanh endpoint online ngay khi bắt đầu ghi âm.
-
-        Chạy ở luồng nền phía giao diện. Thất bại thì ghi nhận lỗi +
-        chờ thử lại để các câu đầu đi thẳng đường dự phòng nhanh và
-        người dùng biết nguyên nhân ngay, không chờ 5 phút không chữ.
-        """
+        """Kiểm tra chuỗi Groq -> Cloudflare đầu buổi (Gemini streaming
+        tự báo lỗi riêng). Nguồn đầu lỗi thì thử nguồn kế tiếp."""
         if not self._online_configured():
             return True, ""
         cfg = self.online_config or {}
-        base_url = cfg.get("base_url") or (
-            cfg.get("proxy_url", "").rstrip("/") + "/v1"
-            if cfg.get("proxy_url") else online_ai.GROQ_BASE)
-        try:
-            online_ai.check_online(
-                cfg.get("proxy_token") or cfg.get("api_key", ""),
-                timeout=timeout, base_url=base_url,
-                client_id=cfg.get("client_id", ""))
-        except Exception as exc:
-            cooldown = self.note_online_failure(exc)
-            return False, (
-                f"⚠ Online {self._online_source_label()} chưa dùng được: "
-                f"{exc} App chép offline dự phòng ngay và tự thử lại "
-                f"online sau {cooldown:.0f} giây; nếu vẫn lỗi, hãy đổi "
-                "nguồn API (Cloudflare/Groq) trong Cài đặt.")
-        self._last_online_error = ""
-        self._online_cooldown_until = 0.0
-        return True, ""
+        failures = []
+        for item in self._chain():
+            try:
+                online_ai.check_online(
+                    item["api_key"], timeout=timeout,
+                    base_url=item["base_url"],
+                    client_id=cfg.get("client_id", ""))
+            except Exception as exc:
+                self._source_cooldown_until[item["source"]] = (
+                    time.monotonic() + self._cooldown_for(exc))
+                failures.append(
+                    f"{item['label']}: "
+                    f"{online_ai.classify_online_error(str(exc), getattr(exc, 'status', 0))}")
+                continue
+            reason = "; ".join(failures)
+            self._note_actual_source(item["source"], reason)
+            self._last_online_error = ""
+            return True, (f"⚠ {reason} · đang dùng dự phòng "
+                          f"{item['label']}." if reason else "")
+        exc = online_ai.OnlineAIError("; ".join(failures))
+        cooldown = self.note_online_failure(exc)
+        return False, (
+            f"⚠ Chuỗi online Groq -> Cloudflare chưa dùng được: "
+            f"{'; '.join(failures)}. App chép offline dự phòng ngay "
+            f"và tự thử lại sau {cooldown:.0f} giây.")
 
     def _online_failed(self, job: _Job, exc: Exception) -> None:
-        """Online lỗi: câu này về offline nhanh, câu sau thử lại sớm."""
+        """Cả chuỗi online lỗi: câu này về offline nhanh."""
         cooldown = self.note_online_failure(exc)
-        if getattr(exc, "shared_busy", False):
-            self.on_status(
-                "⚠ API dùng chung đang có người sử dụng. "
-                "Hãy đăng ký khóa Groq cá nhân miễn phí trong khung "
-                "hiện lên để chép lời online bằng khóa riêng.")
-            if not self._shared_busy_notified:
-                self._shared_busy_notified = True
-                if self.on_shared_busy is not None:
-                    self.on_shared_busy()
-        else:
-            self.on_status(
-                f"🏠 Online {self._online_source_label()} lỗi: {exc} · "
-                f"đang chép offline dự phòng, tự thử lại online sau "
-                f"{cooldown:.0f} giây. Nếu vẫn lỗi, hãy đổi nguồn API "
-                "(Cloudflare/Groq) trong Cài đặt.")
+        self._note_actual_source(
+            "", online_ai.classify_online_error(str(exc)))
+        self.on_status(
+            f"🏠 {exc} · đang chép offline dự phòng, tự thử lại "
+            f"chuỗi Gemini -> Groq -> Cloudflare sau "
+            f"{cooldown:.0f} giây.")
         job.fast_local = True
         self._ensure_pools()
         self._local_pool.submit(self._run_local, job)

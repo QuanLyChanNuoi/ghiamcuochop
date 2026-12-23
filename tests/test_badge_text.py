@@ -14,6 +14,10 @@ def settings(source, **kw):
                 proxy_token="token", gemini_api_key="gem-test",
                 groq_stt_model="whisper-large-v3-turbo",
                 use_personal_api=False)
+    if source != "gemini_live":
+        base["gemini_api_key"] = ""
+    if source == "cloudflare":
+        base["groq_api_key"] = ""
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -68,9 +72,10 @@ class BadgeTextTest(unittest.TestCase):
         self.assertIn("chưa bật AI online", off)
         nokey = online_ai.badge_text(
             settings("gemini_live", gemini_api_key=""), "idle", USAGE)
-        self.assertIn("Gemini Transcribe Live streaming", nokey)
-        self.assertIn("12,5 phút", nokey)
-        self.assertIn("chưa có khóa/mã", nokey)
+        # Không khóa Gemini: huy hiệu hiện nguồn dự phòng thật kế
+        # tiếp trong chuỗi ưu tiên (Groq).
+        self.assertIn("Groq whisper-large-v3-turbo", nokey)
+        self.assertIn("chép 13/600", nokey)
 
     def test_idle_ready_and_usage_updates(self):
         text = online_ai.badge_text(settings("cloudflare"), "idle", USAGE)

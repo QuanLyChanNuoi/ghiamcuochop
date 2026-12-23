@@ -238,6 +238,8 @@ class MeetingApp:
             on_error=lambda text: self.events.put(("error", text)),
             speaker_provider=lambda: self.current_speaker,
             on_shared_busy=lambda: self.events.put(("shared_busy", None)),
+            on_source=lambda src, reason: self.events.put(
+                ("online_source", (src, reason))),
         )
         self.player = Player()
         self.meeting = Meeting(
@@ -297,6 +299,8 @@ class MeetingApp:
         self._panels_signature = None
         self._panels_refresh_at = 0.0
         self._badge_rendered: tuple | None = None
+        self._actual_online_source = ""
+        self._online_fallback_reason = ""
         # Chống giật đợt 2 (máy thật v1.0.80 vẫn chạy qua chạy lại):
         # đóng băng xuống dòng khi ghi âm, đếm cập nhật bố cục/phút
         # ghi nhật ký chẩn đoán, cảnh báo âm lượng có trễ.
@@ -782,7 +786,10 @@ class MeetingApp:
         text = online_ai.badge_text(
             self.settings, state,
             usage=self._badge_usage_counts(), phase=True,
-            compact=getattr(self, "compact", False))
+            compact=getattr(self, "compact", False),
+            actual_source=getattr(self, "_actual_online_source", ""),
+            fallback_reason=getattr(
+                self, "_online_fallback_reason", ""))
         rendered = (text, color)
         if rendered == self._badge_rendered:
             return
@@ -1554,37 +1561,28 @@ class MeetingApp:
             self.start_recording()
 
     def _online_config(self) -> dict:
-        """Cấu hình online theo nguồn API đang chọn trong Cài đặt.
+        """Chuỗi dự phòng từng câu Groq -> Cloudflare.
 
-        Nguồn Gemini Live chép lời qua WebSocket riêng; cấu hình này
-        là đường dự phòng từng câu (máy chủ chung Cloudflare điền
-        sẵn) khi streaming chết giữa buổi, để không mất chữ.
+        Gemini đứng đầu chuỗi ưu tiên nhưng chép qua streaming riêng;
+        khi streaming lỗi, câu nói đi tiếp Groq rồi Cloudflare bất kể
+        nguồn đang chọn trong Cài đặt.
         """
-        if online_ai.online_source_of(self.settings) == "gemini_live":
-            proxy_url = self.settings.proxy_url
-            return {
-                "enabled": self.settings.online_enabled,
-                "api_key": self.settings.proxy_token,
-                "mode": self.settings.stt_mode,
-                "stt_model": self.settings.groq_stt_model,
-                "base_url": proxy_url.rstrip("/") + "/v1",
-                "proxy_url": proxy_url,
-                "proxy_token": self.settings.proxy_token,
-                "client_id": self.settings.client_id,
-                "source_label": "Cloudflare Workers AI (dự phòng)",
-            }
-        key, base_url, using_proxy = online_ai.resolve_endpoint(
-            self.settings)
+        chain = [item for item in online_ai.priority_chain(self.settings)
+                 if item["source"] in ("groq", "cloudflare")]
+        first = chain[0] if chain else {}
         return {
             "enabled": self.settings.online_enabled,
-            "api_key": key,
+            "api_key": first.get("api_key", ""),
             "mode": self.settings.stt_mode,
             "stt_model": self.settings.groq_stt_model,
-            "base_url": base_url,
-            "proxy_url": self.settings.proxy_url if using_proxy else "",
-            "proxy_token": self.settings.proxy_token if using_proxy else "",
+            "base_url": first.get("base_url", ""),
+            "proxy_url": (self.settings.proxy_url
+                          if first.get("using_proxy") else ""),
+            "proxy_token": (self.settings.proxy_token
+                            if first.get("using_proxy") else ""),
             "client_id": self.settings.client_id,
-            "source_label": online_ai.online_source_label(self.settings),
+            "source_label": first.get("label", ""),
+            "chain": chain,
         }
 
     def start_recording(self) -> None:
@@ -1639,7 +1637,7 @@ class MeetingApp:
         # thay vì họp nhiều phút không ra chữ mới biết online chết.
         # Nguồn Gemini Live tự báo lỗi qua streamer nên không cần.
         if self.settings.online_enabled and \
-                online_ai.online_source_of(self.settings) != "gemini_live":
+                not self.settings.gemini_api_key.strip():
             threading.Thread(
                 target=self._online_self_test_worker, daemon=True).start()
         self._auto_ai.reset(now=time.time())
@@ -1738,21 +1736,53 @@ class MeetingApp:
                     or not self._auto_ai_online_ready())
 
     def _final_rewrite_fn(self, snapshot):
-        """Hàm viết lại AI trên bản chép lời đã hoàn chỉnh."""
+        """Viết lại AI theo chuỗi ưu tiên Gemini -> Groq -> Cloudflare."""
+        return lambda: self._rewrite_chain_text(snapshot)[0]
+
+    def _rewrite_chain_text(self, snapshot, current_minutes="",
+                            new_segments=None, cancel=None,
+                            progress=None, timeout=None):
+        """Thử viết lại lần lượt Gemini -> Groq -> Cloudflare.
+
+        Trả (văn bản, source đã dùng, [(source, lý do lỗi)]); hết
+        chuỗi ném lỗi để tầng trên giữ biên bản theo luật.
+        """
         settings = self.settings
-        if self._rewrite_via_gemini():
-            return lambda: ai_summary.rewrite_minutes_with_gemini(
-                snapshot, settings.organization,
-                settings.gemini_api_key, settings.gemini_model,
-                timeout=25,
-                on_model_used=lambda m: self.events.put(
-                    ("gemini_model_resolved", m)))
-        key, base_url, _proxy = online_ai.resolve_endpoint(settings)
-        return lambda: online_ai.rewrite_minutes_groq(
-            snapshot, organization=settings.organization,
-            place=settings.place, api_key=key,
-            model=settings.groq_chat_model, base_url=base_url,
-            client_id=settings.client_id)
+        attempts = []
+        for item in online_ai.priority_chain(settings):
+            source = item["source"]
+            if source == "gemini_live":
+                def gemini_fn(item=item):
+                    return ai_summary.rewrite_minutes_with_gemini(
+                        snapshot, settings.organization,
+                        item["api_key"], settings.gemini_model,
+                        timeout=timeout or 90,
+                        on_model_used=lambda m: self.events.put(
+                            ("gemini_model_resolved", m)),
+                        current_minutes=current_minutes,
+                        new_segments=new_segments)
+                attempts.append((source, item["label"], gemini_fn))
+            else:
+                def groq_fn(item=item):
+                    return online_ai.rewrite_minutes_groq(
+                        snapshot, organization=settings.organization,
+                        place=settings.place, api_key=item["api_key"],
+                        model=settings.groq_chat_model,
+                        progress=progress, cancel=cancel,
+                        base_url=item["base_url"],
+                        client_id=settings.client_id,
+                        current_minutes=current_minutes,
+                        new_segments=new_segments)
+                attempts.append((source, item["label"], groq_fn))
+        if not settings.online_enabled or not attempts:
+            raise online_ai.OnlineAIError(
+                "Chưa bật AI online hoặc chưa có khóa/mã API nào.")
+        text, source, failures = online_ai.run_priority_chain(attempts)
+        reason = "; ".join(
+            f"{online_ai.ONLINE_SOURCE_LABELS.get(src, src)} {why}"
+            for src, why in failures)
+        self.events.put(("online_source", (source, reason)))
+        return text, source, failures
 
     def _finalize_meeting_async(self, notes=None) -> None:
         """Chốt họp đúng thứ tự: chép lại chính xác -> AI viết biên
@@ -1930,11 +1960,12 @@ class MeetingApp:
 
     def _sync_gemini_streamer(self) -> None:
         """Bật/tắt streamer theo nguồn đang chọn (ghi âm/cài đặt)."""
+        # Gemini đứng đầu chuỗi ưu tiên: có khóa là streaming trước,
+        # bất kể nguồn đang chọn trong Cài đặt.
         want = (self.recorder.recording
                 and self.settings.online_enabled
                 and self.settings.stt_mode != "offline"
-                and online_ai.online_source_of(self.settings)
-                == "gemini_live")
+                and bool(self.settings.gemini_api_key.strip()))
         if want and self._gemini_streamer is None:
             if not self.settings.gemini_api_key.strip():
                 self._gemini_fallback = True
@@ -1960,6 +1991,8 @@ class MeetingApp:
                     ("gemini_fallback_audio", utts)),
             )
             self._gemini_streamer.start()
+            self._actual_online_source = "gemini_live"
+            self._online_fallback_reason = ""
             self._set_online_light("sending")
         elif not want and self._gemini_streamer is not None:
             self._gemini_streamer.stop()
@@ -2608,17 +2641,11 @@ class MeetingApp:
                 "cập nhật, hoặc bấm “Viết lại bằng AI” khi cần.")
 
     def _rewrite_via_gemini(self) -> bool:
-        return (self.settings.ai_provider == "gemini"
-                or online_ai.online_source_of(self.settings)
-                == "gemini_live")
+        return bool(self.settings.gemini_api_key.strip())
 
     def _auto_ai_online_ready(self) -> bool:
-        if self._rewrite_via_gemini():
-            # Có khóa Gemini dùng chung là sẵn sàng viết lại; việc chọn
-            # Gemini/nguồn streaming ở trên là lựa chọn của người dùng.
-            return bool(self.settings.gemini_api_key.strip())
-        key, _base, _proxy = online_ai.resolve_endpoint(self.settings)
-        return bool(self.settings.online_enabled and key)
+        return bool(self.settings.online_enabled
+                    and online_ai.priority_chain(self.settings))
 
     def _maybe_auto_rewrite(self) -> None:
         """Gọi định kỳ (poll/câu mới): chạy lượt tự viết lại nếu đủ điều kiện."""
@@ -2632,6 +2659,8 @@ class MeetingApp:
                     "không ghi đè.")
             return
         ready = self._auto_ai_online_ready()
+        # Trần lượt trong app chỉ chặn khi cả chuỗi đều là
+        # Groq/Cloudflare; còn Gemini thì vẫn thử Gemini trước.
         quota = True
         if ready and not self._rewrite_via_gemini():
             quota = online_ai.chat_quota_left()
@@ -2673,38 +2702,15 @@ class MeetingApp:
         self.ai_running = True
         self._set_auto_ai_status("Đang viết lại biên bản bằng AI...")
         self._set_online_light("sending")
-        settings = self.settings
-        if self._rewrite_via_gemini():
-            def worker() -> None:
-                try:
-                    text = ai_summary.rewrite_minutes_with_gemini(
-                        meeting_snapshot, settings.organization,
-                        settings.gemini_api_key, settings.gemini_model,
-                        on_model_used=lambda m: self.events.put(
-                            ("gemini_model_resolved", m)),
-                        current_minutes=current_minutes,
-                        new_segments=new_segments)
-                    self.events.put(("auto_ai_done", (meeting_id, text)))
-                except Exception as exc:
-                    self.events.put(("auto_ai_error", str(exc)))
-        else:
-            key, base_url, _proxy = online_ai.resolve_endpoint(settings)
-
-            def worker() -> None:
-                try:
-                    text = online_ai.rewrite_minutes_groq(
-                        meeting_snapshot,
-                        organization=settings.organization,
-                        place=settings.place,
-                        api_key=key,
-                        model=settings.groq_chat_model,
-                        base_url=base_url,
-                        client_id=settings.client_id,
-                        current_minutes=current_minutes,
-                        new_segments=new_segments)
-                    self.events.put(("auto_ai_done", (meeting_id, text)))
-                except Exception as exc:
-                    self.events.put(("auto_ai_error", str(exc)))
+        def worker() -> None:
+            try:
+                text, _source, _failures = self._rewrite_chain_text(
+                    meeting_snapshot,
+                    current_minutes=current_minutes,
+                    new_segments=new_segments)
+                self.events.put(("auto_ai_done", (meeting_id, text)))
+            except Exception as exc:
+                self.events.put(("auto_ai_error", str(exc)))
         threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_actions_panel(self) -> None:
@@ -2894,113 +2900,55 @@ class MeetingApp:
                 "Chưa có nội dung", "Cuộc họp chưa có nội dung phát biểu.")
             return
         self.sync_form()
-        if self._rewrite_via_gemini():
-            self._rewrite_with_gemini()
-        else:
-            self._rewrite_with_groq()
+        self._rewrite_with_chain()
 
-    def _rewrite_with_groq(self) -> None:
-        """Viết lại bằng nguồn API online miễn phí đang chọn (Cloudflare/Groq)."""
-        key, _base_url, _using_proxy = online_ai.resolve_endpoint(
-            self.settings)
-        if not self.settings.online_enabled or not key:
-            source = online_ai.online_source_label(self.settings)
-            if online_ai.online_source_of(self.settings) == "groq":
-                guide = (
-                    "Bạn đang chọn nguồn Groq (khóa cá nhân) nhưng chưa "
-                    "có khóa. Vào Cài đặt dán khóa Groq miễn phí (tạo tại "
-                    "console.groq.com/keys, không cần thẻ thanh toán), "
-                    "hoặc chuyển nguồn sang Cloudflare Workers AI (máy "
-                    "chủ chung) để dùng ngay không cần khóa riêng.")
-            else:
-                guide = (
-                    "Bạn đang chọn nguồn Cloudflare Workers AI (máy chủ "
-                    "chung) nhưng chưa có mã truy cập chung. Vào Cài đặt "
-                    "kiểm tra địa chỉ + mã truy cập máy chủ chung, hoặc "
-                    "chuyển nguồn sang Groq (khóa cá nhân).")
+    def _rewrite_with_chain(self) -> None:
+        """Viết lại theo chuỗi ưu tiên Gemini -> Groq -> Cloudflare."""
+        if not self._auto_ai_online_ready():
             messagebox.showinfo(
                 "Chưa bật AI online miễn phí",
-                f"Nguồn API đang chọn: {source}. {guide} "
-                "Máy cơ quan yếu không chạy AI cục bộ nữa; chưa có mạng "
-                "thì biên bản trực tiếp theo luật ở cột phải vẫn dùng và "
-                "xuất Word được.")
+                "Chưa có khóa/mã API nào hoặc AI online đang tắt. "
+                "Vào Cài đặt mục 1 dán khóa Gemini (ưu tiên 1), khóa "
+                "Groq (ưu tiên 2) hoặc kiểm tra mã Cloudflare "
+                "(ưu tiên 3). Chưa có mạng thì biên bản theo luật ở "
+                "cột phải vẫn dùng và xuất Word được.")
             self.open_settings()
             return
         self._run_rewrite_worker()
+
+    # Tên cũ giữ để tương thích, đều đi chuỗi ưu tiên.
+    def _rewrite_with_groq(self) -> None:
+        self._rewrite_with_chain()
+
+    def _rewrite_with_gemini(self) -> None:
+        self._rewrite_with_chain()
 
     def _run_rewrite_worker(self) -> None:
         self.ai_cancel = threading.Event()
         self.ai_running = True
         self.ai_button.configure(state="disabled")
-        source = online_ai.online_source_label(self.settings)
         self._open_ai_progress(
-            f"Đang viết lại biên bản bằng AI online miễn phí ({source})...")
-        meeting = self.meeting
-        settings = self.settings
+            "Đang viết lại biên bản theo thứ tự ưu tiên "
+            "Gemini -> Groq -> Cloudflare...")
+        meeting = copy.deepcopy(self.meeting)
         cancel = self.ai_cancel
-        key, base_url, _using_proxy = online_ai.resolve_endpoint(settings)
 
         def progress(done, total, message):
             self.events.put(("ai_progress", (done, total, message)))
 
         def worker() -> None:
             try:
-                text = online_ai.rewrite_minutes_groq(
-                    meeting,
-                    organization=settings.organization,
-                    place=settings.place,
-                    api_key=key,
-                    model=settings.groq_chat_model,
-                    progress=progress, cancel=cancel,
-                    base_url=base_url,
-                    client_id=settings.client_id)
+                text, _source, _failures = self._rewrite_chain_text(
+                    meeting, cancel=cancel, progress=progress)
                 self.events.put(("ai_done", text))
             except online_ai.RewriteCancelled:
                 self.events.put(("ai_cancelled", None))
             except Exception as exc:
-                if getattr(exc, "shared_busy", False):
-                    self.events.put(("shared_busy", None))
                 self.events.put(
                     ("ai_error",
                      f"Viết lại bằng AI online chưa được: {exc}\n\n"
                      "Biên bản trực tiếp theo luật ở cột phải vẫn nguyên "
-                     "vẹn, xuất Word được ngay. Có mạng lại thì bấm viết "
-                     "lại lần nữa."))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _rewrite_with_gemini(self) -> None:
-        if not self.settings.gemini_api_key.strip():
-            messagebox.showinfo(
-                "Chưa có khóa Gemini",
-                "Bạn đang chọn Gemini nhưng chưa nhập khóa API dùng "
-                "chung. Vào Cài đặt để nhập khóa, hoặc chuyển sang AI "
-                "online miễn phí (Cloudflare/Groq).")
-            self.open_settings()
-            return
-        if not messagebox.askyesno(
-                "Gửi nội dung cho AI",
-                "Toàn bộ bản chép lời sẽ được gửi tới Google Gemini để viết "
-                "lại thành biên bản chuẩn hành chính.\n\n"
-                "Chỉ tiếp tục nếu nội dung cuộc họp được phép gửi ra ngoài. "
-                "Tiếp tục?"):
-            return
-        self.ai_running = True
-        self.ai_button.configure(state="disabled")
-        self.set_status("Đang viết lại biên bản bằng Gemini...")
-        meeting = self.meeting
-        settings = self.settings
-
-        def worker() -> None:
-            try:
-                text = ai_summary.rewrite_minutes_with_gemini(
-                    meeting, settings.organization,
-                    settings.gemini_api_key, settings.gemini_model,
-                    on_model_used=lambda m: self.events.put(
-                        ("gemini_model_resolved", m)))
-                self.events.put(("ai_done", text))
-            except Exception as exc:
-                self.events.put(("ai_error", f"Viết lại bằng Gemini thất bại: {exc}"))
+                     "vẹn, xuất Word được ngay."))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3222,92 +3170,74 @@ class MeetingApp:
     def _check_groq(self, source: str, groq_key: str,
                     proxy_url: str, proxy_token: str,
                     gemini_key: str = "") -> None:
-        """Kiểm tra đúng nguồn API đang chọn trên dòng chuyển nguồn.
+        """Kiểm tra theo chuỗi ưu tiên Gemini -> Groq -> Cloudflare
+        bằng giá trị đang nhập trong Cài đặt (kể cả chưa Lưu).
 
-        Dùng giá trị đang hiện trong các ô nhập của Cài đặt (kể cả chưa
-        bấm Lưu) để người dùng thử ngay sau khi chuyển nguồn/dán khóa.
+        Nguồn đầu lỗi thì thử nguồn kế tiếp và báo rõ nguồn nào dùng
+        được, nguồn nào lỗi vì sao. Không hiện khóa trong thông báo.
         """
-        source = source if source in online_ai.ONLINE_SOURCES else "cloudflare"
-        label = online_ai.ONLINE_SOURCE_LABELS[source]
-        if source == "gemini_live":
-            entered_gemini = (gemini_key or "").strip()
+        attempts = []
+        if (gemini_key or "").strip():
+            attempts.append(("gemini_live", (gemini_key or "").strip(), ""))
+        if (groq_key or "").strip():
+            attempts.append(("groq", (groq_key or "").strip(),
+                             online_ai.GROQ_BASE))
+        if (proxy_token or "").strip():
+            url = (proxy_url or "").strip() or self.settings.proxy_url
+            attempts.append(("cloudflare", (proxy_token or "").strip(),
+                             url.rstrip("/") + "/v1"))
+        if not attempts:
             self.events.put((
                 "groq_status",
-                f"Đang kiểm tra kết nối {label} (bắt tay phiên "
-                "streaming, không gửi âm thanh)..."))
-
-            def gemini_worker() -> None:
-                try:
-                    model = gemini_live.check_gemini_live(entered_gemini)
-                except Exception as exc:
-                    self.events.put((
-                        "groq_status",
-                        f"Kiểm tra {label} chưa được: {exc}"))
-                    return
-                self.events.put((
-                    "groq_status",
-                    f"Kết nối {label} thành công (mô hình {model}). "
-                    "Chữ sẽ hiện ngay khi đang nói. "
-                    + online_ai.usage_summary("gemini_live")))
-
-            threading.Thread(target=gemini_worker, daemon=True).start()
+                "Chưa có khóa/mã nào để kiểm tra. Dán khóa Gemini "
+                "(ưu tiên 1), khóa Groq (ưu tiên 2) hoặc mã "
+                "Cloudflare (ưu tiên 3) rồi kiểm tra lại."))
             return
-        entered_key = (groq_key or "").strip()
-        if source == "groq":
-            key, base_url = entered_key, online_ai.GROQ_BASE
-            if not key:
-                self.events.put((
-                    "groq_status",
-                    "Đang chọn nguồn Groq (khóa cá nhân) nhưng ô khóa còn "
-                    "trống. Tạo khóa miễn phí tại console.groq.com/keys "
-                    "rồi dán vào ô \"Khóa API Groq cá nhân\", hoặc chuyển "
-                    "nguồn sang Cloudflare Workers AI (máy chủ chung)."))
-                return
-        else:
-            url = (proxy_url or "").strip() or self.settings.proxy_url
-            key = (proxy_token or "").strip()
-            base_url = url.rstrip("/") + "/v1"
-            if not key:
-                self.events.put((
-                    "groq_status",
-                    "Đang chọn nguồn Cloudflare Workers AI (máy chủ chung) "
-                    "nhưng chưa có mã truy cập chung. Kiểm tra địa chỉ + "
-                    "mã truy cập máy chủ chung trong Cài đặt, hoặc chuyển "
-                    "nguồn sang Groq (khóa cá nhân)."))
-                return
         self.events.put((
-            "groq_status", f"Đang kiểm tra kết nối {label}..."))
+            "groq_status",
+            "Đang kiểm tra theo thứ tự ưu tiên "
+            "Gemini -> Groq -> Cloudflare..."))
 
         def worker() -> None:
-            try:
-                models, rate_limit = online_ai.check_online(
-                    key, base_url=base_url,
-                    client_id=self.settings.client_id)
-            except Exception as exc:
-                hint = ""
-                if source == "groq" and entered_key:
-                    hint = (f" (khóa đã dán dài {len(entered_key)} ký tự, "
-                            f"bắt đầu bằng gsk_: "
-                            f"{'có' if entered_key.startswith('gsk_') else 'không'}; "
-                            "khóa Groq chuẩn dài khoảng 56 ký tự; "
-                            f"4 ký tự cuối app nhận: ...{entered_key[-4:]})")
+            failures = []
+            for src, key, base_url in attempts:
+                label = online_ai.ONLINE_SOURCE_LABELS[src]
+                try:
+                    if src == "gemini_live":
+                        model = gemini_live.check_gemini_live(key)
+                        detail = f"mô hình {model}, chữ hiện ngay khi nói"
+                        usage = online_ai.usage_summary(src)
+                    else:
+                        models, rate = online_ai.check_online(
+                            key, base_url=base_url,
+                            client_id=self.settings.client_id)
+                        detail = (
+                            "mô hình chép lời/viết lại "
+                            + ("đều có" if (
+                                self.settings.groq_stt_model in models
+                                and self.settings.groq_chat_model
+                                in models) else "chưa thấy đủ")
+                            + " trong gói Free")
+                        usage = online_ai.usage_summary(
+                            src, rate if src == "groq" else None)
+                except Exception as exc:
+                    failures.append(
+                        f"{label}: {online_ai.classify_online_error(str(exc), getattr(exc, 'status', 0))}")
+                    continue
+                self.events.put(("online_source", (
+                    src, "; ".join(failures))))
+                prefix = (f"{'; '.join(failures)} · đã chuyển dự phòng. "
+                          if failures else "")
                 self.events.put((
                     "groq_status",
-                    f"Kiểm tra {label} chưa được: {exc}{hint}"))
+                    f"{prefix}Kết nối {label} thành công ({detail}). "
+                    + usage))
                 return
-            stt_ok = self.settings.groq_stt_model in models
-            chat_ok = self.settings.groq_chat_model in models
             self.events.put((
                 "groq_status",
-                f"Kết nối {label} thành công. "
-                + ("Mô hình chép lời và viết lại đều có trong gói Free. "
-                   if stt_ok and chat_ok else
-                   f"Lưu ý: chép lời={'có' if stt_ok else 'không thấy'}, "
-                   f"viết lại={'có' if chat_ok else 'không thấy'} "
-                   "trong danh sách mô hình của nguồn này. ")
-                + online_ai.usage_summary(
-                    source,
-                    rate_limit if source == "groq" else None)))
+                "Kiểm tra chuỗi ưu tiên chưa được: "
+                + "; ".join(failures)
+                + ". App vẫn chép offline và dùng biên bản theo luật."))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3345,10 +3275,9 @@ class MeetingApp:
                  "không cần chờ: hãy tạo khóa Groq miễn phí của riêng "
                  "bạn (không cần thẻ thanh toán, không phát sinh phí) "
                  "rồi dán vào ô dưới. App sẽ lưu khóa riêng trên máy "
-                 "này (mã hóa) và chuyển nguồn API sang Groq (khóa cá "
-                 "nhân). Địa chỉ + mã máy chủ chung Cloudflare vẫn được "
-                 "giữ nguyên, bạn chuyển qua lại các nguồn trong Cài "
-                 "đặt bất cứ lúc nào.\n\n"
+                 "này (mã hóa). Thứ tự ưu tiên Gemini -> Groq -> "
+                 "Cloudflare nên khóa Groq sẽ được dùng trước máy chủ "
+                 "chung đang bận.\n\n"
                  "Các bước:\n"
                  "1. Bấm nút mở trang tạo khóa, đăng nhập Groq.\n"
                  "2. Bấm Create API Key, đặt tên bất kỳ, bấm Copy.\n"
@@ -3394,9 +3323,8 @@ class MeetingApp:
             self.transcriber.update_online_config(self._online_config())
             self._refresh_mode_badge()
             self.set_status(
-                "Đã lưu khóa Groq cá nhân và chuyển nguồn API sang Groq. "
-                "Muốn quay lại máy chủ chung Cloudflare, vào Cài đặt "
-                "chuyển dòng nguồn API.")
+                "Đã lưu khóa Groq cá nhân. Thứ tự ưu tiên "
+                "Gemini -> Groq -> Cloudflare được áp dụng ngay.")
             close()
 
         buttons = ctk.CTkFrame(dialog, fg_color="transparent")
@@ -3460,14 +3388,40 @@ class MeetingApp:
             return inner
 
         def field(parent, label_text, hint, value="",
-                  placeholder="", show=None):
+                  placeholder="", show=None, secret=False):
             ctk.CTkLabel(
                 parent, text=label_text, font=_font(12, bold=True),
                 text_color=TEXT).pack(anchor="w", pady=(8, 2))
-            widget = ctk.CTkEntry(
-                parent, fg_color=CARD_ALT, border_color=BORDER,
-                text_color=TEXT, placeholder_text=placeholder, show=show)
-            widget.pack(fill="x")
+            if secret:
+                # Khóa luôn che bằng dấu chấm mặc định; nút mắt chỉ
+                # hiện khi người dùng chủ động bấm, bấm lại là ẩn.
+                row = ctk.CTkFrame(parent, fg_color="transparent")
+                row.pack(fill="x")
+                widget = ctk.CTkEntry(
+                    row, fg_color=CARD_ALT, border_color=BORDER,
+                    text_color=TEXT, placeholder_text=placeholder,
+                    show="•")
+                widget.pack(side="left", fill="x", expand=True)
+                shown = {"value": False}
+
+                def toggle_secret():
+                    shown["value"] = not shown["value"]
+                    widget.configure(
+                        show="" if shown["value"] else "•")
+                    eye.configure(
+                        text="🙈 Ẩn" if shown["value"] else "👁 Hiện")
+
+                eye = ctk.CTkButton(
+                    row, text="👁 Hiện", width=76,
+                    fg_color=BTN_SOFT, hover_color=BTN_HOVER,
+                    text_color=TEXT, command=toggle_secret)
+                eye.pack(side="right", padx=(6, 0))
+            else:
+                widget = ctk.CTkEntry(
+                    parent, fg_color=CARD_ALT, border_color=BORDER,
+                    text_color=TEXT, placeholder_text=placeholder,
+                    show=show)
+                widget.pack(fill="x")
             if value:
                 widget.insert(0, value)
             ctk.CTkLabel(
@@ -3513,9 +3467,11 @@ class MeetingApp:
         # ---------- 1. Nguồn chép lời online ----------
         sec1 = section(
             1, "Nguồn chép lời online (miễn phí)",
-            "Có Wi-Fi thì app gửi âm thanh lên nguồn này để chép lời "
-            "nhanh và viết lại biên bản; mất mạng/hết hạn mức app tự "
-            "chuyển về chép offline trên máy, không mất nội dung.")
+            "Thứ tự ưu tiên cố định: 1 Gemini -> 2 Groq -> "
+            "3 Cloudflare -> offline/biên bản theo luật. Nguồn đầu "
+            "lỗi hoặc hết hạn mức, app tự chuyển nguồn kế tiếp và "
+            "huy hiệu góc trên hiện nguồn thật đang dùng kèm lý do "
+            "dự phòng. Điền khóa cho cả ba nguồn để dự phòng liền mạch.")
         online_var = switch(
             sec1, "Bật chép lời online khi có Wi-Fi",
             "Tắt khi họp nội dung nhạy cảm không được gửi ra ngoài: "
@@ -3524,18 +3480,19 @@ class MeetingApp:
         source_var = ctk.StringVar(
             value=online_ai.online_source_of(settings))
         source_cards = {
-            "cloudflare": (
-                "Cloudflare Workers AI (máy chủ chung) — khuyên dùng",
-                "Đã điền sẵn địa chỉ + mã chung, không cần khóa riêng. "
-                "Chép từng câu, chữ hiện sau mỗi câu nói."),
-            "groq": (
-                "Groq (khóa cá nhân)",
-                "Dùng khóa Groq miễn phí của riêng bạn, không phải "
-                "chờ máy chủ chung. Tạo khóa tại console.groq.com/keys."),
             "gemini_live": (
-                "Gemini Transcribe Live (streaming thật)",
-                "Chữ hiện dần ngay khi đang nói như phụ đề. Cần khóa "
-                "Gemini ở ô dùng chung bên dưới."),
+                "Ưu tiên 1 · Gemini Transcribe Live (streaming thật)",
+                "Chữ hiện dần ngay khi đang nói như phụ đề; cũng "
+                "viết lại biên bản trước tiên. Cần khóa Gemini ở ô "
+                "dùng chung bên dưới (luôn được che)."),
+            "groq": (
+                "Ưu tiên 2 · Groq (khóa cá nhân)",
+                "Gemini lỗi/hết hạn mức thì tự chuyển Groq. Tạo "
+                "khóa tại console.groq.com/keys."),
+            "cloudflare": (
+                "Ưu tiên 3 · Cloudflare Workers AI (máy chủ chung)",
+                "Groq cũng lỗi thì dùng máy chủ chung đã điền sẵn. "
+                "Cả ba đều lỗi mới về offline/biên bản theo luật."),
         }
         source_frames = {}
         for key, (title, desc) in source_cards.items():
@@ -3562,7 +3519,7 @@ class MeetingApp:
             "Dán khóa tạo tại console.groq.com/keys (không cần thẻ "
             "thanh toán). Khóa chỉ lưu trên máy này.",
             settings.groq_api_key, "Dán khóa Groq miễn phí (gsk_...)",
-            show="•")
+            secret=True)
         proxy_url_entry = field(
             source_frames["cloudflare"], "Địa chỉ máy chủ chung",
             "Đã điền sẵn khi cài app. Chỉ sửa khi người quản trị cấp "
@@ -3572,7 +3529,7 @@ class MeetingApp:
             source_frames["cloudflare"], "Mã truy cập chung",
             "Đã điền sẵn khi cài app. Chỉ sửa khi người quản trị cấp "
             "mã mới.", settings.proxy_token,
-            "Mã do người quản trị máy chủ cấp", show="•")
+            "Mã do người quản trị máy chủ cấp", secret=True)
         ctk.CTkLabel(
             source_frames["gemini_live"],
             text="Nguồn này dùng khóa Gemini dùng chung ở ngay dưới "
@@ -3614,12 +3571,13 @@ class MeetingApp:
 
         gemini_key_entry = field(
             sec1, "Khóa API Gemini dùng chung",
-            "Một khóa duy nhất dùng cho cả Gemini Transcribe Live "
-            "biên bản bằng Gemini. Chưa có thì tạo miễn phí tại "
-            "aistudio.google.com/apikey. Để trống nếu chỉ dùng "
-            "Cloudflare/Groq.",
+            "Một khóa duy nhất cho ưu tiên 1: Gemini Transcribe "
+            "Live và viết lại biên bản. Khóa luôn được che bằng dấu "
+            "chấm, chỉ hiện khi bạn bấm nút mắt; app không hiện khóa "
+            "trên huy hiệu/trạng thái/nhật ký. Chưa có thì tạo miễn "
+            "phí tại aistudio.google.com/apikey.",
             settings.gemini_api_key, "Dán khóa API Gemini miễn phí",
-            show="•")
+            secret=True)
         model_mode_labels = {
             "auto": "Tự động (khuyên dùng): chọn mô hình Flash "
                     "miễn phí tốt nhất",
@@ -3801,14 +3759,14 @@ class MeetingApp:
         adv_inner = ctk.CTkFrame(adv, fg_color="transparent")
         adv_inner.pack(fill="x", padx=14, pady=12)
         provider_labels = {
-            "auto": "Tự động theo nguồn chép lời ở mục 1 (khuyên dùng)",
-            "groq": "Luôn Cloudflare/Groq theo nguồn đã chọn",
-            "gemini": "Luôn Gemini (khóa dùng chung ở mục 1)",
+            "auto": "Chuỗi ưu tiên Gemini -> Groq -> Cloudflare (khuyên dùng)",
+            "groq": "Chuỗi ưu tiên Gemini -> Groq -> Cloudflare",
+            "gemini": "Chuỗi ưu tiên Gemini -> Groq -> Cloudflare",
         }
         provider_var = option(
             adv_inner, "AI viết lại biên bản dùng nguồn nào",
-            "Để Tự động: chọn nguồn streaming Gemini thì viết lại "
-            "bằng Gemini, còn lại dùng Cloudflare/Groq.",
+            "Mọi lựa chọn đều theo thứ tự ưu tiên cố định "
+            "Gemini -> Groq -> Cloudflare, lỗi tự chuyển nguồn sau.",
             provider_labels, settings.ai_provider)
         device_var = option(
             adv_inner, "Thiết bị chép offline",
@@ -3925,9 +3883,13 @@ class MeetingApp:
             self._apply_user_ui_scale(settings.ui_scale)
             self._refresh_mode_badge()
             self.refresh_minutes_panels(force=True)
+            self._actual_online_source = (
+                online_ai.first_priority_source(settings))
+            self._online_fallback_reason = ""
+            self._refresh_mode_badge()
             self.set_status(
-                "Đã lưu cài đặt. Nguồn API online: "
-                + online_ai.online_source_label(settings))
+                "Đã lưu cài đặt. Thứ tự ưu tiên API: "
+                "Gemini -> Groq -> Cloudflare.")
 
         buttons = ctk.CTkFrame(dialog, fg_color="transparent")
         buttons.pack(fill="x", padx=16, pady=(0, 14))
@@ -4162,6 +4124,17 @@ class MeetingApp:
             if len(self.meeting.segments) != \
                     self._minutes_render_count:
                 self._minutes_refresh_pending = True
+        elif kind == "online_source":
+            source, reason = payload
+            self._actual_online_source = source
+            self._online_fallback_reason = reason
+            self._render_mode_badge(
+                getattr(self, "_online_light", "idle"))
+            if reason and source:
+                self.set_status(
+                    f"⚠ {reason} · đang dùng dự phòng "
+                    f"{online_ai.ONLINE_SOURCE_LABELS.get(source, source)} "
+                    "theo thứ tự ưu tiên Gemini -> Groq -> Cloudflare.")
         elif kind == "segment":
             self._insert_segment(payload)
         elif kind == "gemini_partial":
@@ -4186,6 +4159,13 @@ class MeetingApp:
             self._gemini_fallback = True
             self._gemini_streamer = None
             self._set_partial_text("")
+            _next = next(
+                (item["source"] for item in
+                 online_ai.priority_chain(self.settings)
+                 if item["source"] != "gemini_live"), "")
+            self._actual_online_source = _next
+            self._online_fallback_reason = (
+                "Gemini " + online_ai.classify_online_error(str(payload)))
             self._set_online_light("error")
             buffered = list(self._gemini_utterance_buffer)
             self._gemini_utterance_buffer.clear()
@@ -4413,8 +4393,13 @@ class MeetingApp:
                     self._set_minutes_text(text)
                     model_note = (
                         f" ({self.settings.gemini_model_resolved})"
-                        if self._rewrite_via_gemini()
+                        if self._actual_online_source == "gemini_live"
                         and self.settings.gemini_model_resolved else "")
+                    if self._actual_online_source:
+                        model_note += (
+                            " · nguồn: " + online_ai.ONLINE_SOURCE_LABELS.get(
+                                self._actual_online_source,
+                                self._actual_online_source))
                     self._set_auto_ai_status(
                         "Đã cập nhật biên bản bằng AI" + model_note
                         + " lúc " + datetime.now().strftime("%H:%M")
@@ -4438,7 +4423,7 @@ class MeetingApp:
             reason = online_ai.classify_online_error(str(payload))
             clean = (f"AI online chưa viết lại được ({reason}). "
                      "Biên bản hiện tại vẫn giữ nguyên; thử lại sau "
-                     "ít phút hoặc đổi nguồn API trong Cài đặt.")
+                     "ít phút hoặc kiểm tra khóa trong Cài đặt.")
             self.set_status(clean)
             messagebox.showerror("Không viết lại được biên bản", clean)
         elif kind == "groq_status":
