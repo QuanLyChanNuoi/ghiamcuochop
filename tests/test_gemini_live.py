@@ -278,9 +278,17 @@ class GainCountersWatchdogTest(unittest.TestCase):
             loud = (0.3 * np.sin(
                 np.linspace(0, 80, 16000 * 2))).astype(np.float32)
             streamer.feed(loud)
-            streamer._speech_seconds = 2.0
-            streamer._first_speech_at = time.monotonic() - 9
-            self.assertTrue(streamer._check_no_text_watchdog())
+            # Tiếng nói đã gửi trong phiên này, phiên mở đã lâu:
+            # lần đầu nối lại phiên mới, lần hai mới dự phòng hẳn.
+            streamer._session_speech_sent = 2.0
+            streamer._session_started = time.monotonic() - 9
+            self.assertEqual(streamer._check_no_text_watchdog(),
+                             "no_text_reconnect")
+            self.assertFalse(self.fallbacks)
+            streamer._session_speech_sent = 2.0
+            streamer._session_started = time.monotonic() - 9
+            self.assertEqual(streamer._check_no_text_watchdog(),
+                             "fallback")
             self.assertTrue(self.fallbacks)
             self.assertTrue(self.sliced)
             audio, start, end = self.sliced[0]

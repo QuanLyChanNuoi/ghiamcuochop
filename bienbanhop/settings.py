@@ -123,6 +123,12 @@ class Settings:
     # Gemini ở gemini_api_key, chữ hiện ngay khi đang nói).
     # Chuyển nguồn không xóa địa chỉ/mã/khóa của nguồn còn lại.
     online_source: str = "cloudflare"  # cloudflare | groq | gemini_live
+    # Nguồn người dùng TỰ chọn trong Cài đặt (đổi thẻ nguồn rồi Lưu):
+    # nguồn đó được dùng trước ngay từ câu kế tiếp, lỗi thì dự phòng
+    # theo thứ tự còn lại. Rỗng = tự động theo ưu tiên cố định
+    # Gemini -> Groq -> Cloudflare. Tách khỏi online_source (giá trị
+    # mặc định cũ "cloudflare") để mặc định không phá thứ tự ưu tiên.
+    online_preferred_source: str = ""
     groq_api_key: str = ""
     groq_stt_model: str = "whisper-large-v3-turbo"
     groq_chat_model: str = "qwen/qwen3.8-27b"
@@ -153,6 +159,9 @@ class Settings:
         if self.online_source not in ("cloudflare", "groq", "gemini_live"):
             self.online_source = "groq" if self.use_personal_api else "cloudflare"
         self.use_personal_api = self.online_source == "groq"
+        if self.online_preferred_source not in (
+                "", "cloudflare", "groq", "gemini_live"):
+            self.online_preferred_source = ""
         if not self.proxy_url:
             self.proxy_url = DEFAULT_PROXY_URL
         if not self.proxy_token:

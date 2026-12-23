@@ -60,6 +60,11 @@ CONNECT_TIMEOUT_SEC = 10.0
 # coi như streaming không trả chữ: báo chẩn đoán và chuyển dự phòng
 # thay vì để panel chép lời trống im lặng (lỗi v1.0.69).
 NO_TEXT_TIMEOUT_SEC = 8.0
+# Phiên rớt liên tiếp mà không nhận được chữ nào thì mới chuyển dự
+# phòng hẳn; rớt một lần (mạng chập, goAway) thì tự nối lại, giữ
+# đệm âm thanh + chữ tạm, không "mất Gemini" giữa buổi họp.
+MAX_DROPS_WITHOUT_TEXT = 3
+RECONNECT_BACKOFF_SEC = (1.0, 2.0, 4.0, 8.0)
 SPEECH_RMS = 0.01          # ngưỡng coi là có tiếng nói trong khối 100ms
 SPEECH_SECONDS_NEEDED = 1.0
 
@@ -455,6 +460,17 @@ class GeminiLiveStreamer:
         self._last_text_at = 0.0       # mốc monotonic chữ gần nhất
         self._no_text_reported = False
         self._dead = False  # fallback hẳn: không tự nối lại nữa
+        # Ổn định phiên: thế hệ phiên (luồng nhận cũ không phát chữ
+        # trùng), cờ phiên chết do luồng nhận báo, đếm rớt không chữ.
+        self._generation = 0
+        self._session_dead = threading.Event()
+        self._rotate_requested = threading.Event()
+        self._drops_without_text = 0
+        self._no_text_reconnects = 0
+        self._session_text_received = False
+        self._session_speech_sent = 0.0
+        self._last_committed_text = ""
+        self._last_committed_at = 0.0
         self.on_fallback_audio = on_fallback_audio
         self.log_path = log_path or debug_log_path()
         # Bộ đếm chẩn đoán hiện trực tiếp trên dòng trạng thái.
@@ -552,14 +568,16 @@ class GeminiLiveStreamer:
                 if not self._first_speech_at:
                     self._first_speech_at = time.monotonic()
             try:
-                self._queue.put_nowait(float_to_pcm16(chunk))
+                self._queue.put_nowait(
+                    (float_to_pcm16(chunk), rms >= SPEECH_RMS))
             except queue.Full:
                 # Đệm đầy (mất mạng lâu): bỏ đoạn cũ nhất, giữ đoạn
                 # mới để khi nối lại chữ bám sát cuộc họp; phần bị bỏ
                 # vẫn còn trong WAV cho lượt chép lại cuối buổi.
                 try:
                     self._queue.get_nowait()
-                    self._queue.put_nowait(float_to_pcm16(chunk))
+                    self._queue.put_nowait(
+                        (float_to_pcm16(chunk), rms >= SPEECH_RMS))
                 except queue.Empty:
                     pass
 
@@ -572,6 +590,7 @@ class GeminiLiveStreamer:
     def stop(self) -> None:
         """Dừng sạch: chốt chữ tạm còn dở, đóng phiên."""
         self._stopped.set()
+        self._generation += 1  # luồng nhận cũ không phát chữ nữa
         self._commit_partial()
         ws = self._ws
         if ws is not None:
@@ -624,109 +643,207 @@ class GeminiLiveStreamer:
                 if failures >= 3 or any(
                         word in str(exc) for word in
                         ("từ chối khóa", "hết hạn mức")):
-                    self.healthy = False
-                    self.on_fallback(str(exc))
+                    self._fallback_now(str(exc))
                     return
                 self.on_status(
                     f"Gemini Live chưa kết nối được ({exc}); đang thử "
                     f"lại, âm thanh vẫn ghi xuống máy...")
-                self._stopped.wait(3.0)
+                backoff = RECONNECT_BACKOFF_SEC[
+                    min(failures - 1, len(RECONNECT_BACKOFF_SEC) - 1)]
+                self._stopped.wait(backoff)
                 continue
             failures = 0
             self._ws = ws
             self.healthy = True
+            self._generation += 1
+            generation = self._generation
+            self._session_dead.clear()
+            self._rotate_requested.clear()
+            self._session_text_received = False
+            self._session_speech_sent = 0.0
+            # Sau bắt tay phải bỏ timeout 10 giây của handshake:
+            # để nguyên thì recv() ném timeout sau ~10 giây im lặng,
+            # luồng nhận chết lặng, người gửi vẫn gửi vào phiên đã
+            # chết và Gemini "mất" ngay sau khi bấm ghi âm.
+            try:
+                ws.settimeout(1.0)
+            except Exception:
+                pass
             mode_label = "khóa riêng"
             self.on_status(
                 f"🌐 Đang chép lời streaming thật bằng Gemini "
                 f"({mode_label}, {self.model}) - chữ hiện ngay khi "
                 "đang nói.")
+            # Chữ tạm của phiên trước còn dở: hiện lại ngay, không
+            # để dòng chữ đang nghe biến mất khi nối lại.
+            with self._lock:
+                partial = self._partial_text.strip()
+                partial_start = self._partial_start
+            if partial:
+                self.on_partial(partial, partial_start)
             self._receiver = threading.Thread(
-                target=self._receive_loop, args=(ws,), daemon=True,
-                name="gemini-live-recv")
+                target=self._receive_loop, args=(ws, generation),
+                daemon=True, name="gemini-live-recv")
             self._receiver.start()
+            outcome = "rotate"
             try:
-                self._send_loop(ws)
+                outcome = self._send_loop(ws, generation)
             except Exception as exc:
                 if self._stopped.is_set():
                     return
-                self.healthy = False
-                self.on_status(
-                    "Phiên Gemini Live bị ngắt "
-                    f"({_friendly_error(exc)}); đang nối lại, âm "
-                    "thanh được đệm lại...")
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-                self._stopped.wait(1.0)
-                continue
+                outcome = "dropped"
+                drop_reason = _friendly_error(exc)
+            else:
+                drop_reason = ""
+            try:
+                ws.close()
+            except Exception:
+                pass
             if self._stopped.is_set() or self._dead:
                 return
-            # Xoay phiên theo lịch (trước hạn 10 phút): vòng lặp mở
-            # phiên mới kèm handle nối phiên, đệm âm thanh giữ nguyên.
-            self.on_status(
-                "Đang nối phiên Gemini Live mới (phiên cũ sắp hết "
-                "10 phút), chữ vẫn hiện liên tục...")
-
-    def _send_loop(self, ws) -> None:
-        while not self._stopped.is_set():
-            if time.monotonic() - self._session_started >= self.rotate_sec:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-                return
-            if self._check_no_text_watchdog():
-                return  # đã báo fallback, dừng phiên streaming
-            try:
-                chunk = self._queue.get(timeout=0.5)
-            except queue.Empty:
+            if outcome == "rotate":
+                # Xoay phiên theo lịch/goAway: mở phiên mới kèm
+                # handle nối phiên, đệm âm thanh + chữ tạm giữ nguyên.
+                self.on_status(
+                    "Đang nối phiên Gemini Live mới, chữ vẫn hiện "
+                    "liên tục...")
                 continue
-            ws.send(json.dumps(build_audio_message(chunk)))
-            self.sent_seconds += CHUNK_SAMPLES / SAMPLE_RATE
+            if outcome == "no_text_reconnect":
+                self.on_status(
+                    "Gemini Live nhận tiếng nhưng chưa trả chữ; đang "
+                    "nối lại phiên mới, âm thanh được đệm lại...")
+                continue
+            # Phiên rớt thật: nối lại với backoff, chỉ chuyển dự
+            # phòng hẳn khi rớt liên tiếp mà không có chữ nào.
+            self.healthy = False
+            if self._session_text_received:
+                self._drops_without_text = 0
+            else:
+                self._drops_without_text += 1
+            self._log("session_dropped", reason=drop_reason[:120],
+                      drops=self._drops_without_text)
+            if self._drops_without_text >= MAX_DROPS_WITHOUT_TEXT:
+                self._fallback_now(
+                    "Phiên Gemini Live bị ngắt liên tục "
+                    f"({drop_reason or 'mất kết nối'}) và không trả "
+                    "chữ. App tự chuyển về chép từng câu dự phòng; "
+                    "phần đã nói vẫn còn trong file ghi âm.")
+                return
+            self.on_status(
+                "Phiên Gemini Live bị ngắt"
+                + (f" ({drop_reason})" if drop_reason else "")
+                + "; đang nối lại, âm thanh được đệm lại, chữ tạm "
+                  "được giữ nguyên...")
+            backoff = RECONNECT_BACKOFF_SEC[
+                min(self._drops_without_text,
+                    len(RECONNECT_BACKOFF_SEC) - 1)]
+            self._stopped.wait(backoff)
 
-    def _check_no_text_watchdog(self) -> bool:
-        """True nếu streaming có tiếng mà không trả chữ: chuyển dự phòng."""
-        if self._no_text_reported or self._last_text_at:
-            return False
-        if self._speech_seconds < SPEECH_SECONDS_NEEDED:
-            return False
-        if not self._first_speech_at:
-            return False
-        if time.monotonic() - self._first_speech_at < NO_TEXT_TIMEOUT_SEC:
-            return False
-        self._no_text_reported = True
+    def _fallback_now(self, reason: str) -> None:
+        """Chuyển dự phòng hẳn, kèm phát lại âm thanh đã đệm."""
+        if self._dead:
+            return
         self._dead = True
         self.healthy = False
+        self._log("fallback", reason=reason[:160])
+        if self.on_fallback_audio is not None:
+            try:
+                utterances = slice_speech_utterances(
+                    self._ring, self._ring_start_sec)
+                if utterances:
+                    self.on_fallback_audio(utterances)
+            except Exception:
+                pass
+        self.on_fallback(reason)
+
+    def _send_loop(self, ws, generation: int = 0) -> str:
+        """Gửi âm thanh; trả rotate|no_text_reconnect|dropped."""
+        while not self._stopped.is_set():
+            if generation and generation != self._generation:
+                return "dropped"
+            if self._rotate_requested.is_set():
+                return "rotate"
+            if self._session_dead.is_set():
+                return "dropped"
+            if time.monotonic() - self._session_started >= self.rotate_sec:
+                return "rotate"
+            watchdog = self._check_no_text_watchdog()
+            if watchdog:
+                return watchdog
+            try:
+                item = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if isinstance(item, tuple):
+                chunk, is_speech = item
+            else:  # tương thích đệm cũ
+                chunk, is_speech = item, False
+            ws.send(json.dumps(build_audio_message(chunk)))
+            self.sent_seconds += CHUNK_SAMPLES / SAMPLE_RATE
+            if is_speech:
+                self._session_speech_sent += CHUNK_SAMPLES / SAMPLE_RATE
+        return "dropped"
+
+    def _check_no_text_watchdog(self) -> str:
+        """"" nếu ổn; "no_text_reconnect" nối lại một lần trước khi
+        "fallback" hẳn. Chỉ tính tiếng nói ĐÃ GỬI trong phiên này
+        và thời gian từ lúc phiên mở/chữ gần nhất: trước đây tiếng
+        nói đệm trước khi kết nối xong cũng tính, nên kết nối chậm
+        là watchdog bắn ngay khi vừa bấm ghi, Gemini biến mất."""
+        if self._no_text_reported:
+            return ""
+        if self._session_speech_sent < SPEECH_SECONDS_NEEDED:
+            return ""
+        anchor = max(self._session_started, self._last_text_at)
+        if not anchor:
+            return ""
+        if time.monotonic() - anchor < NO_TEXT_TIMEOUT_SEC:
+            return ""
+        if self._session_text_received:
+            # Đã có chữ trong phiên này mà im lặng lâu: có thể chỉ
+            # là khoảng lặng họp; không giết phiên đang tốt.
+            return ""
         self._log("watchdog_no_text", model=self.model,
                   sent_seconds=round(self.sent_seconds, 1),
                   received=self.received_messages,
                   types=self.message_types,
                   gain=round(self._gain, 2),
                   rms=round(self.last_rms, 4),
-                  peak=round(self.last_peak, 4))
-        if self.on_fallback_audio is not None:
-            try:
-                utterances = slice_speech_utterances(
-                    self._ring, self._ring_start_sec)
-                self._log("fallback_slice", utterances=len(utterances))
-                if utterances:
-                    self.on_fallback_audio(utterances)
-            except Exception:
-                pass
-        self.on_fallback(
+                  peak=round(self.last_peak, 4),
+                  reconnects=self._no_text_reconnects)
+        if self._no_text_reconnects < 1:
+            self._no_text_reconnects += 1
+            return "no_text_reconnect"
+        self._no_text_reported = True
+        self._fallback_now(
             "Gemini Live đã kết nối và nhận tiếng nói nhưng "
-            f"{NO_TEXT_TIMEOUT_SEC:.0f} giây không trả chữ nào "
-            "(mô hình/phiên streaming không gửi bản chép lời). "
-            "App tự chuyển về chép từng câu dự phòng để chữ vẫn "
-            "hiện; phần đã nói vẫn còn trong file ghi âm.")
-        return True
+            f"{NO_TEXT_TIMEOUT_SEC:.0f} giây không trả chữ nào, "
+            "kể cả sau khi nối lại phiên mới. App tự chuyển về "
+            "chép từng câu dự phòng để chữ vẫn hiện; phần đã nói "
+            "vẫn còn trong file ghi âm.")
+        return "fallback"
 
-    def _receive_loop(self, ws) -> None:
+    def _receive_loop(self, ws, generation: int = 0) -> None:
         while not self._stopped.is_set():
+            if generation and generation != self._generation:
+                return  # phiên cũ: không phát chữ trùng
             try:
                 raw = ws.recv()
-            except Exception:
+            except Exception as exc:
+                # Timeout recv là bình thường lúc im lặng: chờ tiếp,
+                # tuyệt đối không chết lặng như trước.
+                if isinstance(exc, TimeoutError) or \
+                        "timeout" in type(exc).__name__.lower() or \
+                        "timed out" in str(exc).lower():
+                    continue
+                if generation == self._generation:
+                    # Báo cho luồng gửi biết phiên đã chết để nối
+                    # lại ngay thay vì gửi vào hư không.
+                    self._session_dead.set()
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
                 return
             if not raw:
                 continue
@@ -746,10 +863,16 @@ class GeminiLiveStreamer:
                 self.message_types[kind] = \
                     self.message_types.get(kind, 0) + 1
                 if kind == "interim":
+                    self._session_text_received = True
+                    self._drops_without_text = 0
                     self._set_interim(str(data))
                 elif kind == "partial":
+                    self._session_text_received = True
+                    self._drops_without_text = 0
                     self._append_partial(str(data))
                 elif kind == "final":
+                    self._session_text_received = True
+                    self._drops_without_text = 0
                     self._append_partial(str(data))
                     self._commit_partial()
                 elif kind == "turn_complete":
@@ -757,12 +880,16 @@ class GeminiLiveStreamer:
                 elif kind == "resumption":
                     self._resumption_handle = str(data)
                 elif kind == "go_away":
-                    # Máy chủ sắp đóng: đóng trước để vòng gửi nối
-                    # phiên mới ngay, đệm âm thanh không mất.
+                    # Máy chủ sắp đóng: giữ chữ tạm + đệm, đóng để
+                    # vòng gửi nối phiên mới ngay (xoay phiên).
+                    self._log("go_away")
                     try:
                         ws.close()
                     except Exception:
                         pass
+                    if generation == self._generation:
+                        self._rotate_requested.set()
+                        self._session_dead.set()
                     return
                 elif kind == "error":
                     server_text = json.dumps(
@@ -811,6 +938,12 @@ class GeminiLiveStreamer:
             start = self._partial_start
             self._partial_text = ""
         if text:
+            now = time.monotonic()
+            if text == self._last_committed_text and \
+                    now - self._last_committed_at < 30.0:
+                return  # phiên nối lại gửi trùng câu đã chốt
+            self._last_committed_text = text
+            self._last_committed_at = now
             self.final_count += 1
             self._log("final", chars=len(text),
                       interim=self.interim_count,

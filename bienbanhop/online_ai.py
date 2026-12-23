@@ -120,6 +120,33 @@ def classify_online_error(message: str, status: int = 0) -> str:
     return "lỗi không xác định"
 
 
+def error_kind(message: str, status: int = 0) -> str:
+    """Loại lỗi cho bộ điều phối nguồn: lỗi rõ ràng hay tạm thời.
+
+    "quota"/"auth"/"shared_busy"/"model_gone" là lỗi rõ ràng: nguồn
+    đó chắc chắn chưa dùng lại được ngay, lùi nguồn lập tức. Còn lại
+    là "transient" (mạng chập chờn, máy chủ 5xx...): phải hỏng liên
+    tiếp mới lùi, tránh nhảy nguồn vì một cú chập.
+    """
+    reason = classify_online_error(message, status)
+    return {
+        "hết hạn mức miễn phí": "quota",
+        "khóa/mã truy cập không đúng": "auth",
+        "API dùng chung đang bận": "shared_busy",
+        "mô hình AI không còn dùng được": "model_gone",
+    }.get(reason, "transient")
+
+
+def cooldown_for_kind(kind: str) -> float:
+    """Thời gian cho nguồn nghỉ theo loại lỗi (giây)."""
+    return {
+        "quota": 3600.0,
+        "auth": 3600.0,
+        "shared_busy": 600.0,
+        "model_gone": 3600.0,
+    }.get(kind, 30.0)
+
+
 def _redact_secrets(text: str) -> str:
     """Xóa mọi dạng khóa khỏi nhật ký/trạng thái trước khi ghi/hiện."""
     text = re.sub(r"AIza[\w\-]{10,}", "AIza•••", str(text or ""))
@@ -277,25 +304,48 @@ def mask_secret(value: str) -> str:
     return "••••••••" if (value or "").strip() else ""
 
 
-def run_priority_chain(attempts):
+def run_priority_chain(attempts, router=None):
     """Thử lần lượt (source, label, hàm) theo thứ tự đã sắp ưu tiên.
 
+    Có ``router`` (source_router.SourceRouter) thì thứ tự theo nguồn
+    dính trước, nguồn đang nghỉ bị bỏ qua, và kết quả được ghi vào
+    bộ điều phối để lần sau không thử lại nguồn vừa hỏng (trước đây
+    mỗi lượt viết lại biên bản đều thử Gemini hỏng trước, chờ hết
+    giờ rồi mới tới Groq, huy hiệu nhảy qua lại). Thứ tự được chụp
+    một lần lúc bắt đầu: đổi nguồn giữa chừng không ảnh hưởng lượt
+    đang chạy.
     Trả (kết quả, source đã dùng, [(source, lý do lỗi đã phân loại)]).
     Hết chuỗi mới ném OnlineAIError tóm tắt cả chuỗi để tầng trên
     chuyển offline/biên bản theo luật.
     """
+    if router is not None:
+        by_source = {source: (source, label, fn)
+                     for source, label, fn in attempts}
+        ordered = [by_source[s] for s in router.order(
+            allowed=set(by_source)) if s in by_source]
+        # Mọi nguồn đều đang nghỉ: vẫn thử theo ưu tiên thay vì bỏ
+        # cuộc ngay (viết lại biên bản không gấp như chép từng câu).
+        attempts = ordered or attempts
     failures = []
     for source, _label, fn in attempts:
         try:
-            return fn(), source, failures
+            result = fn()
         except RewriteCancelled:
             raise
         except Exception as exc:
-            failures.append(
-                (source, classify_online_error(str(exc),
-                                               getattr(exc, "status", 0))))
+            reason = classify_online_error(
+                str(exc), getattr(exc, "status", 0))
+            failures.append((source, reason))
             log_online_error(f"{source}: {exc}",
                              getattr(exc, "status", 0))
+            if router is not None:
+                kind = error_kind(str(exc), getattr(exc, "status", 0))
+                router.record_failure(
+                    source, kind, reason, cooldown_for_kind(kind))
+            continue
+        if router is not None:
+            router.record_success(source)
+        return result, source, failures
     detail = "; ".join(f"{src}: {reason}" for src, reason in failures)
     raise OnlineAIError(
         "Cả chuỗi API ưu tiên đều chưa dùng được "
@@ -466,7 +516,8 @@ def badge_usage_text(settings, usage: dict | None = None,
 def badge_text(settings, state: str = "idle",
                usage: dict | None = None, phase: bool = True,
                compact: bool = False, actual_source: str = "",
-               fallback_reason: str = "") -> str:
+               fallback_reason: str = "",
+               router_status: str = "") -> str:
     """Chữ huy hiệu góc trên: LUÔN có trạng thái + nguồn/mô hình +
     lượt dùng miễn phí, kể cả khi đang gửi/kiểm tra/lỗi/offline.
 
@@ -497,7 +548,11 @@ def badge_text(settings, state: str = "idle",
         suffix = ("chưa bật AI online trong Cài đặt"
                   if not getattr(settings, "online_enabled", False)
                   else "chưa có khóa/mã API nào")
-    if fallback_reason:
+    if router_status:
+        # "Đang dùng X · dự phòng Y sẵn sàng" rõ hơn lý do dự phòng
+        # đổi theo từng câu (nguyên nhân huy hiệu nhảy chữ).
+        suffix = router_status
+    elif fallback_reason:
         suffix = f"dự phòng do {fallback_reason}"
     if compact:
         # Màn hình 13.3 inch: rút gọn nhưng vẫn đủ trạng thái +
@@ -514,7 +569,8 @@ def badge_text(settings, state: str = "idle",
         usage_text = badge_usage_text(settings, usage, source).replace(
             "hôm nay chép ", "chép ").replace(
             "hôm nay đã streaming ", "streaming ")
-        tail = f" · {suffix}" if fallback_reason else ""
+        tail = f" · {suffix}" if (fallback_reason
+                                   or router_status) else ""
         return f"  {short_status} · {model} · {usage_text}{tail}  "
     return (f"  {status} · {badge_model_label(settings, source)} · "
             f"{badge_usage_text(settings, usage, source)} · {suffix}  ")

@@ -272,11 +272,20 @@ class GeminiLiveParsingTest(unittest.TestCase):
             "fake", on_partial=lambda *a: None,
             on_final=lambda *a: None, on_status=lambda *a: None,
             on_fallback=reasons.append, clock=lambda: 0.0)
-        # 2 giây tiếng nói rõ, mốc bắt đầu lùi quá hạn chờ.
+        # 2 giây tiếng nói đã gửi trong phiên, phiên mở quá hạn chờ:
+        # nối lại một lần trước, vẫn không chữ mới dự phòng hẳn.
         streamer.feed(np.full(16000 * 2, 0.3, dtype=np.float32))
-        streamer._first_speech_at = (
+        streamer._session_speech_sent = 2.0
+        streamer._session_started = (
             time.monotonic() - gemini_live.NO_TEXT_TIMEOUT_SEC - 1)
-        self.assertTrue(streamer._check_no_text_watchdog())
+        self.assertEqual(streamer._check_no_text_watchdog(),
+                         "no_text_reconnect")
+        self.assertEqual(len(reasons), 0)
+        streamer._session_speech_sent = 2.0
+        streamer._session_started = (
+            time.monotonic() - gemini_live.NO_TEXT_TIMEOUT_SEC - 1)
+        self.assertEqual(streamer._check_no_text_watchdog(),
+                         "fallback")
         self.assertEqual(len(reasons), 1)
         self.assertIn("không trả chữ", reasons[0])
         # Đã có chữ thì watchdog không kích hoạt.
@@ -286,7 +295,9 @@ class GeminiLiveParsingTest(unittest.TestCase):
             on_fallback=reasons.append, clock=lambda: 0.0)
         streamer2.feed(np.full(16000 * 2, 0.3, dtype=np.float32))
         streamer2._append_partial("đã có chữ")
-        streamer2._first_speech_at = time.monotonic() - 60
+        streamer2._session_text_received = True
+        streamer2._session_speech_sent = 2.0
+        streamer2._session_started = time.monotonic() - 60
         self.assertFalse(streamer2._check_no_text_watchdog())
 
 

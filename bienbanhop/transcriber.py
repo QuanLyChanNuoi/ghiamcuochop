@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from . import online_ai
 from .audio import Utterance
 from .models import Segment
+from .source_router import SourceRouter
 
 MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo"]
 
@@ -277,6 +278,11 @@ class _Job:
     utterance: Utterance
     submitted_at: float
     fast_local: bool = False  # dự phòng khi online chết: beam 1, mô hình nhẹ
+    # Chụp thứ tự nguồn + cấu hình lúc nhận câu: đổi nguồn giữa
+    # chừng (tự động hay người dùng chọn) không ảnh hưởng câu đang
+    # chép, câu kế tiếp mới dùng nguồn mới; hàng đợi không mất câu.
+    online_order: tuple = ()
+    online_cfg: dict | None = None
 
 
 class StreamingTranscriber:
@@ -308,6 +314,10 @@ class StreamingTranscriber:
         self.on_source = on_source
         self.actual_source = ""
         self.fallback_reason = ""
+        # Bộ điều phối nguồn dính: chống nhảy Groq<->Cloudflare mỗi
+        # khi nguồn lỗi hết 30 giây nghỉ rồi lại được thử và hỏng.
+        self.router = SourceRouter()
+        self._probe_running = False
         self._source_cooldown_until: dict[str, float] = {}
         self._shared_busy_notified = False
         self.model_name = "large-v3-turbo"
@@ -342,14 +352,54 @@ class StreamingTranscriber:
         self._last_online_error = ""
         self._shared_busy_notified = False
         self._backlog_hint_at = -1e9
+        # Buổi họp mới: nguồn dính sạch theo ưu tiên/nguồn tự chọn.
+        # Giao diện có thể đưa bộ điều phối dùng chung (cả viết lại
+        # biên bản) qua online_config["router"].
+        shared = (online_config or {}).get("router")
+        if shared is not None:
+            self.router = shared
+        # Giữ cả Gemini trong bộ điều phối dùng chung (chép từng
+        # câu chỉ dùng Groq/Cloudflare, nhưng huy hiệu/viết lại
+        # cần trạng thái Gemini để không nhảy nguồn).
+        union = (online_config or {}).get("all_sources") or \
+            [item["source"] for item in self._chain()]
+        self.router.reset(
+            union,
+            preferred=(online_config or {}).get(
+                "preferred_source", ""))
+        self.actual_source = self.router.sticky
+        self.fallback_reason = ""
 
     def update_online_config(self, online_config: dict | None) -> None:
-        """Đổi đường online giữa buổi ghi (vd vừa lưu khóa cá nhân)."""
+        """Đổi đường online giữa buổi ghi, áp dụng ngay câu kế tiếp.
+
+        Không xóa sạch trạng thái nghỉ như trước: xóa sạch làm nguồn
+        vừa hỏng được thử lại ngay và vòng nhảy nguồn bắt đầu lại.
+        Chỉ nguồn nào đổi khóa/địa chỉ mới được thử lại; người dùng
+        tự chọn nguồn thì nguồn đó thành nguồn dính ngay lập tức.
+        Câu đang chép giữ nguyên thứ tự đã chụp lúc nhận câu.
+        """
+        old_chain = {item["source"]: item for item in self._chain()}
         self.online_config = online_config
-        self._online_cooldown_until = 0.0
-        self._source_cooldown_until = {}
-        self._last_online_error = ""
+        shared = (online_config or {}).get("router")
+        if shared is not None:
+            self.router = shared
+        new_chain = self._chain()
+        self.router.set_sources(
+            (online_config or {}).get("all_sources")
+            or [item["source"] for item in new_chain])
+        for item in new_chain:
+            old = old_chain.get(item["source"])
+            if old is None or old.get("api_key") != item.get("api_key") \
+                    or old.get("base_url") != item.get("base_url"):
+                self.router.clear_down(item["source"])
+                self._source_cooldown_until.pop(item["source"], None)
+        preferred = (online_config or {}).get("preferred_source", "")
+        if preferred and preferred != self.router.preferred:
+            self.router.manual_select(preferred)
         self._shared_busy_notified = False
+        if self.router.sticky:
+            self._note_actual_source(self.router.sticky, "")
 
     def flush(self) -> None:
         """Không còn đoạn gom online: mọi câu đã được gửi ngay khi dứt lời."""
@@ -412,6 +462,13 @@ class StreamingTranscriber:
                 STUCK_JOB_SEC, self._unblock_if_stuck, args=(job.seq,))
             watchdog.daemon = True
             watchdog.start()
+            # Ranh giới câu: chụp thứ tự nguồn cho câu này và xét
+            # kiểm tra nhẹ nguồn ưu tiên cao hơn ở luồng nền (không
+            # chặn câu này, không đổi nguồn giữa câu).
+            job.online_cfg = dict(self.online_config or {})
+            job.online_order = tuple(self.router.order(
+                allowed={"groq", "cloudflare"}))
+            self._maybe_probe_higher_source()
             if self._online_usable():
                 self._online_pool.submit(self._run_online, job)
             else:
@@ -470,10 +527,14 @@ class StreamingTranscriber:
         return "Groq (khóa cá nhân)"
 
     def _note_actual_source(self, source: str, reason: str = "") -> None:
-        changed = (source != getattr(self, "actual_source", "")
-                   or reason != getattr(self, "fallback_reason", ""))
+        # Chỉ báo khi NGUỒN thật sự đổi: lý do dự phòng đổi theo từng
+        # câu song song là nguyên nhân huy hiệu nhảy chữ liên tục.
+        changed = source != getattr(self, "actual_source", "")
         self.actual_source = source
-        self.fallback_reason = reason
+        if reason:
+            self.fallback_reason = reason
+        elif changed:
+            self.fallback_reason = ""
         if changed and getattr(self, "on_source", None) is not None:
             try:
                 self.on_source(source, reason)
@@ -539,9 +600,56 @@ class StreamingTranscriber:
     def _online_usable(self) -> bool:
         if not self._online_configured():
             return False
-        now = time.monotonic()
-        return any(now >= self._source_cooldown_until.get(
-            item["source"], 0.0) for item in self._chain())
+        return bool(self.router.order(allowed={"groq", "cloudflare"}))
+
+    def _maybe_probe_higher_source(self) -> None:
+        """Kiểm tra nhẹ nguồn cao hơn ở nền; tốt mới quay lại.
+
+        Trước đây hết 30 giây nghỉ là câu kế tiếp tự thử lại nguồn
+        hỏng và trả giá tới 12 giây chờ; nay nguồn dự phòng cứ chép
+        tiếp, việc thử lại diễn ra song song và chỉ chuyển khi đã
+        chứng minh nguồn cao hơn dùng được.
+        """
+        if self._probe_running or not self._online_configured():
+            return
+        candidate = self.router.probe_candidate(
+            allowed={"groq", "cloudflare"})
+        if not candidate:
+            return
+        item = next((i for i in self._chain()
+                     if i["source"] == candidate), None)
+        if item is None:
+            self.router.record_probe(candidate, False)
+            return
+        self._probe_running = True
+        cfg = dict(self.online_config or {})
+
+        def probe() -> None:
+            try:
+                online_ai.check_online(
+                    item["api_key"], timeout=4.0,
+                    base_url=item["base_url"],
+                    client_id=cfg.get("client_id", ""))
+            except Exception as exc:
+                kind = online_ai.error_kind(
+                    str(exc), getattr(exc, "status", 0))
+                self.router.record_probe(
+                    candidate, False, kind,
+                    online_ai.classify_online_error(
+                        str(exc), getattr(exc, "status", 0)),
+                    online_ai.cooldown_for_kind(kind))
+            else:
+                if self.router.record_probe(candidate, True):
+                    self._note_actual_source(candidate, "")
+                    self.on_status(
+                        "🌐 Nguồn ưu tiên cao hơn đã dùng lại được: "
+                        f"{item['label']}. App chuyển về nguồn này "
+                        "từ câu kế tiếp.")
+            finally:
+                self._probe_running = False
+
+        threading.Thread(target=probe, daemon=True,
+                         name="stt-source-probe").start()
 
     def _placeholder(self, job: _Job) -> list[Segment]:
         utterance = job.utterance
@@ -602,17 +710,24 @@ class StreamingTranscriber:
     def _run_online(self, job: _Job) -> None:
         if job.seq < self._next_emit:
             return
-        cfg = self.online_config or {}
+        # Cấu hình + thứ tự nguồn chụp lúc nhận câu: câu đang chép
+        # xong bằng nguồn cũ dù người dùng vừa đổi nguồn trong
+        # Cài đặt; câu kế tiếp mới dùng nguồn mới.
+        cfg = job.online_cfg if job.online_cfg is not None \
+            else (self.online_config or {})
+        chain = [dict(item) for item in cfg.get("chain") or []
+                 if item.get("source") in ("groq", "cloudflare")
+                 and item.get("api_key")] or self._chain()
+        by_source = {item["source"]: item for item in chain}
+        order = [by_source[src] for src in job.online_order
+                 if src in by_source] or chain
         utterance = job.utterance
         failures: list[tuple[str, str]] = []
         raw_segments = None
         used = None
-        for item in self._chain():  # Groq -> Cloudflare
+        demoted = False
+        for item in order:
             source = item["source"]
-            if time.monotonic() < self._source_cooldown_until.get(
-                    source, 0.0):
-                failures.append((source, "đang chờ thử lại"))
-                continue
             try:
                 raw_segments = online_ai.transcribe_groq(
                     utterance.audio, api_key=item["api_key"],
@@ -625,10 +740,19 @@ class StreamingTranscriber:
                 used = item
                 break
             except Exception as exc:
+                kind = online_ai.error_kind(
+                    str(exc), getattr(exc, "status", 0))
+                reason = online_ai.classify_online_error(
+                    str(exc), getattr(exc, "status", 0))
+                cooldown = self._cooldown_for(exc)
                 self._source_cooldown_until[source] = (
-                    time.monotonic() + self._cooldown_for(exc))
-                failures.append((source, online_ai.classify_online_error(
-                    str(exc), getattr(exc, "status", 0))))
+                    time.monotonic() + cooldown)
+                # Lỗi rõ ràng lùi nguồn dính ngay; lỗi tạm thời phải
+                # hỏng 2 lần liên tiếp. Câu này vẫn được nguồn kế
+                # tiếp cứu ngay, không mất chữ.
+                demoted = self.router.record_failure(
+                    source, kind, reason, cooldown) or demoted
+                failures.append((source, reason))
                 online_ai.log_online_error(
                     f"{source}: {exc}", getattr(exc, "status", 0))
                 if getattr(exc, "shared_busy", False) \
@@ -641,16 +765,24 @@ class StreamingTranscriber:
             self._online_failed(job, online_ai.OnlineAIError(
                 "Chuỗi Groq -> Cloudflare chưa dùng được: " + detail))
             return
+        self.router.record_success(used["source"])
         reason = ""
         if failures:
             reason = "; ".join(
                 f"{online_ai.ONLINE_SOURCE_LABELS.get(src, src)} {why}"
                 for src, why in failures)
-            self.on_status(
-                f"⚠ {reason} · đã chuyển dự phòng "
-                f"{used['label']} theo thứ tự ưu tiên "
-                "Gemini -> Groq -> Cloudflare.")
-        self._note_actual_source(used["source"], reason)
+            if demoted:
+                # Chỉ báo một lần khi nguồn dính thật sự lùi, không
+                # báo lại ở mọi câu được cứu (chống nhảy trạng thái).
+                self.on_status(
+                    f"⚠ {reason} · đã chuyển dự phòng "
+                    f"{used['label']} và giữ nguồn này cho các câu "
+                    "sau, không nhảy qua lại.")
+        # Huy hiệu theo nguồn dính, không theo nguồn cứu từng câu:
+        # hai câu song song xong lệch thứ tự không còn làm huy
+        # hiệu nhảy Groq/Cloudflare qua lại.
+        self._note_actual_source(
+            self.router.sticky or used["source"], reason)
         segments: list[Segment] = []
         for seg in raw_segments or []:
             cleaned = clean_transcript(seg["text"])
@@ -668,11 +800,8 @@ class StreamingTranscriber:
         self._complete(job, segments)
 
     def _cooldown_for(self, exc: Exception) -> float:
-        if getattr(exc, "shared_busy", False):
-            return ONLINE_SHARED_BUSY_COOLDOWN_SEC
-        if getattr(exc, "quota_exhausted", False):
-            return ONLINE_QUOTA_COOLDOWN_SEC
-        return ONLINE_TRANSIENT_COOLDOWN_SEC
+        kind = online_ai.error_kind(str(exc), getattr(exc, "status", 0))
+        return online_ai.cooldown_for_kind(kind)
 
     def note_online_failure(self, exc: Exception) -> float:
         cooldown = self._cooldown_for(exc)
@@ -687,21 +816,35 @@ class StreamingTranscriber:
             return True, ""
         cfg = self.online_config or {}
         failures = []
-        for item in self._chain():
+        by_source = {i["source"]: i for i in self._chain()}
+        ordered = [by_source[src] for src in self.router.order(
+            allowed=set(by_source)) if src in by_source] \
+            or self._chain()
+        for item in ordered:
             try:
                 online_ai.check_online(
                     item["api_key"], timeout=timeout,
                     base_url=item["base_url"],
                     client_id=cfg.get("client_id", ""))
             except Exception as exc:
+                cooldown = self._cooldown_for(exc)
                 self._source_cooldown_until[item["source"]] = (
-                    time.monotonic() + self._cooldown_for(exc))
-                failures.append(
-                    f"{item['label']}: "
-                    f"{online_ai.classify_online_error(str(exc), getattr(exc, 'status', 0))}")
+                    time.monotonic() + cooldown)
+                reason = online_ai.classify_online_error(
+                    str(exc), getattr(exc, "status", 0))
+                # Tự kiểm tra đầu buổi là bằng chứng rõ: lùi nguồn
+                # ngay, không để câu đầu họp trả giá thử lại.
+                self.router.record_failure(
+                    item["source"],
+                    online_ai.error_kind(
+                        str(exc), getattr(exc, "status", 0)),
+                    reason, cooldown, force_demote=True)
+                failures.append(f"{item['label']}: {reason}")
                 continue
             reason = "; ".join(failures)
-            self._note_actual_source(item["source"], reason)
+            self.router.record_success(item["source"])
+            self._note_actual_source(
+                self.router.sticky or item["source"], reason)
             self._last_online_error = ""
             return True, (f"⚠ {reason} · đang dùng dự phòng "
                           f"{item['label']}." if reason else "")
@@ -715,8 +858,11 @@ class StreamingTranscriber:
     def _online_failed(self, job: _Job, exc: Exception) -> None:
         """Cả chuỗi online lỗi: câu này về offline nhanh."""
         cooldown = self.note_online_failure(exc)
+        # Giữ nguyên nguồn trên huy hiệu kèm lý do: xóa nguồn làm
+        # huy hiệu "biến mất"/nhảy về nguồn mặc định giữa buổi họp.
         self._note_actual_source(
-            "", online_ai.classify_online_error(str(exc)))
+            self.router.sticky or self.actual_source,
+            online_ai.classify_online_error(str(exc)))
         self.on_status(
             f"🏠 {exc} · đang chép offline dự phòng, tự thử lại "
             f"chuỗi Gemini -> Groq -> Cloudflare sau "

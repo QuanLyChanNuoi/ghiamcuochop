@@ -108,9 +108,13 @@ class TestRetryAfterCooldown(unittest.TestCase):
         self.assertNotIn("403", diagnostic)
         self.assertIn("thử lại chuỗi Gemini -> Groq -> Cloudflare sau", diagnostic)
         self.assertTrue(any("Gemini -> Groq -> Cloudflare" in s for s in statuses))
-        # Hết cooldown (giả lập tua nhanh): câu sau tự thử online lại.
+        # Hết thời gian nghỉ + kiểm tra nhẹ thành công (giả lập tua
+        # nhanh): câu sau mới quay lại online, không tự thử lại
+        # nguồn hỏng ở mọi câu như trước.
         transcriber._online_cooldown_until = time.monotonic() - 1
         transcriber._source_cooldown_until = {}
+        transcriber.router.clear_down("groq")
+        transcriber.router.manual_select("groq")
         transcriber.submit(utt(3.0))
         self.assertTrue(wait_pending(transcriber))
         self.assertEqual(calls["n"], 2)
