@@ -4,7 +4,7 @@ Mặc định chép lời bằng faster-whisper chạy cục bộ (offline, riê
 Nếu người dùng bật AI online miễn phí và có mạng, MỖI câu vừa dứt lời
 được gửi ngay lên Whisper online (large-v3-turbo) — không gom đoạn chờ
 đủ giây như bản cũ (gom 45 giây là nguyên nhân chữ hiện chậm hàng chục
-giây). Tối đa 2 yêu cầu online chạy song song nhưng kết quả luôn hiển
+giây). Tối đa 3 yêu cầu online chạy song song nhưng kết quả luôn hiển
 thị đúng thứ tự phát biểu. Mất mạng, hết hạn mức miễn phí hoặc lỗi bất
 kỳ thì câu đó tự quay về chép offline trên máy, không mất câu nào và
 không chặn các câu sau. Âm thanh luôn ghi xuống máy trước nên online
@@ -182,10 +182,10 @@ class ModelManager:
 # ----------------------------------------------------------------------
 # Cắt câu dài + hằng số độ trễ
 # ----------------------------------------------------------------------
-ONLINE_MAX_CHUNK_SEC = 15.0     # câu dài hơn mức này sẽ bị cắt nhỏ
-ONLINE_TARGET_CHUNK_SEC = 12.0  # cắt quanh mốc này, tại điểm lặng nhất
-ONLINE_CONCURRENCY = 2          # yêu cầu online song song tối đa
-ONLINE_TIMEOUT_SEC = 12.0       # câu <=15 giây: quá 12 giây coi như treo
+ONLINE_MAX_CHUNK_SEC = 12.0     # câu dài hơn mức này sẽ bị cắt nhỏ
+ONLINE_TARGET_CHUNK_SEC = 9.0   # cắt quanh mốc này, tại điểm lặng nhất
+ONLINE_CONCURRENCY = 3          # yêu cầu online song song tối đa
+ONLINE_TIMEOUT_SEC = 12.0       # trần tuyệt đối cho một câu online
 ONLINE_TRANSIENT_COOLDOWN_SEC = 30.0   # lỗi mạng tạm thời: thử lại sớm
 ONLINE_QUOTA_COOLDOWN_SEC = 3600.0     # hết hạn mức: chờ lâu hơn
 ONLINE_SHARED_BUSY_COOLDOWN_SEC = 600.0
@@ -193,6 +193,25 @@ STUCK_JOB_SEC = 15.0            # câu đầu hàng đợi không được chặ
 PLACEHOLDER_TEXT = "[chưa chép được câu này]"
 BACKLOG_HINT_PENDING = 6        # dồn từ 6 câu thì gợi ý đổi cách chép
 BACKLOG_HINT_WAIT_SEC = 20.0    # hoặc câu cũ nhất chờ quá 20 giây
+
+
+def online_timeout_for(source: str, duration_sec: float,
+                       has_next_source: bool) -> float:
+    """Hạn chờ một câu theo nguồn + độ dài; chậm quá thì dự phòng sớm.
+
+    Trước đây mọi câu chờ tới 12 giây mới coi như treo: Cloudflare
+    xếp hàng chậm là chữ đứng im cả chục giây dù còn nguồn dự phòng.
+    Nay hạn chờ tỉ lệ độ dài câu (câu ngắn phải trả nhanh), còn
+    nguồn kế tiếp thì cắt sớm hơn để câu được nguồn sau cứu; là
+    nguồn cuối thì cho thêm thời gian trước khi về offline.
+    """
+    duration = max(0.0, float(duration_sec or 0.0))
+    if source == "cloudflare":
+        budget = 4.5 + 0.45 * duration
+    else:  # Groq nhanh hơn hẳn ở cùng độ dài
+        budget = 3.5 + 0.35 * duration
+    cap = 8.0 if has_next_source else ONLINE_TIMEOUT_SEC
+    return max(4.0, min(cap, budget))
 
 
 def cached_smaller_model(selected: str,
@@ -288,7 +307,7 @@ class _Job:
 class StreamingTranscriber:
     """Hàng đợi chuyển lời độ trễ thấp: câu vào, Segment ra đúng thứ tự.
 
-    Online: gửi ngay từng câu, tối đa 2 yêu cầu song song. Offline:
+    Online: gửi ngay từng câu, tối đa 3 yêu cầu song song. Offline:
     một câu tại một thời điểm (dành toàn bộ CPU cho câu đó) với beam
     thích ứng khi dồn hàng đợi. Kết quả hoàn thành lệch thứ tự được
     giữ lại và chỉ hiển thị khi các câu trước đã hiện xong.
@@ -726,7 +745,7 @@ class StreamingTranscriber:
         raw_segments = None
         used = None
         demoted = False
-        for item in order:
+        for index, item in enumerate(order):
             source = item["source"]
             try:
                 raw_segments = online_ai.transcribe_groq(
@@ -734,9 +753,12 @@ class StreamingTranscriber:
                     model=cfg.get("stt_model",
                                   online_ai.DEFAULT_GROQ_STT_MODEL),
                     prompt=self._initial_prompt(),
-                    timeout=ONLINE_TIMEOUT_SEC,
+                    timeout=online_timeout_for(
+                        source, len(utterance.audio) / 16000.0,
+                        has_next_source=index + 1 < len(order)),
                     base_url=item["base_url"],
-                    client_id=cfg.get("client_id", ""))
+                    client_id=cfg.get("client_id", ""),
+                    source=source)
                 used = item
                 break
             except Exception as exc:

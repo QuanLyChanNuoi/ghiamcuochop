@@ -6,6 +6,23 @@
 // người dùng khóa Gemini riêng lưu trên máy của họ, app gọi thẳng
 // Google; máy chủ không giữ khóa Gemini nào.
 //
+// Tối ưu độ trễ chép lời (12/2026, Nguyễn báo Cloudflare chạy chậm):
+// - App mới gửi thẳng thân âm thanh raw (Opus/WAV) thay vì
+//   multipart/form-data: Worker khỏi phân tích form, đọc thẳng
+//   arrayBuffer. App cũ gửi multipart vẫn chạy như trước.
+// - beam_size: 1 thay vì mặc định 5 của mô hình (beam 5 là nguyên
+//   nhân chậm lớn nhất; chép realtime ưu tiên nhanh, lượt chép lại
+//   cuối buổi trên máy mới là bản chính xác nhất).
+// - vad_filter: false vì app đã cắt câu bằng VAD + cắt lặng hai đầu;
+//   chạy VAD lần nữa trên Cloudflare chỉ cộng thêm thời gian tiền
+//   xử lý mà không thêm chữ.
+// - initial_prompt lấy từ header X-Initial-Prompt-B64 (app mới) hoặc
+//   trường prompt (multipart cũ) để giữ ngữ cảnh câu trước.
+// - Base64 theo khúc 8 KB gom mảng rồi join một lần (đo cục bộ
+//   nhanh hơn nối chuỗi += khoảng 1,5-2 lần ở câu dài).
+// - Header X-AI-Ms / X-Worker-Ms báo thời gian mô hình và toàn bộ
+//   Worker xử lý để chẩn đoán chậm nằm ở đâu; không chứa nội dung.
+//
 // Mọi đường dẫn (trừ /health) đều phải có Authorization: Bearer
 // <APP_TOKEN> như trước. Nhóm nhỏ 3-5 máy dùng chung được; quá 5 máy
 // khác nhau trong cửa sổ 120 giây thì máy mới nhận HTTP 409
@@ -38,10 +55,15 @@ function sharedBusy(clientId, now = Date.now()) {
   return false;
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      // Kết quả chép lời/biên bản không bao giờ được cache dùng lại.
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
   });
 }
 
@@ -65,8 +87,33 @@ function sanitize(text, env) {
   return out.slice(0, 500);
 }
 
+// whisper-large-v3-turbo yêu cầu audio là chuỗi base64 (khác
+// @cf/openai/whisper cũ nhận mảng byte; gửi mảng byte gây lỗi
+// Workers AI 5006 "required properties"). Khúc 8 KB + join một lần.
+function bytesToBase64(bytes) {
+  const parts = [];
+  const CHUNK = 8192;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(parts.join(""));
+}
+
+function promptFromHeader(request) {
+  const encoded = request.headers.get("X-Initial-Prompt-B64") || "";
+  if (!encoded) return "";
+  try {
+    const binary = atob(encoded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes).slice(-400);
+  } catch {
+    return "";
+  }
+}
+
 export default {
   async fetch(request, env) {
+    const startedAt = Date.now();
     const url = new URL(request.url);
     if (url.pathname === "/health") return json({ ok: true });
 
@@ -107,26 +154,41 @@ export default {
 
     try {
       if (isTranscribe) {
-        const form = await request.formData();
-        const file = form.get("file");
-        if (!file || typeof file.arrayBuffer !== "function") {
+        const contentType =
+          (request.headers.get("Content-Type") || "").toLowerCase();
+        let bytes;
+        let prompt = "";
+        if (contentType.startsWith("multipart/form-data")) {
+          // App cũ: form có trường file + prompt.
+          const form = await request.formData();
+          const file = form.get("file");
+          if (!file || typeof file.arrayBuffer !== "function") {
+            return jsonError(400, "Thiếu file âm thanh.",
+              "bad_request");
+          }
+          bytes = new Uint8Array(await file.arrayBuffer());
+          prompt = String(form.get("prompt") || "").slice(-400);
+        } else {
+          // App mới: thân yêu cầu là chính file âm thanh (Opus/WAV).
+          bytes = new Uint8Array(await request.arrayBuffer());
+          prompt = promptFromHeader(request);
+        }
+        if (!bytes.length) {
           return jsonError(400, "Thiếu file âm thanh.", "bad_request");
         }
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        // whisper-large-v3-turbo yêu cầu audio là chuỗi base64
-        // (khác @cf/openai/whisper cũ nhận mảng byte). Gửi mảng byte
-        // gây lỗi Workers AI 5006 "required properties".
-        let binary = "";
-        const CHUNK = 0x8000;
-        for (let i = 0; i < bytes.length; i += CHUNK) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-        }
-        const result = await env.AI.run(STT_MODEL, {
-          audio: btoa(binary),
+        const input = {
+          audio: bytesToBase64(bytes),
           task: "transcribe",
           language: "vi",
-          vad_filter: true,
-        });
+          // App đã VAD + cắt lặng; beam 1 cho realtime nhanh.
+          vad_filter: false,
+          beam_size: 1,
+          condition_on_previous_text: false,
+        };
+        if (prompt) input.initial_prompt = prompt;
+        const aiStartedAt = Date.now();
+        const result = await env.AI.run(STT_MODEL, input);
+        const aiMs = Date.now() - aiStartedAt;
         const segments = (result.segments || []).map((s) => ({
           start: s.start ?? 0,
           end: s.end ?? s.start ?? 0,
@@ -136,6 +198,9 @@ export default {
           text: result.text || segments.map((s) => s.text).join(" "),
           segments,
           language: "vi",
+        }, 200, {
+          "X-AI-Ms": String(aiMs),
+          "X-Worker-Ms": String(Date.now() - startedAt),
         });
       }
 
@@ -156,6 +221,7 @@ export default {
         return jsonError(400, "Thiếu nội dung viết lại.",
           "bad_request");
       }
+      const aiStartedAt = Date.now();
       const result = await env.AI.run(CHAT_MODEL, {
         messages,
         max_tokens: Math.min(Number(payload.max_tokens || 2000), 2000),
@@ -165,6 +231,9 @@ export default {
         || result.choices?.[0]?.message?.content || "";
       return json({
         choices: [{ message: { role: "assistant", content } }],
+      }, 200, {
+        "X-AI-Ms": String(Date.now() - aiStartedAt),
+        "X-Worker-Ms": String(Date.now() - startedAt),
       });
     } catch (err) {
       const message = sanitize(err && err.message || err, env);

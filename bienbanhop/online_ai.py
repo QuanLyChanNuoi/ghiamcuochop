@@ -13,6 +13,9 @@ Nguyên tắc "chỉ dùng cái free":
 """
 from __future__ import annotations
 
+import base64
+import gzip
+import http.client
 import io
 import json
 import os
@@ -20,6 +23,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import ssl
 import urllib.request
 import uuid
@@ -611,17 +615,143 @@ def _record(kind: str, seconds: float = 0) -> None:
 # Gọi Groq (OpenAI-compatible)
 # ----------------------------------------------------------------------
 
+_SSL_CONTEXT = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
 def _ssl_context():
-    """Windows may lack CA roots for Python; certifi bundle fixes verify."""
+    """Windows may lack CA roots for Python; certifi bundle fixes verify.
+
+    Tạo context một lần rồi dùng lại: đo cục bộ việc nạp CA tốn hàng
+    chục mili giây, làm lại ở mỗi câu là tự cộng độ trễ vô ích.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                try:
+                    import certifi
+                    _SSL_CONTEXT = ssl.create_default_context(
+                        cafile=certifi.where())
+                except Exception:
+                    _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+class _PooledResponse(io.BytesIO):
+    """Phản hồi JSON nhỏ đã đọc hết để trả kết nối về pool ngay."""
+
+    def __init__(self, body: bytes, headers, status: int):
+        super().__init__(body)
+        self.headers = headers
+        self.status = status
+
+    def info(self):
+        return self.headers
+
+    def getcode(self):
+        return self.status
+
+
+# Pool kết nối HTTP/1.1 keep-alive theo máy chủ. Trước đây mỗi câu
+# gọi urllib.urlopen nên phải bắt tay TCP+TLS lại từ đầu; với câu
+# ngắn, phần bắt tay này có thể ngang thời gian chép lời. Pool giữ
+# tối đa vài kết nối rảnh cho 2-3 yêu cầu song song.
+_CONNECTION_POOL: dict[tuple, list] = {}
+_CONNECTION_POOL_LOCK = threading.Lock()
+_POOL_MAX_IDLE = 4
+
+
+def _checkout_connection(key, parsed, timeout):
+    with _CONNECTION_POOL_LOCK:
+        idle = _CONNECTION_POOL.get(key) or []
+        conn = idle.pop() if idle else None
+    if conn is not None:
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        return conn, True
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            parsed.hostname, parsed.port or 443, timeout=timeout,
+            context=_ssl_context())
+    else:
+        conn = http.client.HTTPConnection(
+            parsed.hostname, parsed.port or 80, timeout=timeout)
+    return conn, False
+
+
+def _checkin_connection(key, conn, reusable: bool) -> None:
+    if not reusable:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    with _CONNECTION_POOL_LOCK:
+        idle = _CONNECTION_POOL.setdefault(key, [])
+        if len(idle) < _POOL_MAX_IDLE:
+            idle.append(conn)
+            return
     try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
+        conn.close()
     except Exception:
-        return ssl.create_default_context()
+        pass
 
 
 def _urlopen(request, timeout=30):
-    return urllib.request.urlopen(request, timeout=timeout, context=_ssl_context())
+    """Gửi yêu cầu qua kết nối keep-alive dùng lại (JSON nhỏ).
+
+    Đọc hết thân phản hồi rồi trả kết nối về pool trước khi trả về,
+    nên người gọi không giữ kết nối. Kết nối rảnh bị máy chủ đóng
+    lặng lẽ thì thử lại đúng một lần bằng kết nối mới.
+    """
+    parsed = urllib.parse.urlsplit(request.full_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return urllib.request.urlopen(
+            request, timeout=timeout, context=_ssl_context())
+    key = (parsed.scheme, parsed.hostname,
+           parsed.port or (443 if parsed.scheme == "https" else 80))
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    headers = dict(request.header_items())
+    headers.setdefault("Connection", "keep-alive")
+    headers.setdefault("Accept-Encoding", "gzip")
+    body = request.data
+    if body is not None:
+        headers["Content-Length"] = str(len(body))
+    method = request.get_method()
+    last_exc = None
+    for attempt in range(2):
+        conn, reused = _checkout_connection(key, parsed, timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status = response.status
+            resp_headers = response.headers
+            reusable = not response.will_close
+            _checkin_connection(key, conn, reusable)
+            if (resp_headers.get("Content-Encoding", "").lower()
+                    == "gzip" and raw):
+                raw = gzip.decompress(raw)
+            pooled = _PooledResponse(raw, resp_headers, status)
+            if status >= 400:
+                raise urllib.error.HTTPError(
+                    request.full_url, status, response.reason,
+                    resp_headers, pooled)
+            return pooled
+        except urllib.error.HTTPError:
+            raise
+        except (http.client.HTTPException, OSError) as exc:
+            last_exc = exc
+            _checkin_connection(key, conn, False)
+            # Chỉ thử lại khi kết nối tái dùng đã chết trước lúc gửi;
+            # kết nối mới mà lỗi là lỗi mạng thật, báo ngay.
+            if not (reused and attempt == 0):
+                raise
+    raise last_exc  # pragma: no cover - vòng lặp luôn trả/ném
 
 
 def _open(request, timeout: float, opener=None):
@@ -715,8 +845,103 @@ def wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
     return buffer.getvalue()
 
 
+def trim_silence(audio: np.ndarray, sample_rate: int = 16000,
+                 pad_sec: float = 0.15) -> tuple[np.ndarray, float]:
+    """Cắt lặng đầu/cuối câu trước khi gửi online; trả (audio, lệch giây).
+
+    Câu từ VAD mang ~0,3 giây đệm đầu + ~0,65 giây lặng cuối. Gửi cả
+    phần lặng làm tốn băng thông và thời gian mô hình xử lý. Chỉ cắt
+    khi tiết kiệm ít nhất 0,25 giây, luôn chừa đệm 0,15 giây hai đầu
+    để không mất âm đầu/cuối; mốc thời gian đoạn chép được cộng lại
+    phần lệch nên không sai vị trí trong cuộc họp.
+    """
+    data = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if data.size < sample_rate // 2:
+        return data, 0.0
+    frame = max(1, int(sample_rate * 0.02))  # khung 20 ms
+    usable = (data.size // frame) * frame
+    frames = data[:usable].reshape(-1, frame)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    peak = float(rms.max()) if rms.size else 0.0
+    if peak <= 0:
+        return data, 0.0
+    threshold = max(0.0035, peak * 0.06)
+    voiced = np.flatnonzero(rms >= threshold)
+    if voiced.size == 0:
+        return data, 0.0
+    pad = int(pad_sec * sample_rate)
+    start = max(0, int(voiced[0]) * frame - pad)
+    end = min(data.size, (int(voiced[-1]) + 1) * frame + pad)
+    # Không cắt quá 1,2 giây mỗi đầu: lặng dài bất thường có thể là
+    # tiếng nói rất nhỏ mà ngưỡng khung bỏ sót.
+    start = min(start, int(1.2 * sample_rate))
+    end = max(end, data.size - int(1.2 * sample_rate))
+    if (start + (data.size - end)) < int(0.25 * sample_rate):
+        return data, 0.0
+    return data[start:end], start / sample_rate
+
+
+# Máy chủ nào đã từ chối Opus/đường raw thì nhớ để không thử lại mỗi
+# câu (tránh tốn một lượt lỗi cho từng câu khi Worker chưa cập nhật).
+_OPUS_UNSUPPORTED: set[str] = set()
+_RAW_UNSUPPORTED: set[str] = set()
+
+
+def opus_bytes(audio: np.ndarray,
+               sample_rate: int = 16000) -> bytes | None:
+    """Mã hóa Ogg/Opus 24 kbps bằng PyAV đi kèm faster-whisper.
+
+    Câu 8 giây: WAV 16 kHz mono ~256 KB, Opus 24 kbps ~24 KB, tải
+    lên nhanh hơn rõ trên mạng yếu; 24 kbps cho giọng nói mono vẫn
+    giữ chất lượng nhận dạng tốt. Không có PyAV/libopus hoặc mã hóa
+    lỗi thì trả None để người gọi gửi WAV như cũ.
+    """
+    try:
+        import av
+        buffer = io.BytesIO()
+        container = av.open(buffer, mode="w", format="ogg")
+        try:
+            try:
+                stream = container.add_stream(
+                    "libopus", rate=sample_rate, layout="mono")
+            except Exception:
+                stream = container.add_stream(
+                    "opus", rate=sample_rate, layout="mono")
+                try:
+                    stream.codec_context.options["strict"] = "-2"
+                except Exception:
+                    pass
+            stream.bit_rate = 24000
+            pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+            frame = av.AudioFrame.from_ndarray(
+                pcm16.reshape(1, -1), format="s16", layout="mono")
+            frame.sample_rate = sample_rate
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+        finally:
+            container.close()
+        data = buffer.getvalue()
+        return data if len(data) > 200 else None
+    except Exception:
+        return None
+
+
+def encode_audio_payload(audio: np.ndarray, base_url: str,
+                         prefer_opus: bool = True
+                         ) -> tuple[bytes, str, str]:
+    """(bytes, tên file, content-type) nhỏ nhất gửi được cho máy chủ."""
+    if prefer_opus and base_url not in _OPUS_UNSUPPORTED:
+        encoded = opus_bytes(audio)
+        if encoded is not None and len(encoded) < len(audio) * 2:
+            return encoded, "doan-hop.ogg", "audio/ogg"
+    return wav_bytes(audio), "doan-hop.wav", "audio/wav"
+
+
 def _multipart(fields: dict[str, str], filename: str,
-               file_bytes: bytes) -> tuple[bytes, str]:
+               file_bytes: bytes,
+               file_content_type: str = "audio/wav") -> tuple[bytes, str]:
     boundary = f"----BienBanHop{uuid.uuid4().hex}"
     body = io.BytesIO()
     for name, value in fields.items():
@@ -728,7 +953,7 @@ def _multipart(fields: dict[str, str], filename: str,
     body.write(
         (f'Content-Disposition: form-data; name="file"; '
          f'filename="{filename}"\r\n').encode())
-    body.write(b"Content-Type: audio/wav\r\n\r\n")
+    body.write(f"Content-Type: {file_content_type}\r\n\r\n".encode())
     body.write(file_bytes + b"\r\n")
     body.write(f"--{boundary}--\r\n".encode())
     return body.getvalue(), f"multipart/form-data; boundary={boundary}"
@@ -743,44 +968,84 @@ def _transcribe_once(
     opener=None,
     base_url: str = GROQ_BASE,
     client_id: str = "",
+    source: str = "",
 ) -> list[dict]:
-    """Chép lời một đoạn âm thanh; trả về các đoạn {start, end, text}."""
-    seconds = len(audio) / 16000.0
+    """Chép lời một đoạn âm thanh; trả về các đoạn {start, end, text}.
+
+    Tối ưu độ trễ: cắt lặng đầu/cuối, nén Opus 24 kbps khi mã hóa
+    được (WAV dự phòng), Cloudflare đi đường raw body thay vì
+    multipart để Worker khỏi phân tích form. Worker cũ chưa hỗ trợ
+    raw/Opus thì tự lùi multipart/WAV ngay trong câu này và nhớ để
+    các câu sau khỏi thử lại.
+    """
+    trimmed, offset = trim_silence(np.asarray(audio, dtype=np.float32))
+    seconds = len(trimmed) / 16000.0
     if not stt_quota_left(seconds):
         raise OnlineAIError(
             "Đã chạm trần tự đặt của gói miễn phí hôm nay, app chuyển "
             "về chép lời offline.", status=429)
-    fields = {
-        "model": model,
-        "language": "vi",
-        "response_format": "verbose_json",
-        "temperature": "0",
-    }
-    if prompt:
-        fields["prompt"] = prompt[-400:]
-    body, content_type = _multipart(fields, "doan-hop.wav", wav_bytes(audio))
-    request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/audio/transcriptions",
-        data=body,
-        headers=_headers(api_key, client_id,
-                         {"Content-Type": content_type}),
-        method="POST",
-    )
-    with _open(request, timeout, opener) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    url = f"{base_url.rstrip('/')}/audio/transcriptions"
+    payload, filename, audio_type = encode_audio_payload(trimmed, base_url)
+    is_opus = audio_type == "audio/ogg"
+    use_raw = source == "cloudflare" and base_url not in _RAW_UNSUPPORTED
+
+    def build_request(raw: bool, data: bytes, name: str,
+                      ctype: str) -> urllib.request.Request:
+        if raw:
+            extra = {"Content-Type": ctype, "X-Language": "vi"}
+            if prompt:
+                extra["X-Initial-Prompt-B64"] = base64.b64encode(
+                    prompt[-400:].encode("utf-8")).decode("ascii")
+            return urllib.request.Request(
+                url, data=data,
+                headers=_headers(api_key, client_id, extra),
+                method="POST")
+        fields = {
+            "model": model,
+            "language": "vi",
+            "response_format": "verbose_json",
+            "temperature": "0",
+        }
+        if prompt:
+            fields["prompt"] = prompt[-400:]
+        body, content_type = _multipart(fields, name, data, ctype)
+        return urllib.request.Request(
+            url, data=body,
+            headers=_headers(api_key, client_id,
+                             {"Content-Type": content_type}),
+            method="POST")
+
+    try:
+        request = build_request(use_raw, payload, filename, audio_type)
+        with _open(request, timeout, opener) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except OnlineAIError as exc:
+        # Worker cũ (chưa dán bản mới) không hiểu raw body, hoặc máy
+        # chủ không nhận Opus: lùi một lần sang multipart/WAV, câu
+        # này không mất chữ. Lỗi khác (quota/khóa/mạng) báo ngay.
+        if exc.status not in (400, 404, 415, 422) or not (use_raw or is_opus):
+            raise
+        if use_raw:
+            _RAW_UNSUPPORTED.add(base_url)
+        if is_opus:
+            _OPUS_UNSUPPORTED.add(base_url)
+        request = build_request(False, wav_bytes(trimmed),
+                                "doan-hop.wav", "audio/wav")
+        with _open(request, timeout, opener) as response:
+            data = json.loads(response.read().decode("utf-8"))
     _record("stt", seconds)
     segments = []
     for seg in data.get("segments") or []:
         text = str(seg.get("text", "")).strip()
         if text:
             segments.append({
-                "start": float(seg.get("start", 0)),
-                "end": float(seg.get("end", 0)),
+                "start": offset + float(seg.get("start", 0)),
+                "end": offset + float(seg.get("end", 0)),
                 "text": text,
                 "avg_logprob": seg.get("avg_logprob"),
             })
     if not segments and str(data.get("text", "")).strip():
-        segments.append({"start": 0.0, "end": seconds,
+        segments.append({"start": offset, "end": offset + seconds,
                          "text": str(data["text"]).strip(),
                          "avg_logprob": None})
     return segments
@@ -791,12 +1056,12 @@ STT_FALLBACK_MODEL = "whisper-large-v3"
 
 def transcribe_groq(audio, api_key, model=DEFAULT_GROQ_STT_MODEL, prompt="",
                     timeout=60, opener=None, base_url=GROQ_BASE,
-                    client_id=""):
+                    client_id="", source=""):
     """Chép lời online; mô hình chính hết hạn mức thì thử mô hình Whisper
     còn lại (hạn mức Free tính riêng theo từng mô hình) trước khi về offline."""
     try:
         return _transcribe_once(audio, api_key, model, prompt, timeout,
-                                opener, base_url, client_id)
+                                opener, base_url, client_id, source)
     except OnlineAIError as exc:
         if exc.status != 429 or model == STT_FALLBACK_MODEL:
             raise
@@ -805,8 +1070,7 @@ def transcribe_groq(audio, api_key, model=DEFAULT_GROQ_STT_MODEL, prompt="",
         if "trần tự đặt" in str(exc):
             raise
         return _transcribe_once(audio, api_key, STT_FALLBACK_MODEL, prompt,
-                                timeout, opener, base_url, client_id)
-
+                                timeout, opener, base_url, client_id, source)
 
 def chat_groq(
     prompt: str,

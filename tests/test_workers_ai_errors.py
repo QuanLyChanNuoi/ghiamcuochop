@@ -68,9 +68,14 @@ class WorkerPayloadTest(unittest.TestCase):
                             "proxy-cloudflare", "worker.js")
         with open(path, encoding="utf-8") as handle:
             worker = handle.read()
-        self.assertIn("audio: btoa(binary)", worker)
+        self.assertIn("audio: bytesToBase64(bytes)", worker)
+        self.assertIn("btoa(parts.join", worker)
         self.assertNotIn("audio: Array.from(bytes)", worker)
         self.assertIn('task: "transcribe"', worker)
+        # Tối ưu độ trễ: beam 1, không VAD lại, nhận raw body.
+        self.assertIn("beam_size: 1", worker)
+        self.assertIn("vad_filter: false", worker)
+        self.assertIn("request.arrayBuffer()", worker)
 
 
 class BackoffCapTest(unittest.TestCase):

@@ -43,3 +43,18 @@ Cloudflare Workers Free cho 100.000 yêu cầu/ngày. Giới hạn thật nằm
 ở hạn mức Workers AI miễn phí dùng chung cho tất cả người dùng cộng
 lại. Việc nhận biết số máy đang dùng lưu trong bộ nhớ từng isolate
 của Cloudflare nên là xấp xỉ, đủ cho nhóm nhỏ.
+
+## Độ trễ (bản tối ưu 12/2026)
+
+- App gửi âm thanh raw Opus 24 kbps (câu 8 giây khoảng 24 KB thay
+  vì WAV khoảng 256 KB), đã cắt lặng đầu/cuối; không mã hóa được
+  Opus thì tự gửi WAV. Worker cũ chưa dán bản mới vẫn nhận
+  multipart/WAV, app tự lùi đường cũ ngay trong câu.
+- Worker gọi mô hình với `beam_size: 1`, `vad_filter: false` (app
+  đã cắt câu/cắt lặng). Đây là hai thay đổi giảm thời gian mô hình
+  xử lý rõ nhất mà vẫn giữ mô hình turbo cho tiếng Việt.
+- Không ghim Worker vào một region cố định và không cần bật Smart
+  Placement: Worker mặc định chạy gần người dùng, binding AI tự
+  định tuyến tới GPU; ghim region xa chỉ cộng thêm độ trễ mạng.
+- Header phản hồi `X-AI-Ms` (thời gian mô hình) và `X-Worker-Ms`
+  (toàn bộ Worker) giúp biết chậm nằm ở mô hình hay mạng.

@@ -46,13 +46,13 @@ class TestSplitUtterance(unittest.TestCase):
 
     def test_long_utterance_split_at_quiet_point(self):
         audio = np.full(16000 * 40, 0.5, dtype=np.float32)
-        # Khoảng lặng quanh giây 12 để điểm cắt rơi vào đó.
-        audio[16000 * 11:16000 * 13] = 0.0
+        # Khoảng lặng quanh giây 9 (mốc cắt mới) để điểm cắt rơi vào đó.
+        audio[16000 * 8:16000 * 10] = 0.0
         utt = Utterance(100.0, 140.0, audio, "Người nói 1")
         chunks = split_utterance(utt)
         self.assertGreaterEqual(len(chunks), 3)
         for chunk in chunks:
-            self.assertLessEqual(chunk.end - chunk.start, 15.1)
+            self.assertLessEqual(chunk.end - chunk.start, 12.1)
             self.assertEqual(chunk.speaker, "Người nói 1")
         # Không mất/không lặp âm thanh, mốc thời gian nối tiếp nhau.
         self.assertAlmostEqual(chunks[0].start, 100.0)
@@ -60,8 +60,8 @@ class TestSplitUtterance(unittest.TestCase):
         for prev, nxt in zip(chunks, chunks[1:]):
             self.assertAlmostEqual(prev.end, nxt.start, places=3)
         self.assertEqual(sum(len(c.audio) for c in chunks), len(audio))
-        # Điểm cắt đầu tiên nằm trong khoảng lặng 11-13 giây.
-        self.assertTrue(111.0 <= chunks[0].end <= 113.1)
+        # Điểm cắt đầu tiên nằm trong khoảng lặng 8-10 giây.
+        self.assertTrue(108.0 <= chunks[0].end <= 110.1)
 
 
 class TestVadHangover(unittest.TestCase):
