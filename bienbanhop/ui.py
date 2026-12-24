@@ -1168,7 +1168,7 @@ class MeetingApp:
     def _vietnamese_entry(self, parent, placeholder=""):
         """Ô nhập Tk gốc màu theo giao diện, gõ VNI/Telex ra dấu."""
         entry = VietnameseEntry(
-            parent, placeholder=placeholder, font=self._tk_font(12),
+            parent, placeholder=placeholder, font=self._tk_font(10),
             bg=self._theme_color(CARD_ALT),
             fg=self._theme_color(TEXT),
             border=self._theme_color(BORDER),
@@ -1187,7 +1187,7 @@ class MeetingApp:
                     border=self._theme_color(BORDER),
                     placeholder_fg=self._theme_color(MUTED),
                     accent=self._theme_color(ACCENT))
-                entry.configure(font=self._tk_font(12))
+                entry.configure(font=self._tk_font(10))
             except Exception:
                 pass
 
