@@ -47,6 +47,8 @@ WS_ENDPOINT = (
 # cấp quyền thì lùi về tên cũ, cuối cùng là mô hình Live thường kèm
 # chép lời đầu vào (âm thanh mô hình trả về bị bỏ qua).
 LIVE_MODELS = (
+    "gemini-3.8-live",
+    "gemini-live-1",
     "gemini-transcribe-live-1",
     "gemini-3.5-transcribe-live",
     "gemini-4-live",
