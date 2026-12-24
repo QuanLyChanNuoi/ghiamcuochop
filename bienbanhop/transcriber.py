@@ -130,6 +130,36 @@ class TranscriptionCancelled(Exception):
     """Người dùng hủy lượt chép lại; bản chép realtime được giữ nguyên."""
 
 
+def model_is_cached(model_name: str,
+                    cache_roots: list[str] | None = None) -> bool:
+    """Mô hình đã có sẵn trong cache máy chưa (chỉ kiểm tra đĩa).
+
+    Biết trước để nạp thẳng từ đĩa (local_files_only), không chờ
+    Hugging Face kiểm tra mạng mỗi lần nạp — trên mạng cơ quan chậm
+    bước kiểm tra đó có thể kéo dài hàng chục giây tới vài phút.
+    """
+    if cache_roots is None:
+        roots = []
+        for env in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+            if os.environ.get(env):
+                roots.append(os.environ[env])
+        hf_home = os.environ.get("HF_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache", "huggingface")
+        roots.append(os.path.join(hf_home, "hub"))
+        cache_roots = roots
+    import glob as _glob
+    short = model_name.rsplit("/", 1)[-1]
+    for root in cache_roots:
+        for pattern in (
+                os.path.join(root, f"models--*faster-whisper-{short}",
+                             "snapshots", "*", "model.bin"),
+                os.path.join(root, f"models--*{short}",
+                             "snapshots", "*", "model.bin")):
+            if _glob.glob(pattern):
+                return True
+    return False
+
+
 class ModelManager:
     """Giữ một mô hình Whisper dùng chung, nạp ở luồng nền."""
 
@@ -160,10 +190,23 @@ class ModelManager:
                 # truyền thẳng inter_threads sẽ bị trùng tham số.)
                 kwargs = {"cpu_threads": cpu_threads_for(),
                           "num_workers": 1}
+            if model_is_cached(model_name):
+                # Đã có trên đĩa: nạp thẳng, không chờ kiểm tra mạng.
+                kwargs["local_files_only"] = True
             try:
                 model = WhisperModel(model_name, device=device,
                                      compute_type=compute, **kwargs)
             except Exception:
+                if kwargs.pop("local_files_only", None):
+                    # Cache hỏng/thiếu file: cho phép tải bổ sung.
+                    model = WhisperModel(
+                        model_name, device=device,
+                        compute_type=compute, **kwargs)
+                    self._model = model
+                    self._key = key
+                    if on_status:
+                        on_status(f"Mô hình {model_name} đã sẵn sàng")
+                    return model
                 if device != "cuda":
                     raise
                 if on_status:
@@ -439,6 +482,25 @@ class StreamingTranscriber:
         # Nạp mô hình offline sớm ở luồng nền để câu đầu tiên không phải
         # chờ lâu (kể cả khi ưu tiên online, offline là đường dự phòng).
         threading.Thread(target=self._preload, daemon=True).start()
+
+    def prewarm(self) -> None:
+        """Làm nóng ngay khi mở app, ở luồng nền, không chặn giao diện.
+
+        Tạo sẵn hàng đợi, nạp mô hình dự phòng nhẹ (nếu đã tải) và
+        tự kiểm tra chuỗi online để DNS/TLS/kết nối đã ấm; bấm ghi
+        âm ngay sau khi mở app không phải chờ các bước này nữa.
+        Gọi nhiều lần chỉ chạy một lần.
+        """
+        if getattr(self, "_prewarmed", False):
+            return
+        self._prewarmed = True
+        self._ensure_pools()
+        threading.Thread(target=self._preload, daemon=True,
+                         name="stt-preload").start()
+        if self._online_configured():
+            threading.Thread(
+                target=lambda: self.run_online_self_test(timeout=4.0),
+                daemon=True, name="stt-prewarm-online").start()
 
     def _ensure_pools(self) -> None:
         with self._lock:

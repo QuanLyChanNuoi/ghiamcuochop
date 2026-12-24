@@ -19,7 +19,7 @@ def _gradient(size: int, stops: list[tuple[float, tuple]]):
     """Gradient chéo nhiều điểm màu."""
     from PIL import Image
 
-    small = 256
+    small = 64  # gradient mượt vẫn đủ, vẽ nhanh gấp ~16 lần
     img = Image.new("RGB", (small, small))
     pixels = img.load()
     for y in range(small):
@@ -251,7 +251,7 @@ def draw_mic(size: int = 256, state: str = "idle"):
         "paused": ((254, 243, 199), (251, 191, 36), (217, 119, 6)),
     }
     top, mid, bottom = palettes.get(state, palettes["idle"])
-    scale = 4
+    scale = 2
     s = size * scale
     u = s / 1024.0
     canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))

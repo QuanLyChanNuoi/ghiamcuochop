@@ -55,7 +55,13 @@ SAMPLE_RATE = 16000
 CHUNK_SAMPLES = SAMPLE_RATE // 10          # 100 ms mỗi đoạn gửi
 SESSION_ROTATE_SEC = 9 * 60                # xoay phiên trước hạn 10 phút
 BUFFER_CAP_SEC = 30                        # đệm tối đa khi nối lại
-CONNECT_TIMEOUT_SEC = 10.0
+CONNECT_TIMEOUT_SEC = 5.0
+# Hạn chót cho phiên ĐẦU TIÊN sau khi bấm ghi: quá hạn này mà chưa
+# bắt tay xong thì chuyển dự phòng Groq/Cloudflare ngay và phát lại
+# âm thanh đã đệm, không để người dùng chờ vài phút mới có chữ
+# (trước đây 3 mô hình x (kết nối 10s + bắt tay 10s) x 3 lần thử lại
+# cộng backoff có thể kéo dài nhiều phút).
+FIRST_CONNECT_DEADLINE_SEC = 15.0
 # Có tiếng nói thật mà quá chừng này giây không nhận được chữ nào thì
 # coi như streaming không trả chữ: báo chẩn đoán và chuyển dự phòng
 # thay vì để panel chép lời trống im lặng (lỗi v1.0.69).
@@ -76,6 +82,39 @@ def debug_log_path() -> str:
         os.path.expanduser("~"), ".local", "share")
     return os.path.join(base, "TroLyBienBanHop",
                         "gemini-live-debug.log")
+
+
+def _model_cache_path(log_path: str | None = None) -> str:
+    base = os.path.dirname(log_path or debug_log_path())
+    return os.path.join(base, "gemini-live-model.txt")
+
+
+def cached_live_model(log_path: str | None = None) -> str:
+    """Mô hình Live đã bắt tay thành công lần gần nhất (nếu có).
+
+    Nhớ mô hình dùng được để lần ghi sau thử đúng mô hình đó trước,
+    khỏi mất thời gian thử lần lượt các tên mô hình không dùng được.
+    Chỉ lưu tên mô hình, không lưu khóa/nội dung.
+    """
+    try:
+        with open(_model_cache_path(log_path), encoding="utf-8") as fh:
+            model = fh.read().strip()
+    except Exception:
+        return ""
+    return model if model in LIVE_MODELS else ""
+
+
+def remember_live_model(model: str,
+                        log_path: str | None = None) -> None:
+    if model not in LIVE_MODELS:
+        return
+    try:
+        path = _model_cache_path(log_path)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(model)
+    except Exception:
+        pass
 
 
 def slice_speech_utterances(audio, start_sec: float = 0.0,
@@ -386,11 +425,16 @@ def check_gemini_live(api_key: str,
         def connect(key, timeout=timeout):
             return _connect_ws(key, timeout)
     last_error: Exception | None = None
-    for model in LIVE_MODELS:
+    preferred = cached_live_model()
+    models = ((preferred,) + tuple(
+        m for m in LIVE_MODELS if m != preferred)) if preferred \
+        else LIVE_MODELS
+    for model in models:
         ws = None
         try:
             ws = connect(api_key, timeout)
             _handshake(ws, model, timeout=timeout)
+            remember_live_model(model)
             return model
         except GeminiLiveError as exc:
             last_error = exc
@@ -425,6 +469,9 @@ class GeminiLiveStreamer:
                  on_status, on_fallback, clock, connect_fn=None,
                  rotate_sec: float = SESSION_ROTATE_SEC,
                  on_fallback_audio=None, log_path: str | None = None,
+                 on_ready=None,
+                 first_connect_deadline: float =
+                 FIRST_CONNECT_DEADLINE_SEC,
                  ) -> None:
         self.api_key = (api_key or "").strip()
         # Chỉ khóa riêng của người dùng, gọi thẳng Google.
@@ -441,7 +488,11 @@ class GeminiLiveStreamer:
                 return _connect_ws(key, timeout)
             self._connect_fn = _default_connect
         self.rotate_sec = rotate_sec
-        self.model = ""
+        self.on_ready = on_ready
+        self.first_connect_deadline = first_connect_deadline
+        self._started_at = 0.0
+        self._ever_healthy = False
+        self.model = cached_live_model(log_path)
         self.healthy = False
         self._stopped = threading.Event()
         self._queue: queue.Queue = queue.Queue(
@@ -583,6 +634,7 @@ class GeminiLiveStreamer:
 
     # -- vòng đời ---------------------------------------------------
     def start(self) -> None:
+        self._started_at = time.monotonic()
         self._sender = threading.Thread(
             target=self._run, daemon=True, name="gemini-live")
         self._sender.start()
@@ -606,16 +658,36 @@ class GeminiLiveStreamer:
 
     # -- nội bộ -----------------------------------------------------
     def _open_session(self):
-        """Kết nối + bắt tay, thử lần lượt các mô hình Live."""
+        """Kết nối + bắt tay, mô hình đã dùng được thử trước.
+
+        Phiên đầu tiên bị giới hạn bởi hạn chót tổng: mỗi mô hình
+        chỉ được dùng phần thời gian còn lại, hết hạn thì ném lỗi
+        để vòng chạy chuyển dự phòng và phát lại âm thanh đã đệm.
+        """
         last_error: Exception | None = None
-        models = (self.model,) if self.model else LIVE_MODELS
+        models = ((self.model,) + tuple(
+            m for m in LIVE_MODELS if m != self.model)) \
+            if self.model else LIVE_MODELS
         for model in models:
+            timeout = CONNECT_TIMEOUT_SEC
+            if not self._ever_healthy and self._started_at:
+                remaining = (self._started_at
+                             + self.first_connect_deadline
+                             - time.monotonic())
+                if remaining <= 0.5:
+                    raise GeminiLiveError(
+                        "Gemini Live kết nối quá chậm ở đầu buổi; "
+                        "app chuyển dự phòng ngay để có chữ sớm, "
+                        "âm thanh đã đệm được phát lại.")
+                timeout = max(1.0, min(timeout, remaining / 2))
             ws = None
             try:
-                ws = self._connect_fn(self.api_key, CONNECT_TIMEOUT_SEC)
+                ws = self._connect_fn(self.api_key, timeout)
                 _handshake(ws, model,
-                           resumption_handle=self._resumption_handle)
+                           resumption_handle=self._resumption_handle,
+                           timeout=timeout)
                 self.model = model
+                remember_live_model(model, self.log_path)
                 self._session_started = time.monotonic()
                 self._log("setup_complete", model=model)
                 return ws
@@ -638,8 +710,15 @@ class GeminiLiveStreamer:
         while not self._stopped.is_set() and not self._dead:
             try:
                 ws = self._open_session()
-            except GeminiLiveError as exc:
+            except Exception as exc:  # lỗi lạ cũng không chết lặng
+                if not isinstance(exc, GeminiLiveError):
+                    exc = GeminiLiveError(_friendly_error(exc))
                 failures += 1
+                if not self._ever_healthy and self._started_at and \
+                        time.monotonic() - self._started_at >= \
+                        self.first_connect_deadline:
+                    self._fallback_now(str(exc))
+                    return
                 if failures >= 3 or any(
                         word in str(exc) for word in
                         ("từ chối khóa", "hết hạn mức")):
@@ -655,6 +734,12 @@ class GeminiLiveStreamer:
             failures = 0
             self._ws = ws
             self.healthy = True
+            self._ever_healthy = True
+            if self.on_ready is not None:
+                try:
+                    self.on_ready(self.model)
+                except Exception:
+                    pass
             self._generation += 1
             generation = self._generation
             self._session_dead.clear()

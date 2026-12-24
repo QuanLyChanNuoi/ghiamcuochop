@@ -254,6 +254,13 @@ class MeetingApp:
         self._gemini_started_elapsed = 0.0
         self._gemini_streamer_key = ""
         self._gemini_probe_running = False
+        # Khởi động nhanh: đệm khối âm thanh đầu buổi trong lúc
+        # streamer Gemini chưa kịp tạo/kết nối, phát lại ngay khi
+        # streamer sẵn sàng để không mất tiếng đầu; mốc chờ chữ đầu.
+        self._pre_stream_chunks: deque = deque(maxlen=600)
+        self._record_started_at = 0.0
+        self._first_text_seen = True
+        self.microphones: list = []
         # Bộ điều phối nguồn dùng chung cho chép lời + viết lại +
         # huy hiệu: một nguồn dính duy nhất, không nhảy qua lại.
         self._source_router = SourceRouter(
@@ -377,6 +384,10 @@ class MeetingApp:
         self.root.after(1200, self._maybe_show_gemini_key_prompt)
         if self.settings.auto_check_update:
             self.root.after(1800, lambda: self.check_updates(manual=False))
+        # Làm nóng nền ngay khi mở app: hàng đợi chép lời, mô hình
+        # dự phòng nhẹ, kiểm tra chuỗi online và bắt tay thử Gemini
+        # (nhớ mô hình dùng được). Bấm ghi âm ngay không phải chờ.
+        self.root.after(250, self._prewarm_background)
 
     def _apply_column_min_widths(self) -> None:
         """Co bề ngang tối thiểu của 3 cột theo tỷ lệ giao diện."""
@@ -1051,8 +1062,10 @@ class MeetingApp:
         self.quality_menu.set(QUALITY_LABELS[self.settings.quality])
         # Micro nằm luôn ở ô thứ ba hàng điều khiển 2, bỏ hàng riêng:
         # mỗi hàng tiết kiệm được đều dồn cho khung chép lời.
-        self.microphones = list_input_devices()
-        mic_names = ["Micro mặc định"] + [d["name"] for d in self.microphones]
+        # Danh sách micro nạp ở luồng nền (import sounddevice +
+        # quét thiết bị có thể chậm vài giây trên Windows): giao
+        # diện hiện ngay với micro mặc định, nạp xong tự cập nhật.
+        mic_names = ["Micro mặc định"]
         self.mic_menu = ctk.CTkOptionMenu(controls, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
              values=mic_names, width=120, command=self._on_mic_changed)
         self.mic_menu.grid(row=1, column=2, sticky="ew", pady=(6, 0))
@@ -1838,6 +1851,37 @@ class MeetingApp:
                             online_ai.priority_chain(self.settings)],
         }
 
+    def _prewarm_background(self) -> None:
+        def mic_worker() -> None:
+            try:
+                devices = list_input_devices()
+            except Exception:
+                devices = []
+            self.events.put(("microphones", devices))
+        threading.Thread(target=mic_worker, daemon=True,
+                         name="mic-list").start()
+        try:
+            self.transcriber.configure(
+                self.settings.model, self.settings.device,
+                self.settings.beam_size, self.settings.glossary,
+                online_config=self._online_config())
+            self.transcriber.prewarm()
+        except Exception:
+            pass
+        if self.settings.online_enabled and \
+                online_ai.gemini_mode(self.settings):
+            key = self.settings.gemini_api_key
+
+            def gemini_worker() -> None:
+                try:
+                    model = gemini_live.check_gemini_live(
+                        key, timeout=4.0)
+                except Exception:
+                    return
+                self.events.put(("gemini_prewarmed", model))
+            threading.Thread(target=gemini_worker, daemon=True,
+                             name="gemini-prewarm").start()
+
     def start_recording(self) -> None:
         if self.busy_file:
             messagebox.showwarning(
@@ -1865,10 +1909,13 @@ class MeetingApp:
         self.diarizer.reset()
         audio_path = os.path.join(
             self.store.audio_dir(), f"{self.meeting.id}.wav")
-        self.transcriber.configure(
-            self.settings.model, self.settings.device,
-            self.settings.beam_size, self.settings.glossary,
-            online_config=self._online_config())
+        # Ghi âm NGAY khi bấm: mở micro + ghi WAV + đệm âm thanh
+        # trước mọi việc khác; cấu hình chép lời/kết nối API chạy
+        # sau trong lúc tiếng đã được ghi và đệm lại, không mất
+        # tiếng đầu buổi dù API/mô hình chưa sẵn sàng.
+        self._pre_stream_chunks.clear()
+        self._record_started_at = time.monotonic()
+        self._first_text_seen = False
         try:
             self.recorder.start(audio_path, self._mic_index())
         except Exception as exc:
@@ -1877,6 +1924,10 @@ class MeetingApp:
                 f"{exc}\n\nHãy kiểm tra micro và quyền truy cập micro của "
                 "Windows (Cài đặt > Quyền riêng tư > Micro).")
             return
+        self.transcriber.configure(
+            self.settings.model, self.settings.device,
+            self.settings.beam_size, self.settings.glossary,
+            online_config=self._online_config())
         self.transcriber.start()
         # Tắt GC tự động trong lúc ghi: thu gom rác trên hàng nghìn
         # widget gây khựng ngẫu nhiên; dọn một lần khi dừng ghi.
@@ -1914,8 +1965,14 @@ class MeetingApp:
             text=f"Đang ghi âm · {self.current_speaker}", text_color=RECORD_RED)
         self.live_status.configure(
             text="Chữ và biên bản sẽ hiện dần trong lúc họp...")
-        self.set_status("Đang ghi âm và chuyển lời trực tiếp")
-        self.refresh_library()
+        self.set_status(
+            "Đang ghi âm ngay; đang kết nối nguồn chép lời, "
+            "âm thanh được đệm lại không mất tiếng...")
+        self.live_status.configure(
+            text="Đang ghi + đệm âm thanh · đang kết nối nguồn "
+                 "chép lời...")
+        # Thư viện dựng lại sau, không chặn nút ghi/chữ đầu tiên.
+        self.root.after(300, self.refresh_library)
 
     def _online_self_test_worker(self) -> None:
         ok, message = self.transcriber.run_online_self_test(timeout=5.0)
@@ -2225,6 +2282,10 @@ class MeetingApp:
         streamer = self._gemini_streamer
         if streamer is not None and not self._gemini_fallback:
             streamer.feed(block)
+        elif self.recorder.recording and not self._gemini_fallback:
+            # Streamer chưa tạo xong (vài trăm ms đầu buổi): đệm
+            # khối âm thanh để phát lại, không mất tiếng đầu.
+            self._pre_stream_chunks.append(block)
 
     def _sync_gemini_streamer(self) -> None:
         """Bật/tắt/đổi khóa streamer, áp dụng ngay không mất câu.
@@ -2277,6 +2338,9 @@ class MeetingApp:
                     ("gemini_fallback_audio", utts)),
             )
             self._gemini_streamer.start()
+            for chunk in list(self._pre_stream_chunks):
+                self._gemini_streamer.feed(chunk)
+            self._pre_stream_chunks.clear()
             self._source_router.manual_select("gemini_live") \
                 if preferred == "gemini_live" else None
             self._apply_online_source("gemini_live", "", force=True)
@@ -2320,6 +2384,13 @@ class MeetingApp:
                 self.events.put(("gemini_recovered", None))
             finally:
                 self._gemini_probe_running = False
+        # Khởi động nhanh: đệm khối âm thanh đầu buổi trong lúc
+        # streamer Gemini chưa kịp tạo/kết nối, phát lại ngay khi
+        # streamer sẵn sàng để không mất tiếng đầu; mốc chờ chữ đầu.
+        self._pre_stream_chunks: deque = deque(maxlen=600)
+        self._record_started_at = 0.0
+        self._first_text_seen = True
+        self.microphones: list = []
 
         threading.Thread(target=probe, daemon=True,
                          name="gemini-recovery-probe").start()
@@ -4443,7 +4514,13 @@ class MeetingApp:
                 self._set_online_light("ok")
             # Dòng trạng thái trực tiếp (bộ đếm Gemini đổi mỗi vòng
             # poll) chỉ hiện tối đa 1 lần/giây và khi chữ đổi.
-            if self._gemini_banner:
+            if not self._first_text_seen and self._record_started_at:
+                waited = time.monotonic() - self._record_started_at
+                live_text = (
+                    f"Đang ghi + đệm âm thanh · đang kết nối nguồn "
+                    f"chép lời ({waited:.0f} giây) — chữ hiện ngay "
+                    "khi kết nối xong, không mất tiếng đầu buổi...")
+            elif self._gemini_banner:
                 live_text = self._gemini_banner
             elif self._gemini_streamer is not None \
                     and not self._gemini_fallback:
@@ -4571,16 +4648,34 @@ class MeetingApp:
             if len(self.meeting.segments) != \
                     self._minutes_render_count:
                 self._minutes_refresh_pending = True
+        elif kind == "microphones":
+            self.microphones = list(payload or [])
+            names = ["Micro mặc định"] + [
+                d["name"] for d in self.microphones]
+            try:
+                self.mic_menu.configure(values=names)
+                if self.settings.microphone in names:
+                    self.mic_menu.set(self.settings.microphone)
+            except Exception:
+                pass
+        elif kind == "gemini_prewarmed":
+            if not self.recorder.recording:
+                self.set_status(
+                    f"Gemini Live sẵn sàng ({payload}); bấm ghi âm "
+                    "là chép lời ngay.")
         elif kind == "online_source":
             source, reason = payload
             self._apply_online_source(source, reason)
         elif kind == "segment":
+            self._first_text_seen = True
             self._insert_segment(payload)
         elif kind == "gemini_partial":
+            self._first_text_seen = True
             text, _start = payload
             self._set_partial_text(text)
             self._set_online_light("sending")
         elif kind == "gemini_final":
+            self._first_text_seen = True
             text, start, end = payload
             self._source_router.record_success("gemini_live")
             self._gemini_utterance_buffer.clear()
