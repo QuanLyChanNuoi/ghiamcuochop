@@ -100,18 +100,18 @@ except Exception:  # chạy thử ngoài thư mục gốc repo
 # Bảng màu hiện đại kiểu app ghi âm: nền navy/tím sâu, điểm nhấn tím
 # violet + teal, đỏ ghi âm ấm. Mọi màu là cặp (giao diện sáng, tối) để
 # CustomTkinter tự đổi theo chế độ; chữ luôn đủ tương phản để đọc rõ.
-BG = ("#EDF0F9", "#0B0F1F")            # nền cửa sổ
-CARD = ("#FFFFFF", "#151B31")          # thẻ chính
-CARD_ALT = ("#F4F6FD", "#1C2440")      # bề mặt phụ / ô nhập
-BORDER = ("#D9DFF2", "#2A3358")        # viền thẻ
+BG = ("#E9EDF8", "#070B18")            # nền cửa sổ
+CARD = ("#FFFFFF", "#121A30")          # thẻ chính
+CARD_ALT = ("#F2F5FE", "#1A2342")      # bề mặt phụ / ô nhập
+BORDER = ("#D3DBF3", "#2B3763")        # viền thẻ
 TEXT = ("#161E38", "#EDF0FF")          # chữ chính
 MUTED = ("#55607E", "#A7B0CC")         # chữ phụ
 BTN_SOFT = ("#E4E8F7", "#232C4E")      # nút phụ
 BTN_HOVER = ("#D3DAF2", "#2C3763")     # nút phụ khi rê chuột
-ACCENT = ("#5B3DF0", "#7C5CFC")        # tím violet chủ đạo
-ACCENT_HOVER = ("#4A2ED6", "#7A58F5")
+ACCENT = ("#4F46E5", "#818CF8")        # tím violet chủ đạo
+ACCENT_HOVER = ("#4338CA", "#6366F1")
 ACCENT_SOFT = ("#E7E1FF", "#2A2150")   # nền nhấn nhạt (huy hiệu, sóng âm)
-TEAL = ("#0B8A76", "#2DD4BF")          # điểm nhấn phụ
+TEAL = ("#0F766E", "#2DD4BF")          # điểm nhấn phụ
 RECORD_RED = "#F04452"                 # đỏ ghi âm ấm
 RECORD_HOVER = "#D92D3E"
 RECORD_RING = ("#FFD9DE", "#4A1F2E")    # vòng hào quang quanh nút ghi

@@ -36,10 +36,10 @@ class ComputeUiLayoutTest(unittest.TestCase):
         ((1280, 800), (1203, 698), 0.60),   # 10 inch
         ((1280, 720), (1203, 620), 0.60),   # 13.3 inch phóng 150%
         ((1366, 768), (1284, 667), 0.60),   # laptop 13.3 inch HD
-        ((1536, 864), (1443, 760), 0.65),   # Full HD phóng 125%
+        ((1536, 864), (1443, 760), 0.66),   # Full HD phóng 125%
         ((1920, 1080), (1440, 842), 0.90),  # 15.6-24 inch Full HD
-        ((2560, 1440), (1920, 1123), 1.10),  # 24-32 inch 2K
-        ((3840, 2160), (2400, 1350), 1.15),  # 32 inch 4K, chặn cửa sổ
+        ((2560, 1440), (1920, 1123), 1.14),  # 24-32 inch 2K
+        ((3840, 2160), (2400, 1350), 1.24),  # 32 inch 4K, chặn cửa sổ
     ]
 
     def test_launch_window_size_and_scale(self):
@@ -108,11 +108,11 @@ class ComputeUiLayoutTest(unittest.TestCase):
     def test_scale_follows_window_when_maximized_manually(self):
         # Phóng to thủ công: tỷ lệ tăng theo cửa sổ; thu về kích
         # thước khởi động: tỷ lệ giảm lại.
-        self.assertEqual(compute_ui_scale(1920, 1080), 0.95)
+        self.assertEqual(compute_ui_scale(1920, 1080), 1.00)
         # Phóng to tối đa trên màn hình 13.3 inch: tỷ lệ vẫn bị chặn
         # trần theo màn hình, giao diện không phình trở lại.
         self.assertEqual(compute_ui_scale(1366, 768, 1366), 0.60)
-        self.assertEqual(compute_ui_scale(1536, 864, 1536), 0.65)
+        self.assertEqual(compute_ui_scale(1536, 864, 1536), 0.66)
         self.assertEqual(compute_ui_scale(1280, 720, 1280), 0.60)
         self.assertEqual(compute_ui_scale(1024, 600, 1024), 0.55)
         # Sàn tỷ lệ cho cửa sổ rất thấp/hẹp.
@@ -165,7 +165,7 @@ class ComputeUiLayoutTest(unittest.TestCase):
                   for (sw, sh), _, _ in self.CASES]
         self.assertEqual(scales, sorted(scales))
         self.assertEqual(scales[0], 0.55)   # 10 inch
-        self.assertEqual(scales[-1], 1.15)  # 32 inch 4K
+        self.assertEqual(scales[-1], 1.24)  # 32 inch 4K
 
     def test_font_two_sizes_larger_everywhere(self):
         # Chữ mặc định lớn hơn 2 size ở mọi màn hình: cỡ thiết kế
@@ -178,7 +178,7 @@ class ComputeUiLayoutTest(unittest.TestCase):
             with self.subTest(screen=(sw, sh)):
                 self.assertGreater(effective_font_size(11, scale),
                                    11 * scale)
-        self.assertEqual(tk_font_size(12, 0.60), 9)
+        self.assertEqual(tk_font_size(12, 0.60), 10)
         self.assertGreater(tk_font_size(12, 0.60), 8)
         self.assertEqual(tk_font_size(12, 1.15), 17)
 

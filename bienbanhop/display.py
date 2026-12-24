@@ -23,7 +23,7 @@ from dataclasses import dataclass
 DESIGN_WIDTH = 1520
 DESIGN_HEIGHT = 920
 MIN_SCALE = 0.55
-MAX_SCALE = 1.15
+MAX_SCALE = 1.25
 
 # Nguyễn yêu cầu chữ lớn hơn 2 size trên mọi màn hình: mọi cỡ chữ
 # thiết kế trong ui.py cộng thêm hằng số này (qua _font/_tk_font).
@@ -58,10 +58,10 @@ SCALE_CAP_ANCHORS = (
     (1024, 0.55),   # 10 inch 1024x600
     (1280, 0.60),   # 10 inch 1280x800 / 13.3 inch phóng 150%
     (1400, 0.60),   # 13.3 inch 1366x768
-    (1536, 0.65),   # Full HD phóng 125%
-    (1920, 0.95),   # 15.6-24 inch Full HD
-    (2560, 1.10),   # 24-32 inch 2K
-    (3840, 1.15),   # 32 inch 4K
+    (1536, 0.66),   # Full HD phóng 125%
+    (1920, 1.00),   # 15.6-24 inch Full HD
+    (2560, 1.14),   # 24-32 inch 2K
+    (3840, 1.25),   # 32 inch 4K
 )
 SMALL_SCREEN_MAX_WIDTH = 1600
 # Tỷ lệ bề ngang cửa sổ / màn hình theo bề ngang logic.
@@ -136,7 +136,7 @@ def _interpolate(anchors, value: float) -> float:
 def scale_cap_for_screen(screen_width: int) -> float:
     """Trần tỷ lệ giao diện theo bề ngang logic, làm tròn xuống 0.05."""
     cap = _interpolate(SCALE_CAP_ANCHORS, max(int(screen_width), 1))
-    return round(math.floor(cap / 0.05 + 1e-9) * 0.05, 2)
+    return round(math.floor(cap / 0.02 + 1e-9) * 0.02, 2)
 
 
 def clamp_user_ui_scale(value) -> float:
@@ -170,7 +170,7 @@ def tk_font_size(size: int, scale: float) -> int:
     để trên màn hình 10-13.3 inch chữ chép lời vẫn lớn hơn bản cũ
     (12 -> 9pt ở tỷ lệ 0.60, bản cũ bị sàn 8pt chặn).
     """
-    return max(math.ceil(font_design_size(size) * float(scale)), 9)
+    return max(math.ceil(font_design_size(size) * float(scale)), 10)
 
 
 def compute_ui_scale(window_width: int, window_height: int,
@@ -186,7 +186,7 @@ def compute_ui_scale(window_width: int, window_height: int,
     width = max(int(window_width), 1)
     height = max(int(window_height), 1)
     raw = min(width / DESIGN_WIDTH, height / DESIGN_HEIGHT)
-    scale = math.floor(raw / 0.05 + 1e-9) * 0.05
+    scale = math.floor(raw / 0.02 + 1e-9) * 0.02
     scale = min(MAX_SCALE, max(MIN_SCALE, scale))
     reference = int(screen_width) if screen_width else width
     scale = min(scale, scale_cap_for_screen(reference))
