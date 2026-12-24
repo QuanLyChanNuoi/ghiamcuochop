@@ -105,8 +105,12 @@ class VietnameseTypingTest(unittest.TestCase):
 
     def test_info_entries_use_vietnamese_font_without_key_filter(self):
         self.assertIn("def _prepare_vietnamese_entry", UI_SOURCE)
+        # Ô thông tin biên bản/tìm kiếm/ghi chú là Tk Entry gốc
+        # (VietnameseEntry) để VNI ghép dấu được; các ô còn lại
+        # vẫn đặt font tiếng Việt qua _prepare_vietnamese_entry.
+        self.assertIn("class VietnameseEntry(tk.Entry):", UI_SOURCE)
         self.assertGreaterEqual(
-            UI_SOURCE.count("_prepare_vietnamese_entry("), 8)
+            UI_SOURCE.count("_vietnamese_entry("), 5)
         # Không validate/lọc phím nào được gắn vào ô nhập (lọc là
         # mất dấu khi bộ gõ ghép chữ).
         self.assertNotIn("validatecommand", UI_SOURCE)

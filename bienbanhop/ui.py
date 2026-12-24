@@ -75,6 +75,7 @@ from .transcriber import (
 from .ui_helpers import (
     VIETNAMESE_FONT_FAMILY,
     AccordionState,
+    convert_vietnamese_typing,
     is_text_input_class,
     normalize_vietnamese_text,
 )
@@ -145,6 +146,138 @@ def _prepare_vietnamese_entry(entry, size=12):
     except Exception:
         pass
     return entry
+
+
+class VietnameseEntry(tk.Entry):
+    """Ô nhập Tk GỐC cho thông tin biên bản, gõ VNI/Telex ra dấu.
+
+    CustomTkinter Entry là canvas bọc quanh Entry ẩn; trên máy
+    Nguyễn bộ gõ VNI không ghép được dấu trong đó ("Phong2 hop5"
+    giữ nguyên chữ số). Tk Entry gốc nhận trọn phím/IME của
+    Windows như Notepad. Thêm lớp dự phòng trong app: phím dấu VNI
+    (1-9) và Telex chắc chắn được chuyển ngay khi gõ
+    (Phong2 -> Phòng) kể cả khi bộ gõ đang tắt, giữ nguyên con
+    trỏ; bộ gõ đã ghép dấu sẵn thì không chuyển hai lần.
+    Placeholder tự vẽ bằng chữ mờ, get() trả "" khi đang hiện
+    placeholder để sync_form không lưu chữ gợi ý thành dữ liệu.
+    """
+
+    def __init__(self, parent, placeholder="", font=None, bg="#F4F6FD",
+                 fg="#161E38", border="#D9DFF2",
+                 placeholder_fg="#55607E", accent="#5B3DF0", **kwargs):
+        self._placeholder = placeholder or ""
+        self._placeholder_showing = False
+        self._colors = {
+            "bg": bg, "fg": fg, "border": border,
+            "placeholder_fg": placeholder_fg, "accent": accent,
+        }
+        super().__init__(
+            parent, font=font or (VIETNAMESE_FONT_FAMILY, 12),
+            bg=bg, fg=fg, insertbackground=fg,
+            selectbackground=accent, selectforeground="white",
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=border, highlightcolor=accent,
+            width=10, **kwargs)
+        # bind() luôn cộng thêm handler (add="+"): mã ngoài gắn
+        # <FocusOut>/<KeyRelease> không được ghi đè handler
+        # placeholder/chuyển dấu gắn ở đây.
+        super().bind("<FocusIn>", self._on_focus_in, add="+")
+        super().bind("<FocusOut>", self._on_focus_out, add="+")
+        super().bind("<KeyRelease>", self._on_key_release, add="+")
+        self._show_placeholder()
+
+    # -- placeholder -------------------------------------------------
+    def _show_placeholder(self):
+        if self._placeholder and not super().get():
+            self._placeholder_showing = True
+            super().delete(0, "end")
+            super().insert(0, self._placeholder)
+            super().configure(fg=self._colors["placeholder_fg"])
+            self.icursor(0)
+
+    def _hide_placeholder(self):
+        if self._placeholder_showing:
+            self._placeholder_showing = False
+            super().delete(0, "end")
+            super().configure(fg=self._colors["fg"])
+
+    def _on_focus_in(self, _event=None):
+        self._hide_placeholder()
+
+    def _on_focus_out(self, _event=None):
+        self._show_placeholder()
+
+    def get(self):
+        if self._placeholder_showing:
+            return ""
+        return super().get()
+
+    def insert(self, index, string):
+        if self._placeholder_showing:
+            self._hide_placeholder()
+        return super().insert(index, string)
+
+    def delete(self, first, last=None):
+        if self._placeholder_showing:
+            # Xóa khi đang hiện placeholder = vẫn trống; hiện lại
+            # placeholder nếu không đang focus (sync_form/_show_meeting
+            # gọi delete rồi insert giá trị thật ngay sau).
+            self._placeholder_showing = False
+            super().delete(0, "end")
+            super().configure(fg=self._colors["fg"])
+            if self.focus_get() is not self:
+                self._show_placeholder()
+            return None
+        result = super().delete(first, last)
+        if not super().get() and self.focus_get() is not self:
+            self._show_placeholder()
+        return result
+
+    # -- gắn handler/đặt vị trí: giữ chiều cao như CTkEntry cũ -----
+    def bind(self, sequence=None, func=None, add=None):
+        return super().bind(sequence, func, add="+")
+
+    def grid(self, **kwargs):
+        kwargs.setdefault("ipady", 5)
+        return super().grid(**kwargs)
+
+    def pack(self, **kwargs):
+        kwargs.setdefault("ipady", 5)
+        return super().pack(**kwargs)
+
+    def set_colors(self, bg, fg, border, placeholder_fg, accent):
+        self._colors = {
+            "bg": bg, "fg": fg, "border": border,
+            "placeholder_fg": placeholder_fg, "accent": accent,
+        }
+        super().configure(
+            bg=bg, insertbackground=fg, selectbackground=accent,
+            highlightbackground=border, highlightcolor=accent,
+            fg=placeholder_fg if self._placeholder_showing else fg)
+
+    # -- chuyển VNI/Telex dự phòng -----------------------------------
+    def _on_key_release(self, event):
+        if self._placeholder_showing:
+            return
+        # Ctrl/Alt + phím là phím tắt, không phải bỏ dấu.
+        if int(getattr(event, "state", 0) or 0) & 0x2000C:
+            return
+        char = getattr(event, "char", "") or ""
+        if len(char) != 1 or not char.isalnum():
+            return
+        try:
+            if self.selection_present():
+                return
+            cursor = self.index(tk.INSERT)
+        except Exception:
+            return
+        text = super().get()
+        new_text, new_cursor = convert_vietnamese_typing(text, cursor)
+        if new_text == text:
+            return
+        super().delete(0, "end")
+        super().insert(0, new_text)
+        self.icursor(new_cursor)
 
 
 _MIC_IMAGES = {}
@@ -376,6 +509,9 @@ class MeetingApp:
         # đóng băng xuống dòng khi ghi âm, đếm cập nhật bố cục/phút
         # ghi nhật ký chẩn đoán, cảnh báo âm lượng có trễ.
         self._wraplength_flushers: list = []
+        # Ô nhập Tk gốc (thông tin biên bản/tìm kiếm/ghi chú) để
+        # đổi màu theo giao diện sáng/tối và cỡ chữ theo tỷ lệ.
+        self._vietnamese_entries: list = []
         self._layout_counter = LayoutUpdateCounter(window=60.0)
         self._level_warning_state = LevelWarningState()
         self._frozen_wrap_width: int | None = None
@@ -458,6 +594,7 @@ class MeetingApp:
         self.ui_scale = scale
         ctk.set_widget_scaling(scale)
         self._apply_column_min_widths()
+        self._refresh_vietnamese_entries()
         # Hàng chép lời không gắn <Configure> riêng (tránh bão vẽ
         # lại); cửa sổ đã dừng kéo thì cập nhật bề ngang xuống dòng
         # một lượt duy nhất cho các hàng đang hiện.
@@ -491,6 +628,7 @@ class MeetingApp:
             self.ui_scale = scale
             ctk.set_widget_scaling(scale)
             self._apply_column_min_widths()
+            self._refresh_vietnamese_entries()
         # Hàng chép lời Tk thuần không tự đổi cỡ: dựng lại để chữ
         # theo cỡ mới (chỉ khi không ghi âm, số hàng hiện đã ảo hóa).
         if self.meeting.segments:
@@ -680,10 +818,8 @@ class MeetingApp:
             text_color=TEXT, command=self.import_audio,
         ).pack(side="left", expand=True, fill="x")
 
-        self.search_entry = ctk.CTkEntry(left, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="🔎 Tìm cuộc họp, nội dung, người nói..."
-        )
-        _prepare_vietnamese_entry(self.search_entry)
+        self.search_entry = self._vietnamese_entry(
+            left, "🔎 Tìm cuộc họp, nội dung, người nói...")
         self.search_entry.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.search_entry.bind("<KeyRelease>", self._on_search_typed)
 
@@ -791,9 +927,8 @@ class MeetingApp:
         add_row = ctk.CTkFrame(info, fg_color="transparent")
         add_row.grid(row=11, column=0, sticky="ew")
         add_row.grid_columnconfigure(0, weight=1)
-        self.participant_entry = ctk.CTkEntry(add_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="Ví dụ: Nguyễn Văn A - Phòng QLCN")
-        _prepare_vietnamese_entry(self.participant_entry)
+        self.participant_entry = self._vietnamese_entry(
+            add_row, "Ví dụ: Nguyễn Văn A - Phòng QLCN")
         self.participant_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.participant_entry.bind("<Return>", lambda _e: self.add_participant())
         ctk.CTkButton(add_row, text="Thêm", width=58,
@@ -810,9 +945,8 @@ class MeetingApp:
         agenda_row = ctk.CTkFrame(info, fg_color="transparent")
         agenda_row.grid(row=14, column=0, sticky="ew")
         agenda_row.grid_columnconfigure(0, weight=1)
-        self.agenda_entry = ctk.CTkEntry(agenda_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="Ví dụ: Báo cáo tổng đàn quý IV")
-        _prepare_vietnamese_entry(self.agenda_entry)
+        self.agenda_entry = self._vietnamese_entry(
+            agenda_row, "Ví dụ: Báo cáo tổng đàn quý IV")
         self.agenda_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.agenda_entry.bind("<Return>", lambda _e: self.add_agenda())
         ctk.CTkButton(agenda_row, text="Thêm", width=58,
@@ -1026,9 +1160,34 @@ class MeetingApp:
         except Exception:
             pass  # cửa sổ đã đóng
 
+    def _vietnamese_entry(self, parent, placeholder=""):
+        """Ô nhập Tk gốc màu theo giao diện, gõ VNI/Telex ra dấu."""
+        entry = VietnameseEntry(
+            parent, placeholder=placeholder, font=self._tk_font(12),
+            bg=self._theme_color(CARD_ALT),
+            fg=self._theme_color(TEXT),
+            border=self._theme_color(BORDER),
+            placeholder_fg=self._theme_color(MUTED),
+            accent=self._theme_color(ACCENT))
+        self._vietnamese_entries.append(entry)
+        return entry
+
+    def _refresh_vietnamese_entries(self) -> None:
+        """Đổi màu/cỡ chữ ô nhập Tk gốc theo giao diện + tỷ lệ mới."""
+        for entry in list(self._vietnamese_entries):
+            try:
+                entry.set_colors(
+                    bg=self._theme_color(CARD_ALT),
+                    fg=self._theme_color(TEXT),
+                    border=self._theme_color(BORDER),
+                    placeholder_fg=self._theme_color(MUTED),
+                    accent=self._theme_color(ACCENT))
+                entry.configure(font=self._tk_font(12))
+            except Exception:
+                pass
+
     def _form_entry(self, parent, row, placeholder):
-        entry = ctk.CTkEntry(parent, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder)
-        _prepare_vietnamese_entry(entry)
+        entry = self._vietnamese_entry(parent, placeholder)
         entry.grid(row=row, column=0, sticky="ew", pady=(0, 6))
         entry.bind("<FocusOut>", lambda _e: self.sync_form())
         entry.bind("<Return>", lambda _e: self.sync_form())
@@ -1217,9 +1376,9 @@ class MeetingApp:
         note_row = ctk.CTkFrame(transcript_card, fg_color="transparent")
         note_row.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 6))
         note_row.grid_columnconfigure(0, weight=1)
-        self.note_entry = ctk.CTkEntry(note_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
-             placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
-        _prepare_vietnamese_entry(self.note_entry)
+        self.note_entry = self._vietnamese_entry(
+            note_row,
+            "Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
         self.note_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.note_entry.bind("<Return>", lambda _e: self.add_note())
         ctk.CTkButton(note_row, text="Chèn ghi chú", width=104,
@@ -1400,6 +1559,7 @@ class MeetingApp:
         self.waveform.configure(
             bg="#1C2440" if self.settings.theme == "dark" else "#E7E1FF")
         self._wave_size = (0, 0)  # vẽ lại sóng âm theo màu nền mới
+        self._refresh_vietnamese_entries()
         self._draw_waveform(force=True)
         save_settings(self.settings)
 
