@@ -569,12 +569,13 @@ class MeetingApp:
         if event.width <= 1 or event.height <= 1:
             return
         self._pending_window_size = (event.width, event.height)
-        if self._resize_after is not None:
-            self.root.after_cancel(self._resize_after)
-        # Chờ cửa sổ dừng kéo hẳn (500ms) mới chỉnh tỷ lệ: chỉnh
-        # giữa chừng làm toàn bộ widget CustomTkinter vẽ lại.
-        self._resize_after = self.root.after(
-            500, self._apply_responsive_scale)
+        # Chỉnh tỷ lệ ngay trong lúc kéo, nhịp 90ms: giao diện co/
+        # giãn theo chuột từng bước nhỏ thay vì co hết mức rồi mới
+        # bung ra khi thả chuột. Nhịp 90ms đủ mượt mà không vẽ lại
+        # theo từng pixel làm giật máy yếu.
+        if self._resize_after is None:
+            self._resize_after = self.root.after(
+                90, self._apply_responsive_scale)
 
     def _apply_responsive_scale(self) -> None:
         """Đặt lại tỷ lệ giao diện theo kích thước cửa sổ hiện tại."""
