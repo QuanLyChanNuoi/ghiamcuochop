@@ -98,7 +98,7 @@ def classify_online_error(message: str, status: int = 0) -> str:
     if code in (401, 403) or any(k in text for k in (
             "mã truy cập", "unauthorized", "invalid api key",
             "api key not valid", "permission denied",
-            "không khớp", "không hợp lệ", "1010")):
+            "không khớp", "không hợp lệ", "1010", "từ chối khóa")):
         return "khóa/mã truy cập không đúng"
     if code == 409 or "shared_busy" in text or "đang có người" in text:
         return "API dùng chung đang bận"
@@ -119,6 +119,10 @@ def classify_online_error(message: str, status: int = 0) -> str:
             "không trả về nội dung", "nội dung trống", "safety",
             "blocked", "finishreason", "finish_reason")):
         return "AI không trả nội dung (bị chặn hoặc trả trống)"
+    if any(k in text for k in (
+            "1006", "1008", "1011", "websocket", "handshake",
+            "closed", "đóng phiên", "không kết nối được gemini")):
+        return "Gemini đóng phiên Live (mô hình/khóa chưa được cấp quyền Live)"
     if code >= 500 or "workers ai" in text or "5006" in text:
         return "lỗi máy chủ AI"
     return "lỗi không xác định"
