@@ -72,6 +72,12 @@ from .transcriber import (
     assign_speakers,
     transcribe_file,
 )
+from .ui_helpers import (
+    VIETNAMESE_FONT_FAMILY,
+    AccordionState,
+    is_text_input_class,
+    normalize_vietnamese_text,
+)
 from .ui_stability import (
     FrameTimeTracker,
     LayoutUpdateCounter,
@@ -120,8 +126,25 @@ def _font(size=13, bold=False):
     # Chữ lớn hơn 2 size trên mọi màn hình (yêu cầu của Nguyễn):
     # cộng tập trung tại đây nên mọi nhãn/nút/biên bản đều to lên,
     # CustomTkinter tự nhân tiếp tỷ lệ màn hình + hệ số người dùng.
-    return ctk.CTkFont(family="Segoe UI", size=font_design_size(size),
+    return ctk.CTkFont(family=VIETNAMESE_FONT_FAMILY,
+                       size=font_design_size(size),
                        weight="bold" if bold else "normal")
+
+
+def _prepare_vietnamese_entry(entry, size=12):
+    """Ô nhập gõ tiếng Việt (Unikey/EVKey Telex/VNI) không bị chặn.
+
+    Đặt font Segoe UI tường minh (đủ dấu dựng sẵn + tổ hợp) và
+    không gắn validate/lọc phím nào: bộ gõ cần nhận trọn chuỗi
+    phím rồi tự ghép dấu, lọc ký tự ở đây là mất dấu. Chuẩn hóa
+    NFC chỉ làm khi đọc giá trị ra (sync_form/add_*), không can
+    thiệp trong lúc đang gõ/dán.
+    """
+    try:
+        entry.configure(font=_font(size))
+    except Exception:
+        pass
+    return entry
 
 
 _MIC_IMAGES = {}
@@ -628,15 +651,20 @@ class MeetingApp:
         left = ctk.CTkFrame(main, corner_radius=16, fg_color=CARD, border_width=1, border_color=BORDER)
         left.grid(row=0, column=0, sticky="nsew",
                   padx=(0, 6 if self.compact else 10))
-        # Thư viện và thông tin biên bản cùng chia chiều cao còn lại;
-        # cả hai đều cuộn được nên thêm người/mục không đẩy nội dung
-        # tràn khỏi cột trái trên màn hình thấp.
-        # Thư viện chỉ chiếm một đoạn cố định (cuộn được), phần
-        # chiều cao còn lại cho thông tin biên bản; trước đây thư
-        # viện ăn 1/3 cột trái dù chỉ có vài cuộc họp.
-        left.grid_rowconfigure(3, weight=0)
-        left.grid_rowconfigure(4, weight=0)
-        left.grid_rowconfigure(5, weight=1)
+        # Hai khung trái CỐ ĐỊNH vị trí + tỷ lệ chiều cao (thư viện
+        # 2 phần, thông tin biên bản 5 phần của chiều cao còn lại):
+        # tiêu đề/thanh công cụ đứng yên ngoài vùng cuộn, chỉ nội
+        # dung bên trong kéo lên/xuống. Thêm cuộc họp/người/mục
+        # không làm khung phình hay đẩy khung kia xô lệch; cửa sổ
+        # đổi kích thước thì hai khung co giãn theo đúng tỷ lệ này.
+        left.grid_rowconfigure(0, weight=0)
+        left.grid_rowconfigure(1, weight=0)
+        left.grid_rowconfigure(
+            2, weight=2, uniform="left-panels",
+            minsize=118 if self.compact else 150)
+        left.grid_rowconfigure(
+            3, weight=5, uniform="left-panels",
+            minsize=210 if self.compact else 270)
         left.grid_columnconfigure(0, weight=1)
 
         actions = ctk.CTkFrame(left, fg_color="transparent")
@@ -655,16 +683,30 @@ class MeetingApp:
         self.search_entry = ctk.CTkEntry(left, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
              placeholder_text="🔎 Tìm cuộc họp, nội dung, người nói..."
         )
+        _prepare_vietnamese_entry(self.search_entry)
         self.search_entry.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.search_entry.bind("<KeyRelease>", self._on_search_typed)
 
-        ctk.CTkLabel(left, text="THƯ VIỆN CUỘC HỌP", font=_font(11, bold=True),
-                     text_color=MUTED).grid(
-            row=2, column=0, sticky="w", padx=14)
+        # Khung thư viện cố định: tiêu đề + thanh công cụ đứng yên,
+        # chỉ danh sách cuộc họp cuộn bên trong.
+        self.library_panel = ctk.CTkFrame(
+            left, fg_color="transparent")
+        self.library_panel.grid(
+            row=2, column=0, sticky="nsew", padx=6, pady=(0, 6))
+        self.library_panel.grid_propagate(False)
+        self.library_panel.grid_columnconfigure(0, weight=1)
+        self.library_panel.grid_rowconfigure(0, weight=0)
+        self.library_panel.grid_rowconfigure(1, weight=0)
+        self.library_panel.grid_rowconfigure(2, weight=1)
+        ctk.CTkLabel(
+            self.library_panel, text="THƯ VIỆN CUỘC HỌP",
+            font=_font(11, bold=True), text_color=MUTED).grid(
+            row=0, column=0, sticky="w", padx=8)
         # Thanh công cụ chọn/xóa nhiều cuộc họp cùng lúc: tích ô
         # vuông ở từng hàng rồi bấm "Xóa đã chọn (N)".
-        library_tools = ctk.CTkFrame(left, fg_color="transparent")
-        library_tools.grid(row=3, column=0, sticky="ew", padx=10,
+        library_tools = ctk.CTkFrame(
+            self.library_panel, fg_color="transparent")
+        library_tools.grid(row=1, column=0, sticky="ew", padx=4,
                            pady=(4, 0))
         library_tools.grid_columnconfigure(0, weight=4)
         library_tools.grid_columnconfigure(1, weight=3)
@@ -690,77 +732,94 @@ class MeetingApp:
             command=self.delete_selected_meetings)
         self._library_delete_button.grid(row=0, column=2, sticky="ew")
         self.library_frame = ctk.CTkScrollableFrame(
-            left, fg_color="transparent",
-            height=76 if self.compact else 132)
-        self.library_frame.grid(row=4, column=0, sticky="nsew", padx=8, pady=(4, 8))
+            self.library_panel, fg_color="transparent")
+        self.library_frame.grid(
+            row=2, column=0, sticky="nsew", padx=2, pady=(4, 2))
         self.library_frame.grid_columnconfigure(0, weight=1)
         self._stabilize_scrollbar(self.library_frame)
 
-        info = ctk.CTkScrollableFrame(left, fg_color="transparent")
-        info.grid(row=5, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        # Khung thông tin biên bản cố định: tiêu đề đứng yên, toàn
+        # bộ ô nhập/danh sách thành phần/chương trình cuộn bên
+        # trong; thêm người/mục chỉ dài vùng cuộn, không đẩy khung.
+        self.info_panel = ctk.CTkFrame(left, fg_color="transparent")
+        self.info_panel.grid(
+            row=3, column=0, sticky="nsew", padx=6, pady=(0, 8))
+        self.info_panel.grid_propagate(False)
+        self.info_panel.grid_columnconfigure(0, weight=1)
+        self.info_panel.grid_rowconfigure(0, weight=0)
+        self.info_panel.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            self.info_panel, text="THÔNG TIN BIÊN BẢN",
+            font=_font(11, bold=True), text_color=MUTED).grid(
+            row=0, column=0, sticky="w", padx=8, pady=(0, 4))
+        info = ctk.CTkScrollableFrame(
+            self.info_panel, fg_color="transparent")
+        self.info_frame = info
+        info.grid(row=1, column=0, sticky="nsew", padx=2)
         info.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(info, text="THÔNG TIN BIÊN BẢN", font=_font(11, bold=True),
-                     text_color=MUTED).grid(
-            row=0, column=0, sticky="w", pady=(0, 6))
+        self._stabilize_scrollbar(info)
 
         def field_label(row, text):
             ctk.CTkLabel(info, text=text, font=_font(11, bold=True),
                          text_color=MUTED).grid(
                 row=row, column=0, sticky="w", pady=(4, 2))
 
-        field_label(1, "Tên cuộc họp")
+        field_label(0, "Tên cuộc họp")
         self.title_entry = self._form_entry(
-            info, 2, "Ví dụ: Họp giao ban tháng 12/2026")
-        field_label(3, "Mẫu biên bản")
+            info, 1, "Ví dụ: Họp giao ban tháng 12/2026")
+        field_label(2, "Mẫu biên bản")
         template_labels = [TEMPLATES[k]["label"] for k in TEMPLATES]
         self.template_menu = ctk.CTkOptionMenu(info, fg_color=BTN_SOFT, button_color=ACCENT, button_hover_color=ACCENT_HOVER, text_color=TEXT, dropdown_fg_color=CARD, dropdown_text_color=TEXT, dropdown_hover_color=BTN_HOVER,
-             values=template_labels, command=self._on_template_changed)
-        self.template_menu.grid(row=4, column=0, sticky="ew", pady=(0, 6))
-        field_label(5, "Địa điểm họp")
+             values=template_labels, font=_font(12),
+             command=self._on_template_changed)
+        self.template_menu.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        field_label(4, "Địa điểm họp")
         self.location_entry = self._form_entry(
-            info, 6, "Ví dụ: Phòng họp Chi cục")
-        field_label(7, "Chủ trì cuộc họp")
+            info, 5, "Ví dụ: Phòng họp Chi cục")
+        field_label(6, "Chủ trì cuộc họp")
         self.chair_entry = self._form_entry(
-            info, 8, "Họ tên, chức vụ người chủ trì")
-        field_label(9, "Thư ký cuộc họp")
+            info, 7, "Họ tên, chức vụ người chủ trì")
+        field_label(8, "Thư ký cuộc họp")
         self.secretary_entry = self._form_entry(
-            info, 10, "Họ tên người ghi biên bản")
+            info, 9, "Họ tên người ghi biên bản")
 
         _part_label = ctk.CTkLabel(
             info, text="Thành phần tham dự",
             font=_font(12, bold=True), anchor="w", justify="left")
-        _part_label.grid(row=11, column=0, sticky="ew", pady=(6, 4))
+        _part_label.grid(row=10, column=0, sticky="ew", pady=(6, 4))
         self._bind_wrap(info, _part_label, pad=16)
         add_row = ctk.CTkFrame(info, fg_color="transparent")
-        add_row.grid(row=12, column=0, sticky="ew")
+        add_row.grid(row=11, column=0, sticky="ew")
         add_row.grid_columnconfigure(0, weight=1)
         self.participant_entry = ctk.CTkEntry(add_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
              placeholder_text="Ví dụ: Nguyễn Văn A - Phòng QLCN")
+        _prepare_vietnamese_entry(self.participant_entry)
         self.participant_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.participant_entry.bind("<Return>", lambda _e: self.add_participant())
         ctk.CTkButton(add_row, text="Thêm", width=58,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_participant).grid(row=0, column=1)
         self.participants_frame = ctk.CTkFrame(info, fg_color="transparent")
-        self.participants_frame.grid(row=13, column=0, sticky="ew", pady=(6, 0))
+        self.participants_frame.grid(row=12, column=0, sticky="ew", pady=(6, 0))
 
         _agenda_label = ctk.CTkLabel(
             info, text="Chương trình / nội dung họp",
             font=_font(12, bold=True), anchor="w", justify="left")
-        _agenda_label.grid(row=14, column=0, sticky="ew", pady=(8, 4))
+        _agenda_label.grid(row=13, column=0, sticky="ew", pady=(8, 4))
         self._bind_wrap(info, _agenda_label, pad=16)
         agenda_row = ctk.CTkFrame(info, fg_color="transparent")
-        agenda_row.grid(row=15, column=0, sticky="ew")
+        agenda_row.grid(row=14, column=0, sticky="ew")
         agenda_row.grid_columnconfigure(0, weight=1)
         self.agenda_entry = ctk.CTkEntry(agenda_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
              placeholder_text="Ví dụ: Báo cáo tổng đàn quý IV")
+        _prepare_vietnamese_entry(self.agenda_entry)
         self.agenda_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.agenda_entry.bind("<Return>", lambda _e: self.add_agenda())
         ctk.CTkButton(agenda_row, text="Thêm", width=58,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
                       command=self.add_agenda).grid(row=0, column=1)
         self.agenda_frame = ctk.CTkFrame(info, fg_color="transparent")
-        self.agenda_frame.grid(row=16, column=0, sticky="ew", pady=(6, 0))
+        self.agenda_frame.grid(row=15, column=0, sticky="ew", pady=(6, 0))
 
     def _set_label(self, label, text: str, text_color=None) -> None:
         """Đặt chữ cho nhãn chỉ khi thật sự đổi.
@@ -969,6 +1028,7 @@ class MeetingApp:
 
     def _form_entry(self, parent, row, placeholder):
         entry = ctk.CTkEntry(parent, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT, placeholder_text=placeholder)
+        _prepare_vietnamese_entry(entry)
         entry.grid(row=row, column=0, sticky="ew", pady=(0, 6))
         entry.bind("<FocusOut>", lambda _e: self.sync_form())
         entry.bind("<Return>", lambda _e: self.sync_form())
@@ -1159,6 +1219,7 @@ class MeetingApp:
         note_row.grid_columnconfigure(0, weight=1)
         self.note_entry = ctk.CTkEntry(note_row, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT,
              placeholder_text="Ghi chú nhanh trong lúc họp, Enter để chèn vào biên bản...")
+        _prepare_vietnamese_entry(self.note_entry)
         self.note_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.note_entry.bind("<Return>", lambda _e: self.add_note())
         ctk.CTkButton(note_row, text="Chèn ghi chú", width=104,
@@ -1401,10 +1462,19 @@ class MeetingApp:
         self._library_selected = set()
         self.refresh_library()
 
-    def refresh_library(self) -> None:
+    def refresh_library(self, preserve_scroll: bool = False) -> None:
+        # Gõ thông tin biên bản rồi rời ô (FocusOut -> sync_form)
+        # không được làm danh sách thư viện nhảy về đầu: khung cố
+        # định, vị trí cuộn bên trong cũng giữ nguyên.
+        _scroll_top = None
+        if preserve_scroll:
+            try:
+                _scroll_top = self.library_frame._parent_canvas.yview()[0]
+            except Exception:
+                _scroll_top = None
         for child in self.library_frame.winfo_children():
             child.destroy()
-        query = self.search_entry.get().strip()
+        query = normalize_vietnamese_text(self.search_entry.get())
         meetings = self.store.list_meetings(query)[:30]
         # Lựa chọn chỉ giữ các cuộc họp còn đang hiện: tìm kiếm lọc
         # bớt hay cuộc họp vừa bị xóa thì tự rơi khỏi danh sách chọn.
@@ -1412,11 +1482,22 @@ class MeetingApp:
         self._library_selected = prune_selection(
             self._library_selected, self._library_visible_ids)
         self._update_library_toolbar()
+
+        def _restore_scroll() -> None:
+            if _scroll_top is None:
+                return
+            try:
+                self.library_frame._parent_canvas.yview_moveto(
+                    _scroll_top)
+            except Exception:
+                pass
+
         if not meetings:
             ctk.CTkLabel(
                 self.library_frame, text="Chưa có cuộc họp nào.",
                 font=_font(11), text_color=MUTED,
             ).grid(row=0, column=0, sticky="w", padx=6, pady=6)
+            self.root.after_idle(_restore_scroll)
             return
         status_labels = {
             "draft": "Bản nháp", "recording": "Đang ghi",
@@ -1465,6 +1546,7 @@ class MeetingApp:
                 command=lambda mid=item["id"], title=item["title"]:
                     self.delete_meeting(mid, title),
             ).grid(row=0, column=3)
+        self.root.after_idle(_restore_scroll)
 
     def _on_search_typed(self, _event=None) -> None:
         if self._search_after:
@@ -1628,13 +1710,16 @@ class MeetingApp:
 
     def sync_form(self) -> None:
         meeting = self.meeting
-        meeting.title = self.title_entry.get().strip() or "Cuộc họp mới"
-        meeting.location = self.location_entry.get().strip()
-        meeting.chair = self.chair_entry.get().strip()
-        meeting.secretary = self.secretary_entry.get().strip()
+        meeting.title = (normalize_vietnamese_text(self.title_entry.get())
+                         or "Cuộc họp mới")
+        meeting.location = normalize_vietnamese_text(
+            self.location_entry.get())
+        meeting.chair = normalize_vietnamese_text(self.chair_entry.get())
+        meeting.secretary = normalize_vietnamese_text(
+            self.secretary_entry.get())
         self.store.save_meeting(meeting)
         self.refresh_minutes_panels()
-        self.refresh_library()
+        self.refresh_library(preserve_scroll=True)
 
     def _on_template_changed(self, label: str) -> None:
         for key, template in TEMPLATES.items():
@@ -1647,7 +1732,7 @@ class MeetingApp:
         self.refresh_minutes_panels(force=True)
 
     def add_participant(self) -> None:
-        name = self.participant_entry.get().strip()
+        name = normalize_vietnamese_text(self.participant_entry.get())
         if not name:
             return
         if name not in self.meeting.participants:
@@ -1686,7 +1771,7 @@ class MeetingApp:
             ).grid(row=0, column=1)
 
     def add_agenda(self) -> None:
-        item = self.agenda_entry.get().strip()
+        item = normalize_vietnamese_text(self.agenda_entry.get())
         if not item:
             return
         self.meeting.agenda.append(item)
@@ -2429,7 +2514,7 @@ class MeetingApp:
         self._insert_segment(segment)
 
     def add_note(self) -> None:
-        text = self.note_entry.get().strip()
+        text = normalize_vietnamese_text(self.note_entry.get())
         if not text:
             return
         at = self.recorder.elapsed if self.recorder.recording else (
@@ -2756,6 +2841,7 @@ class MeetingApp:
         ctk.CTkLabel(dialog, text="Người nói", font=_font(12, bold=True)).pack(
             anchor="w", padx=16, pady=(14, 4))
         speaker_entry = ctk.CTkEntry(dialog, fg_color=CARD_ALT, border_color=BORDER, text_color=TEXT)
+        _prepare_vietnamese_entry(speaker_entry)
         speaker_entry.pack(fill="x", padx=16)
         speaker_entry.insert(0, segment.speaker)
         ctk.CTkLabel(dialog, text="Nội dung", font=_font(12, bold=True)).pack(
@@ -2767,8 +2853,10 @@ class MeetingApp:
         buttons.pack(fill="x", padx=16, pady=14)
 
         def save() -> None:
-            segment.speaker = speaker_entry.get().strip() or "Chưa xác định"
-            segment.text = text_box.get("1.0", "end").strip()
+            segment.speaker = (normalize_vietnamese_text(
+                speaker_entry.get()) or "Chưa xác định")
+            segment.text = normalize_vietnamese_text(
+                text_box.get("1.0", "end"))
             if segment.speaker not in self.meeting.participants and \
                     segment.speaker != "Chưa xác định":
                 self.meeting.participants.append(segment.speaker)
@@ -3848,18 +3936,18 @@ class MeetingApp:
 
 
     def open_settings(self) -> None:
-        """Cài đặt 5 mục đánh số, ngôn ngữ plain cho cán bộ không rành kỹ thuật.
+        """Cài đặt accordion gọn: mỗi lần chỉ mở một mục.
 
-        1 Nguồn chép lời online · 2 Chép lời offline · 3 Biên bản tự
-        động · 4 Âm thanh/micro · 5 Khác. Mỗi ô có một dòng giải
-        thích dùng để làm gì/khi nào cần; trường ít dùng nằm trong
-        "Nâng cao" gập lại. Không mất cài đặt nào của bản cũ.
+        1 Nguồn chép lời online (ưu tiên 1/2/3 dạng tab) · 2 Chép
+        lời offline · 3 Biên bản tự động · 4 Âm thanh/micro · 5 Khác
+        · Nâng cao. Bấm tiêu đề mục nào thì mục đó bung ra, mục đang
+        mở tự gập lại; không mất cài đặt nào của bản cũ.
         """
         dialog = ctk.CTkToplevel(self.root)
         dialog.configure(fg_color=BG)
         dialog.title("Cài đặt")
         _dw, _dh = scaled_dialog_size(
-            680, 760, self.ui_scale, self.screen_width, self.screen_height)
+            680, 700, self.ui_scale, self.screen_width, self.screen_height)
         self._center_dialog(dialog, _dw, _dh)
         dialog.transient(self.root)
         dialog.grab_set()
@@ -3880,7 +3968,7 @@ class MeetingApp:
         ).pack(anchor="w")
         ctk.CTkLabel(
             head_text,
-            text="Chỉ cần chỉnh mục 1 là dùng được; còn lại để nguyên.",
+            text="Bấm một mục để mở; chỉ cần chỉnh mục 1 là dùng được.",
             font=_font(11), text_color=MUTED).pack(anchor="w")
         # Thẻ tóm tắt trạng thái: nhìn một lượt biết đang chạy thế nào.
         summary = ctk.CTkFrame(
@@ -3900,28 +3988,79 @@ class MeetingApp:
             wraplength=590, justify="left").pack(
                 anchor="w", padx=12, pady=8)
 
-        def section(number: int, title: str, subtitle: str):
+        # Accordion: một mục mở tại một thời điểm (kể cả Nâng cao).
+        # Nội dung mục gập chỉ ẩn đi, widget/giá trị vẫn nguyên để
+        # Lưu đọc đủ mọi cài đặt như trước.
+        accordion = AccordionState(
+            keys=("sec1", "sec2", "sec3", "sec4", "sec5", "advanced"),
+            open_key="sec1")
+        section_parts = {}
+        # Tham chiếu để kiểm thử/tương tác accordion mà không dò
+        # cây widget; không ảnh hưởng vận hành.
+        self._settings_accordion = accordion
+        self._settings_section_parts = section_parts
+
+        def refresh_accordion() -> None:
+            for key, parts in section_parts.items():
+                opened = accordion.is_open(key)
+                if opened:
+                    parts["content"].pack(
+                        fill="x", padx=14, pady=(2, 12))
+                else:
+                    parts["content"].pack_forget()
+                parts["chevron"].configure(text="▾" if opened else "▸")
+                parts["header"].configure(
+                    fg_color=ACCENT_SOFT if opened else "transparent")
+
+        def toggle_section(key: str) -> None:
+            accordion.toggle(key)
+            refresh_accordion()
+
+        def section(number, title: str, subtitle: str, key: str):
             frame = ctk.CTkFrame(
                 body, fg_color=CARD, corner_radius=12,
                 border_width=1, border_color=BORDER)
-            frame.pack(fill="x", pady=(0, 10))
-            inner = ctk.CTkFrame(frame, fg_color="transparent")
-            inner.pack(fill="x", padx=14, pady=(10, 12))
-            title_row = ctk.CTkFrame(inner, fg_color="transparent")
-            title_row.pack(fill="x")
-            ctk.CTkLabel(
-                title_row, text=str(number), width=26, height=26,
+            frame.pack(fill="x", pady=(0, 8))
+            header = ctk.CTkFrame(
+                frame, fg_color="transparent", corner_radius=10,
+                cursor="hand2")
+            header.pack(fill="x", padx=6, pady=6)
+            badge = ctk.CTkLabel(
+                header, text=str(number), width=26, height=26,
                 corner_radius=13, fg_color=ACCENT, text_color="white",
-                font=_font(12, bold=True)).pack(side="left")
-            ctk.CTkLabel(
-                title_row, text=title,
-                font=_font(14, bold=True), text_color=TEXT,
-            ).pack(side="left", padx=(8, 0))
+                font=_font(12, bold=True), cursor="hand2")
+            badge.pack(side="left", padx=(6, 0), pady=4)
+            # Tiêu đề là nút bấm thật: bấm vào chữ luôn bung/gập,
+            # không phụ thuộc sự kiện chuột truyền qua canvas nội
+            # bộ của CustomTkinter.
+            title_label = ctk.CTkButton(
+                header, text=title, font=_font(14, bold=True),
+                text_color=TEXT, anchor="w", height=34,
+                fg_color="transparent", hover_color=ACCENT_SOFT,
+                command=lambda k=key: toggle_section(k))
+            title_label.pack(
+                side="left", fill="x", expand=True, padx=(8, 0))
+            chevron = ctk.CTkLabel(
+                header, text="▸", width=28, font=_font(14, bold=True),
+                text_color=MUTED, cursor="hand2")
+            chevron.pack(side="right", padx=(0, 6))
+            for widget in (header, badge, chevron):
+                widget.bind(
+                    "<Button-1>",
+                    lambda _e, k=key: toggle_section(k))
+            inner = ctk.CTkFrame(frame, fg_color="transparent")
             if subtitle:
                 ctk.CTkLabel(
                     inner, text=subtitle, font=_font(11),
                     text_color=MUTED, wraplength=580,
-                    justify="left").pack(anchor="w", pady=(4, 2))
+                    justify="left").pack(anchor="w", pady=(2, 2))
+            section_parts[key] = {
+                "header": header, "content": inner,
+                "chevron": chevron, "title": title_label}
+            if accordion.is_open(key):
+                inner.pack(fill="x", padx=14, pady=(2, 12))
+                chevron.configure(text="▾")
+                header.configure(fg_color=ACCENT_SOFT)
             return inner
 
         def field(parent, label_text, hint, value="",
@@ -3938,6 +4077,7 @@ class MeetingApp:
                     row, fg_color=CARD_ALT, border_color=BORDER,
                     text_color=TEXT, placeholder_text=placeholder,
                     show="•")
+                _prepare_vietnamese_entry(widget)
                 widget.pack(side="left", fill="x", expand=True)
                 shown = {"value": False}
 
@@ -3958,6 +4098,7 @@ class MeetingApp:
                     parent, fg_color=CARD_ALT, border_color=BORDER,
                     text_color=TEXT, placeholder_text=placeholder,
                     show=show)
+                _prepare_vietnamese_entry(widget)
                 widget.pack(fill="x")
             if value:
                 widget.insert(0, value)
@@ -4007,8 +4148,9 @@ class MeetingApp:
         # ---------- 1. Nguồn chép lời online ----------
         sec1 = section(
             1, "Nguồn chép lời online (miễn phí)",
-            "Lỗi tự lùi nguồn sau, không nhảy qua lại. Bấm chọn một "
-            "thẻ rồi Lưu để dùng nguồn đó trước.")
+            "Lỗi tự lùi nguồn sau, không nhảy qua lại. Bấm tab ưu "
+            "tiên 1/2/3 để xem/sửa nguồn đó, Lưu để dùng trước.",
+            key="sec1")
         online_var = switch(
             sec1, "Bật chép lời online khi có Wi-Fi",
             "Tắt khi họp nhạy cảm: chép hoàn toàn trên máy này.",
@@ -4017,33 +4159,58 @@ class MeetingApp:
             value=online_ai.online_source_of(settings))
         source_cards = {
             "gemini_live": (
-                "Ưu tiên 1 · Gemini Transcribe Live (streaming thật)",
-                "Chữ hiện dần khi đang nói. Cần khóa riêng bên dưới."),
+                "1 · Gemini",
+                "Ưu tiên 1 · Gemini Transcribe Live (streaming thật) "
+                "— chữ hiện dần khi đang nói. Cần khóa riêng bên dưới."),
             "groq": (
-                "Ưu tiên 2 · Groq (khóa cá nhân)",
-                "Dự phòng khi Gemini lỗi/hết hạn mức."),
+                "2 · Groq",
+                "Ưu tiên 2 · Groq (khóa cá nhân) — dự phòng khi "
+                "Gemini lỗi/hết hạn mức."),
             "cloudflare": (
-                "Ưu tiên 3 · Cloudflare Workers AI (máy chủ chung)",
-                "Đã điền sẵn, không cần chỉnh."),
+                "3 · Cloudflare",
+                "Ưu tiên 3 · Cloudflare Workers AI (máy chủ chung) "
+                "— đã điền sẵn, không cần chỉnh."),
         }
+        # Tab ưu tiên 1/2/3 gọn một hàng: bấm tab nào chỉ bung
+        # trường của nguồn đó trong vùng dưới; hai nguồn còn lại
+        # gập lại nhưng giá trị đã nhập vẫn giữ nguyên khi Lưu.
+        source_tabs = ctk.CTkFrame(
+            sec1, fg_color=CARD_ALT, corner_radius=10,
+            border_width=1, border_color=BORDER)
+        source_tabs.pack(fill="x", pady=(10, 0))
+        for column in range(3):
+            source_tabs.grid_columnconfigure(column, weight=1)
+        source_tab_buttons = {}
+
+        def select_source(key: str) -> None:
+            source_var.set(key)
+            refresh_source()
+
+        for column, (key, (tab_text, _desc)) in enumerate(
+                source_cards.items()):
+            button = ctk.CTkButton(
+                source_tabs, text=tab_text, height=36,
+                font=_font(12, bold=True), corner_radius=8,
+                fg_color="transparent", hover_color=BTN_HOVER,
+                text_color=TEXT,
+                command=lambda k=key: select_source(k))
+            button.grid(row=0, column=column, sticky="ew",
+                        padx=4, pady=4)
+            source_tab_buttons[key] = button
+        source_body = ctk.CTkFrame(
+            sec1, fg_color=CARD_ALT, corner_radius=10,
+            border_width=1, border_color=BORDER)
+        source_body.pack(fill="x", pady=(6, 0))
+        source_desc_label = ctk.CTkLabel(
+            source_body, text="", font=_font(11), text_color=MUTED,
+            wraplength=560, justify="left")
+        source_desc_label.pack(anchor="w", padx=12, pady=(10, 2))
         source_frames = {}
-        for key, (title, desc) in source_cards.items():
-            card = ctk.CTkFrame(
-                sec1, fg_color=CARD_ALT, corner_radius=10,
-                border_width=1, border_color=BORDER)
-            card.pack(fill="x", pady=(8, 0))
-            ctk.CTkRadioButton(
-                card, text=title, variable=source_var, value=key,
-                font=_font(12, bold=True), text_color=TEXT,
-                fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                command=lambda: refresh_source(),
-            ).pack(anchor="w", padx=12, pady=(10, 0))
-            ctk.CTkLabel(
-                card, text=desc, font=_font(11), text_color=MUTED,
-                wraplength=540, justify="left").pack(
-                    anchor="w", padx=12, pady=(2, 4))
-            holder = ctk.CTkFrame(card, fg_color="transparent")
-            holder.pack(fill="x", padx=12, pady=(0, 10))
+        self._settings_source_tabs = source_tab_buttons
+        self._settings_source_frames = source_frames
+        self._settings_source_var = source_var
+        for key in source_cards:
+            holder = ctk.CTkFrame(source_body, fg_color="transparent")
             source_frames[key] = holder
 
         groq_key_entry = field(
@@ -4081,16 +4248,25 @@ class MeetingApp:
         ).pack(anchor="w", pady=(0, 4))
 
         def refresh_source() -> None:
-            visible = online_ai.source_fields_visible(source_var.get())
+            selected = source_var.get()
+            visible = online_ai.source_fields_visible(selected)
             for name, holder in source_frames.items():
                 if visible[name]:
                     holder.pack(fill="x", padx=12, pady=(0, 10))
                 else:
                     holder.pack_forget()
+            for name, button in source_tab_buttons.items():
+                active = name == selected
+                button.configure(
+                    fg_color=ACCENT if active else "transparent",
+                    hover_color=ACCENT_HOVER if active else BTN_HOVER,
+                    text_color="white" if active else TEXT)
+            source_desc_label.configure(
+                text=source_cards.get(selected, ("", ""))[1])
             if self.groq_status_label is not None:
                 try:
                     self.groq_status_label.configure(
-                        text=online_ai.usage_summary(source_var.get()))
+                        text=online_ai.usage_summary(selected))
                 except Exception:
                     pass
 
@@ -4155,7 +4331,7 @@ class MeetingApp:
         # ---------- 2. Chép lời offline ----------
         sec2 = section(
             2, "Chép lời offline (trên máy này)",
-            "Khi không có mạng hoặc họp nhạy cảm.")
+            "Khi không có mạng hoặc họp nhạy cảm.", key="sec2")
         model_labels = {name: name for name in MODELS}
         model_var = option(
             sec2, "Mô hình chép lời offline",
@@ -4177,8 +4353,7 @@ class MeetingApp:
 
         # ---------- 3. Biên bản tự động ----------
         sec3 = section(
-            3, "Biên bản tự động & xuất Word",
-            "")
+            3, "Biên bản tự động & xuất Word", "", key="sec3")
         auto_rewrite_var = switch(
             sec3, "Tự viết lại biên bản bằng AI khi đang họp",
             "Bạn sửa tay thì AI tạm dừng, không ghi đè.",
@@ -4208,7 +4383,8 @@ class MeetingApp:
         # ---------- 4. Âm thanh / micro ----------
         sec4 = section(
             4, "Âm thanh / micro",
-            "Nói gần micro quan trọng nhất cho độ chính xác.")
+            "Nói gần micro quan trọng nhất cho độ chính xác.",
+            key="sec4")
         self.microphones = list_input_devices()
         mic_names = ["Micro mặc định"] + [
             d["name"] for d in self.microphones]
@@ -4221,9 +4397,7 @@ class MeetingApp:
             else "Micro mặc định")
 
         # ---------- 5. Khác ----------
-        sec5 = section(
-            5, "Khác",
-            "")
+        sec5 = section(5, "Khác", "", key="sec5")
         theme_labels = {"light": "Sáng", "dark": "Tối",
                         "system": "Theo hệ thống"}
         theme_var = option(
@@ -4249,17 +4423,9 @@ class MeetingApp:
             "Có bản mới sẽ hỏi trước, không tự cài.",
             settings.auto_check_update)
 
-        # ---------- Nâng cao (gập lại) ----------
-        adv_toggle = ctk.CTkButton(
-            body, text="▸ Nâng cao (ít khi cần chỉnh)",
-            fg_color=BTN_SOFT, hover_color=BTN_HOVER, text_color=TEXT,
-            font=_font(12, bold=True))
-        adv_toggle.pack(fill="x", pady=(0, 12))
-        adv = ctk.CTkFrame(
-            body, fg_color=CARD, corner_radius=12, border_width=1,
-            border_color=BORDER)
-        adv_inner = ctk.CTkFrame(adv, fg_color="transparent")
-        adv_inner.pack(fill="x", padx=14, pady=12)
+        # ---------- Nâng cao (accordion, gập mặc định) ----------
+        adv_inner = section(
+            "＋", "Nâng cao (ít khi cần chỉnh)", "", key="advanced")
         provider_labels = {
             "auto": "Chuỗi ưu tiên Gemini -> Groq -> Cloudflare (khuyên dùng)",
             "groq": "Chuỗi ưu tiên Gemini -> Groq -> Cloudflare",
@@ -4305,18 +4471,6 @@ class MeetingApp:
             text=f"{APP_NAME}\n{COPYRIGHT_LINE}\n{AUTHOR_LINE}",
             font=_font(11), text_color=MUTED, justify="left").pack(
                 anchor="w", pady=(14, 0))
-        adv_open = {"value": False}
-
-        def toggle_advanced() -> None:
-            adv_open["value"] = not adv_open["value"]
-            if adv_open["value"]:
-                adv.pack(fill="x", pady=(0, 12), after=adv_toggle)
-                adv_toggle.configure(text="▾ Nâng cao (ít khi cần chỉnh)")
-            else:
-                adv.pack_forget()
-                adv_toggle.configure(text="▸ Nâng cao (ít khi cần chỉnh)")
-
-        adv_toggle.configure(command=toggle_advanced)
 
         def save() -> None:
             old_source = settings.online_source
@@ -4324,7 +4478,7 @@ class MeetingApp:
             settings.online_enabled = bool(online_var.get())
             settings.online_source = source_var.get()
             if settings.online_source != old_source:
-                # Tự đổi thẻ nguồn = chọn nguồn đó dùng trước ngay;
+                # Tự đổi tab nguồn = chọn nguồn đó dùng trước ngay;
                 # không đổi thì giữ tự động Gemini->Groq->Cloudflare.
                 settings.online_preferred_source = \
                     settings.online_source
@@ -4352,10 +4506,14 @@ class MeetingApp:
             settings.auto_export_word = bool(auto_export_var.get())
             settings.template = chosen(
                 template_labels, template_var, settings.template)
-            settings.organization = org_entry.get().strip()
-            settings.place = place_entry.get().strip() or "TP. Hồ Chí Minh"
-            settings.default_chair = chair_entry.get().strip()
-            settings.default_secretary = secretary_entry.get().strip()
+            settings.organization = normalize_vietnamese_text(
+                org_entry.get())
+            settings.place = (normalize_vietnamese_text(place_entry.get())
+                              or "TP. Hồ Chí Minh")
+            settings.default_chair = normalize_vietnamese_text(
+                chair_entry.get())
+            settings.default_secretary = normalize_vietnamese_text(
+                secretary_entry.get())
             mic = chosen(mic_labels, mic_var, "Micro mặc định")
             settings.microphone = "" if mic == "Micro mặc định" else mic
             settings.theme = chosen(theme_labels, theme_var, "light")
@@ -4370,7 +4528,8 @@ class MeetingApp:
             settings.groq_chat_model = (
                 groq_chat_entry.get().strip() or settings.groq_chat_model)
             settings.export_folder = export_folder_entry.get().strip()
-            settings.glossary = glossary_box.get("1.0", "end").strip()
+            settings.glossary = normalize_vietnamese_text(
+                glossary_box.get("1.0", "end"))
             save_settings(settings)
             dialog.destroy()
             # Áp dụng ngay từ câu kế tiếp, không cần khởi động lại
@@ -5069,9 +5228,16 @@ class MeetingApp:
     def _on_key_press(self, event) -> None:
         if not self.recorder.recording:
             return
+        # Đang gõ trong ô nhập thì nhường trọn phím cho bộ gõ tiếng
+        # Việt: VNI bỏ dấu bằng chính phím số 1-9 (a1 -> á), phím
+        # tắt chọn người nói không được nuốt/chèn vào giữa chữ.
         focus = self.root.focus_get()
-        if focus is not None and focus.winfo_class() in (
-                "Entry", "Text", "TEntry", "TCombobox"):
+        if focus is not None and is_text_input_class(
+                focus.winfo_class()):
+            return
+        # Chỉ phím số trơn mới là phím tắt; Ctrl/Alt+số để hệ điều
+        # hành/bộ gõ xử lý.
+        if int(getattr(event, "state", 0) or 0) & 0x000C:
             return
         if event.char and event.char.isdigit():
             index = int(event.char) - 1

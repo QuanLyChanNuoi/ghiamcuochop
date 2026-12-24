@@ -231,9 +231,11 @@ def source_fields_visible(source: str) -> dict[str, bool]:
     Chỉ hiện trường của nguồn đang chọn, ẩn nguồn còn lại (giá trị đã
     nhập vẫn được giữ trong widget, chuyển lại là thấy nguyên).
     """
-    # Chuỗi ưu tiên cần khóa của cả ba nguồn nên hiện mọi ô nhập,
-    # không ẩn theo nguồn đang chọn như trước.
-    return {"groq": True, "cloudflare": True, "gemini_live": True}
+    # Ưu tiên 1/2/3 là tab gọn trong Cài đặt: chỉ bung trường của
+    # tab đang chọn, hai tab còn lại gập lại. Widget của tab gập
+    # vẫn tồn tại nên giá trị đã nhập không mất khi bấm Lưu.
+    selected = source if source in ONLINE_SOURCES else "gemini_live"
+    return {name: name == selected for name in ONLINE_SOURCES}
 
 
 def resolve_endpoint(settings) -> tuple[str, str, bool]:

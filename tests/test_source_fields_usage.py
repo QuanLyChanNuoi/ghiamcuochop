@@ -5,13 +5,16 @@ from bienbanhop import online_ai
 
 
 class SourceFieldsVisibleTest(unittest.TestCase):
-    def test_all_fields_visible_for_priority_chain(self):
-        # Chuỗi Gemini -> Groq -> Cloudflare cần khóa cả ba nguồn.
-        for source in ("gemini_live", "groq", "cloudflare", ""):
+    def test_only_selected_priority_tab_visible(self):
+        # Tab ưu tiên 1/2/3 gọn: chỉ bung nguồn đang chọn, giá trị
+        # hai nguồn còn lại vẫn giữ trong widget khi Lưu.
+        for source in ("gemini_live", "groq", "cloudflare"):
+            visible = online_ai.source_fields_visible(source)
             self.assertEqual(
-                online_ai.source_fields_visible(source),
-                {"groq": True, "cloudflare": True,
-                 "gemini_live": True})
+                [name for name, shown in visible.items() if shown],
+                [source])
+        self.assertTrue(
+            online_ai.source_fields_visible("")["gemini_live"])
 
 
 class UsageSummaryTest(unittest.TestCase):
