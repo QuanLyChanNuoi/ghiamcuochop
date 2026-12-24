@@ -543,6 +543,10 @@ def badge_text(settings, state: str = "idle",
     elif state == "checking":
         status = f"{'🟢' if phase else '⚪'} ĐANG KIỂM TRA"
         suffix = fallback
+    elif state == "error" and router_status.startswith("Đang dùng"):
+        # Nguồn chính lỗi nhưng đường dự phòng đang chạy thật:
+        # đèn xanh dự phòng, không báo LỖI gây hiểu nhầm.
+        status, suffix = "🟢 ONLINE DỰ PHÒNG", router_status
     elif state == "error":
         status = "🔴 ONLINE LỖI"
         suffix = ("đang dùng đường dự phòng" if source == "gemini_live"
@@ -567,6 +571,7 @@ def badge_text(settings, state: str = "idle",
             "🟢 ONLINE THÀNH CÔNG": "🟢 ONLINE",
             "🌐 ONLINE MIỄN PHÍ": "🌐 ONLINE",
             "🔴 ONLINE LỖI": "🔴 LỖI",
+            "🟢 ONLINE DỰ PHÒNG": "🟢 DỰ PHÒNG",
             "🏠 OFFLINE": "🏠 OFFLINE",
         }.get(status, status)
         model = badge_model_label(settings, source).replace(

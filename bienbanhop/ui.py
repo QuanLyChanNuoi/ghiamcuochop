@@ -852,7 +852,7 @@ class MeetingApp:
         library_tools.grid_columnconfigure(0, weight=4)
         library_tools.grid_columnconfigure(1, weight=3)
         library_tools.grid_columnconfigure(2, weight=5)
-        tool_font = _font(10 if self.compact else 11)
+        tool_font = _font(9 if self.compact else 10)
         tool_height = 28 if self.compact else 30
         self._library_select_all_button = ctk.CTkButton(
             library_tools, text="Chọn tất cả", font=tool_font,
@@ -2208,8 +2208,10 @@ class MeetingApp:
         self.store.save_meeting(self.meeting)
         self.stopping = False
         self.record_button.configure(
-            text="Dừng & hoàn tất",
+            text="● Đang thu âm · Dừng & hoàn tất",
             image=_mic_image("recording", 40 if self.compact else 52))
+        self._record_blink_on = True
+        self.root.after(600, self._blink_record_button)
         self.pause_button.configure(state="normal", text="⏸ Tạm dừng")
         self.record_status.configure(
             text=f"Đang ghi âm · {self.current_speaker}", text_color=RECORD_RED)
@@ -2223,6 +2225,22 @@ class MeetingApp:
                  "chép lời...")
         # Thư viện dựng lại sau, không chặn nút ghi/chữ đầu tiên.
         self.root.after(300, self.refresh_library)
+
+    def _blink_record_button(self) -> None:
+        """Nút ghi chớp đỏ + dấu ● khi đang thu âm."""
+        if not self.recorder.recording or self.stopping:
+            return
+        self._record_blink_on = not getattr(
+            self, "_record_blink_on", True)
+        on = self._record_blink_on
+        try:
+            self.record_button.configure(
+                text=("● Đang thu âm · Dừng & hoàn tất" if on
+                      else "○ Đang thu âm · Dừng & hoàn tất"),
+                fg_color=RECORD_RED if on else RECORD_HOVER)
+        except Exception:
+            return
+        self.root.after(600, self._blink_record_button)
 
     def _online_self_test_worker(self) -> None:
         ok, message = self.transcriber.run_online_self_test(timeout=5.0)
