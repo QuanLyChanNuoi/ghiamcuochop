@@ -75,6 +75,7 @@ class Settings:
     default_secretary: str = ""
     glossary: str = DEFAULT_GLOSSARY
     auto_check_update: bool = True
+    send_error_logs: bool = True  # log lỗi ẩn danh, tắt được trong Cài đặt
     # Sau khi dừng ghi, tự chép lại toàn bộ WAV ở beam 5 để thay bản
     # realtime (giữ tên người nói theo mốc thời gian). Tắt được trong
     # Cài đặt; hủy giữa chừng thì giữ nguyên bản realtime.

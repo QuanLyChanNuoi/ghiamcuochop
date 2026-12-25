@@ -130,6 +130,36 @@ export default {
       && url.pathname === "/v1/chat/completions";
     const isModels =
       request.method === "GET" && url.pathname === "/v1/models";
+    const isErrorLog =
+      request.method === "POST" && url.pathname === "/v1/error-log";
+    if (isErrorLog) {
+      // Log lỗi ẩn danh từ app: chỉ ghi vào D1 nếu đã gắn binding
+      // LOG_DB, chưa gắn thì ghi Workers Logs. Không chứa nội dung họp.
+      let body = {};
+      try { body = await request.json(); } catch {}
+      const row = {
+        version: String(body.version || "").slice(0, 32),
+        os: String(body.os || "").slice(0, 64),
+        error: String(body.error || "").slice(0, 1000),
+        trace: String(body.trace || "").slice(0, 2000),
+        digest: String(body.digest || "").slice(0, 32),
+      };
+      console.log("error-log", JSON.stringify(row));
+      if (env.LOG_DB) {
+        try {
+          await env.LOG_DB.prepare(
+            "CREATE TABLE IF NOT EXISTS error_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT DEFAULT CURRENT_TIMESTAMP, version TEXT, os TEXT, error TEXT, trace TEXT, digest TEXT)"
+          ).run();
+          await env.LOG_DB.prepare(
+            "INSERT INTO error_logs (version, os, error, trace, digest) VALUES (?1, ?2, ?3, ?4, ?5)"
+          ).bind(row.version, row.os, row.error, row.trace, row.digest).run();
+          await env.LOG_DB.prepare(
+            "DELETE FROM error_logs WHERE ts < datetime('now', '-30 days')"
+          ).run();
+        } catch (e) { console.log("error-log d1 fail", String(e)); }
+      }
+      return json({ ok: true });
+    }
     if (!isTranscribe && !isChat && !isModels) {
       return jsonError(404, "Đường dẫn không được phép.", "not_found");
     }

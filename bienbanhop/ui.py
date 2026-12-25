@@ -537,6 +537,15 @@ class MeetingApp:
         self._load_initial_meeting()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._bind_shortcuts()
+        def _report_exc(exc_type, exc, tb):
+            import traceback as _tb
+            try:
+                from .telemetry import report_error
+                report_error(self.settings, APP_VERSION, exc_type, exc,
+                             "".join(_tb.format_exception(exc_type, exc, tb)))
+            except Exception:
+                pass
+        self.root.report_callback_exception = _report_exc
         self.root.after(250, self._poll)
         # Hộp nhắc nhập khóa Gemini riêng: chỉ hiện một lần khi
         # chưa có khóa; bấm "Để sau" là không nhắc lại nữa.
@@ -4605,6 +4614,11 @@ class MeetingApp:
             sec5, "Tự kiểm tra bản cập nhật khi mở app",
             "Có bản mới sẽ hỏi trước, không tự cài.",
             settings.auto_check_update)
+        error_log_var = switch(
+            sec5, "Gửi log lỗi ẩn danh để cải thiện phần mềm",
+            "Chỉ gửi phiên bản, Windows và dòng code lỗi đã lọc. "
+            "Không gửi nội dung họp, tên người hay khóa API.",
+            settings.send_error_logs)
 
         # ---------- Nâng cao (accordion, gập mặc định) ----------
         adv_inner = section(
@@ -4703,6 +4717,7 @@ class MeetingApp:
             settings.ui_scale = clamp_user_ui_scale(
                 chosen(ui_scale_labels, ui_scale_var, "1.0"))
             settings.auto_check_update = bool(update_var.get())
+            settings.send_error_logs = bool(error_log_var.get())
             settings.ai_provider = chosen(
                 provider_labels, provider_var, "auto")
             settings.device = chosen(DEVICE_LABELS, device_var, "cpu")
