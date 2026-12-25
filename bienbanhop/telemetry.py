@@ -46,3 +46,14 @@ def report_error(settings, version, exc_type, exc, tb_text=""):
         except Exception:
             pass
     threading.Thread(target=_send, daemon=True).start()
+
+def report_message(settings, version, category, message):
+    """Log lỗi vận hành: ghi âm, đấu nối API, AI văn bản.
+
+    Chỉ nhận nhãn lỗi đã phân loại (không nội dung họp/khóa API);
+    sanitize lọc thêm lần nữa trước khi gửi.
+    """
+    class _OpError(Exception):
+        pass
+    report_error(settings, version, _OpError,
+                 f"[{category}] {sanitize(message)[:300]}")

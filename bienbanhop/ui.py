@@ -1552,6 +1552,19 @@ class MeetingApp:
         # Gộp trạng thái dồn dập (mỗi câu một dòng "Đã tự lưu...")
         # thành tối đa 1 lần/giây; bản mới nhất luôn được hiện ở
         # vòng poll kế tiếp qua _flush_status_gates.
+        # Log lỗi vận hành ẩn danh: ghi âm/API/AI văn bản.
+        low = text.lower()
+        if any(k in low for k in ("lỗi", "không kết nối", "từ chối",
+                                  "hết hạn mức", "mất mạng", "thất bại")):
+            try:
+                from .telemetry import report_message
+                cat = ("api" if any(k in low for k in
+                       ("api", "kết nối", "gemini", "groq", "cloudflare"))
+                       else "ai-text" if "viết lại" in low or "biên bản" in low
+                       else "recording")
+                report_message(self.settings, APP_VERSION, cat, text)
+            except Exception:
+                pass
         shown = self._status_gate.offer(text, time.monotonic())
         if shown is not None:
             self._set_label(self.status_label, shown)
