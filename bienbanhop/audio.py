@@ -260,9 +260,9 @@ class Recorder:
         block = np.asarray(indata, dtype=np.float32).reshape(-1).copy()
         raw_peak = float(np.max(np.abs(block))) if block.size else 0.0
         # Khuếch đại tự động: micro nhỏ tiếng được nâng dần tới mức chuẩn
-        # (đỉnh ~0,6), tối đa 10 lần; tiếng to thì hạ gain nhanh để tránh vỡ.
-        if raw_peak > 0.02:
-            target = min(10.0, max(1.0, 0.6 / raw_peak))
+        # (đỉnh ~0,6), tối đa 16 lần cho người ngồi xa; tiếng to thì hạ gain nhanh để tránh vỡ.
+        if raw_peak > 0.008:  # nghe cả tiếng nói xa rất nhỏ
+            target = min(16.0, max(1.0, 0.6 / raw_peak))
             if target < self._gain:
                 self._gain = max(target, self._gain * 0.7)
             else:
