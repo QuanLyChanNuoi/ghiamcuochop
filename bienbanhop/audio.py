@@ -182,6 +182,49 @@ def list_input_devices() -> list[dict]:
         return []
 
 
+class Denoiser:
+    """Lọc ồn mức cao: trừ phổ tạp âm nền + cổng ồn mềm.
+
+    Học phổ ồn khi im lặng (quạt, điều hòa, ù phòng), trừ khỏi
+    từng khung; giữ sàn 12% để tiếng nói xa không bị cắt cụt.
+    Chạy ở luồng nền, khung 480 mẫu (30ms) FFT nhẹ cho máy yếu.
+    """
+
+    def __init__(self):
+        self._noise = None
+        self._hp_prev_in = 0.0
+        self._hp_prev_out = 0.0
+
+    def process(self, block):
+        # Lọc thông cao 80Hz: bỏ ù điện, rung bàn, tiếng gió trầm.
+        out = np.empty_like(block)
+        a = 0.969
+        prev_in, prev_out = self._hp_prev_in, self._hp_prev_out
+        for i, x in enumerate(block):
+            y = a * (prev_out + x - prev_in)
+            out[i] = y
+            prev_in, prev_out = x, y
+        self._hp_prev_in, self._hp_prev_out = prev_in, prev_out
+        block = out
+        if block.size < 64:
+            return block
+        spec = np.fft.rfft(block * np.hanning(block.size))
+        mag = np.abs(spec)
+        rms = float(np.sqrt(np.mean(np.square(block))))
+        if self._noise is None or self._noise.shape != mag.shape:
+            self._noise = mag.copy()
+        elif rms < 0.02:  # im lặng: cập nhật hồ sơ ồn
+            self._noise = 0.92 * self._noise + 0.08 * mag
+        # Trừ phổ mạnh: hệ số 1.6, sàn giữ 12% biên độ gốc.
+        clean_mag = np.maximum(mag - 1.6 * self._noise, 0.12 * mag)
+        clean = np.fft.irfft(spec * (clean_mag / np.maximum(mag, 1e-9)),
+                              n=block.size)
+        # Cổng ồn mềm: khung toàn ồn nền bị hạ xuống 25%.
+        if rms < 0.012:
+            clean = clean * 0.25
+        return np.clip(clean.astype(np.float32), -1.0, 1.0)
+
+
 class Recorder:
     """Ghi âm từ micro, ghi WAV tăng dần và phát câu cho bộ chuyển lời.
 
@@ -209,6 +252,7 @@ class Recorder:
         self.samples_recorded = 0
         self.audio_path = ""
         self._gain = 1.0  # hệ số khuếch đại tự động cho micro nhỏ tiếng
+        self._denoiser = Denoiser()
         self._block_queue: queue.Queue = queue.Queue(maxsize=400)
         self._worker: threading.Thread | None = None
 
@@ -296,6 +340,7 @@ class Recorder:
             if block is None:
                 break
             try:
+                block = self._denoiser.process(block)
                 with self._lock:
                     if self._wav is not None:
                         pcm = (np.clip(block, -1.0, 1.0)
