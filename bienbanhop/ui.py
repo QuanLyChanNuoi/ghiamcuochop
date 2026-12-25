@@ -260,7 +260,7 @@ class VietnameseEntry(tk.Entry):
         if self._placeholder_showing:
             return
         # Ctrl/Alt + phím là phím tắt, không phải bỏ dấu.
-        if int(getattr(event, "state", 0) or 0) & 0x2000C:
+        if int(getattr(event, "state", 0) or 0) & 0xC:  # Ctrl/Alt; không chặn NumLock/CapsLock
             return
         char = getattr(event, "char", "") or ""
         if len(char) != 1 or not char.isalnum():
