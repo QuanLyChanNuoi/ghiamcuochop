@@ -1905,6 +1905,11 @@ class MeetingApp:
         meeting.secretary = normalize_vietnamese_text(
             self.secretary_entry.get())
         self.store.save_meeting(meeting)
+        # Điền chủ trì/thư ký là có ngay thẻ người nói; chưa chọn ai
+        # thì mặc định chủ trì đang nói.
+        if self.current_speaker == "Chưa xác định" and meeting.chair:
+            self.current_speaker = meeting.chair
+        self._rebuild_speaker_chips()
         self.refresh_minutes_panels()
         self.refresh_library(preserve_scroll=True)
 
@@ -2002,10 +2007,21 @@ class MeetingApp:
         index = sum(speaker.encode("utf-8")) % len(SPEAKER_COLORS)
         return SPEAKER_COLORS[index]
 
+    def _speaker_names(self) -> list[str]:
+        """Thứ tự người nói mặc định: chủ trì, thư ký, thành phần."""
+        ordered = []
+        for name in ([self.meeting.chair, self.meeting.secretary]
+                     + list(self.meeting.participants)):
+            name = (name or "").strip()
+            if name and name not in ordered:
+                ordered.append(name)
+        return ordered
+
     def _rebuild_speaker_chips(self) -> None:
+        base = self._speaker_names()
         detected = [c.label for c in self.diarizer.speakers
-                    if c.label not in self.meeting.participants]
-        names = self.meeting.participants + detected + ["Chưa xác định"]
+                    if c.label not in base]
+        names = base + detected + ["Chưa xác định"]
         if names == self._speaker_chip_names and self._speaker_buttons:
             # Danh sách không đổi (trường hợp thường gặp nhất: chỉ
             # đổi người đang nói) — chỉ đổi màu hai thẻ liên quan,
@@ -2032,7 +2048,11 @@ class MeetingApp:
             active = name == self.current_speaker
             button = ctk.CTkButton(
                 self.speaker_frame,
-                text=f"{index + 1}. {name}" if index < 9 else name,
+                text=(f"{index + 1}. {name}"
+                      + (" (chủ trì)" if name == self.meeting.chair
+                         else " (thư ký)"
+                         if name == self.meeting.secretary else "")
+                      if index < 9 else name),
                 height=26, font=_font(11 if _cols == 3 else 12,
                                       bold=active),
                 fg_color=self._speaker_color(name) if active else BTN_SOFT,

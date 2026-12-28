@@ -3,6 +3,13 @@
 #endif
 
 [Setup]
+; AppId cố định: cài bản mới chép đè bản cũ tại chỗ, không phát sinh
+; nhiều app/nhiều mục gỡ cài đặt. Không đổi GUID này.
+AppId={{8F3A2C41-6B7D-4E9A-A1C5-2D4F6B8E0A13}
+UsePreviousAppDir=yes
+UsePreviousGroup=yes
+CloseApplications=yes
+RestartApplications=no
 AppName=Trợ lý biên bản họp - Phòng Quản lý Chăn nuôi
 AppVersion={#AppVersion}
 AppPublisher=Phòng Quản lý chăn nuôi - Chi cục Chăn nuôi và Thú y Thành phố Hồ Chí Minh
@@ -15,6 +22,11 @@ OutputDir=dist
 OutputBaseFilename=TroLyBienBanHop-Setup
 Compression=lzma
 SolidCompression=yes
+
+[InstallDelete]
+; Xóa thư mục chương trình cũ trước khi chép bản mới (dữ liệu họp
+; nằm ở ~/BienBanHop, không đụng tới).
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "dist\TroLyBienBanHop\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
